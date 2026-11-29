@@ -96,15 +96,15 @@ function scanFixture(): ScanResult {
   };
 }
 
-/** A `complete` stub that answers each round (L0/L1/facets) with fixed JSON. */
+/** A `complete` stub that answers each round (L0/entities/facets) with fixed JSON. */
 function completeStub(answers: {
   modules?: Array<Record<string, unknown>>;
-  files?: Array<Record<string, unknown>>;
+  entities?: Array<Record<string, unknown>>;
   facets?: Array<Record<string, unknown>>;
 }): (system: string, user: string) => Promise<Record<string, unknown>> {
   return async (system) => {
     if (/L0 module layer/i.test(system)) return { modules: answers.modules ?? [] };
-    if (/L1 file layer/i.test(system)) return { files: answers.files ?? [] };
+    if (/L1 entity layer/i.test(system)) return { entities: answers.entities ?? [] };
     if (/design facets/i.test(system)) return { facets: answers.facets ?? [] };
     return {};
   };
@@ -124,26 +124,26 @@ const baseInput = (complete: (s: string, u: string) => Promise<Record<string, un
 });
 
 describe("runArchitectureDesignAgent (layered L0/L1/facets)", () => {
-  it("authors L0/L1/facets across three rounds and drops invented paths", async () => {
+  it("authors L0/L1 entities/facets across three rounds and drops invented files", async () => {
     const complete = completeStub({
       modules: [
         { path: "src", name: "src", kind: "module", responsibility: "Holds billing and routing." },
       ],
-      files: [
+      entities: [
         {
-          path: "src/billing.ts",
+          name: "BillingService",
           kind: "service",
           responsibility: "Charges cards.",
-          parentPath: "src",
+          files: ["src/billing.ts", "src/invented.ts"],
         },
-        { path: "src/invented.ts", kind: "service", responsibility: "Invented." },
       ],
       facets: [
         {
-          path: "src/billing.ts",
+          parent: "BillingService",
           name: "charge",
           symbol: "charge",
           kind: "method",
+          file: "src/billing.ts",
           responsibility: "Issues a charge.",
         },
       ],
@@ -154,12 +154,13 @@ describe("runArchitectureDesignAgent (layered L0/L1/facets)", () => {
     const l0 = result.scan.nodes.find((node) => node.level === "L0" && node.path === "src");
     expect(l0?.responsibility).toBe("Holds billing and routing.");
     const billing = result.scan.nodes.find(
-      (node) => node.level === "L1" && node.path === "src/billing.ts",
+      (node) => node.level === "L1" && node.name === "BillingService",
     );
     expect(billing?.responsibility).toBe("Charges cards.");
-    // Invented file dropped.
-    expect(result.scan.nodes.some((node) => node.path === "src/invented.ts")).toBe(false);
-    // Facet authored and parented under the L1 file.
+    // The entity keeps only real files; the invented one is dropped from its
+    // file list but the entity itself survives (it still owns a real file).
+    expect(billing?.metadata.files).toEqual(["src/billing.ts"]);
+    // Facet authored and parented under its L1 entity.
     const facet = result.scan.nodes.find(
       (node) => node.level === "facet" && node.name === "charge",
     );
@@ -169,6 +170,53 @@ describe("runArchitectureDesignAgent (layered L0/L1/facets)", () => {
     expect(result.scan.edges.some((edge) => edge.kind === "depends_on")).toBe(true);
     // Summary reports per-layer counts.
     expect(result.summary).toMatch(/L0.*L1.*facet/);
+  });
+
+  it("drops an L1 entity that maps to no real file", async () => {
+    const complete = completeStub({
+      entities: [
+        { name: "Ghost", kind: "service", responsibility: "Invented.", files: ["src/nowhere.ts"] },
+      ],
+    });
+    const result = await runArchitectureDesignAgent(baseInput(complete));
+    expect(result.applied).toBe(false);
+    expect(result.scan.nodes.some((node) => node.name === "Ghost")).toBe(false);
+  });
+
+  it("drops facets whose parent L1 was not authored", async () => {
+    const complete = completeStub({
+      entities: [
+        { name: "Router", kind: "route", responsibility: "Routes.", files: ["src/router.ts"] },
+      ],
+      facets: [
+        // "Router" exists -> kept.
+        {
+          parent: "Router",
+          name: "route",
+          symbol: "route",
+          kind: "method",
+          file: "src/router.ts",
+          responsibility: "Routes.",
+        },
+        // "BillingService" was NOT authored in this round -> dropped.
+        {
+          parent: "BillingService",
+          name: "charge",
+          symbol: "charge",
+          kind: "method",
+          file: "src/billing.ts",
+          responsibility: "Charges.",
+        },
+      ],
+    });
+    const result = await runArchitectureDesignAgent(baseInput(complete));
+    expect(result.applied).toBe(true);
+    expect(result.scan.nodes.some((node) => node.level === "facet" && node.name === "route")).toBe(
+      true,
+    );
+    expect(result.scan.nodes.some((node) => node.level === "facet" && node.name === "charge")).toBe(
+      false,
+    );
   });
 
   it("keeps the structural scan when every round yields nothing", async () => {
@@ -189,15 +237,20 @@ describe("runArchitectureDesignAgent (layered L0/L1/facets)", () => {
     expect(result.scan).toBe(scan);
   });
 
-  it("still applies a partial design when only L1 succeeds", async () => {
+  it("still applies a partial design when only L1 entities succeed", async () => {
     const complete = completeStub({
-      files: [{ path: "src/router.ts", kind: "route", responsibility: "Routes requests." }],
+      entities: [
+        {
+          name: "Router",
+          kind: "route",
+          responsibility: "Routes requests.",
+          files: ["src/router.ts"],
+        },
+      ],
     });
     const result = await runArchitectureDesignAgent(baseInput(complete));
     expect(result.applied).toBe(true);
-    const router = result.scan.nodes.find(
-      (node) => node.level === "L1" && node.path === "src/router.ts",
-    );
+    const router = result.scan.nodes.find((node) => node.level === "L1" && node.name === "Router");
     expect(router?.responsibility).toBe("Routes requests.");
     // System root preserved as the fallback parent.
     expect(result.scan.nodes.find((node) => node.kind === "system")).toBeDefined();

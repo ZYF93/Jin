@@ -124,9 +124,10 @@ function asArray(value: unknown): Array<Record<string, unknown>> {
 }
 
 /**
- * Turn one round's raw JSON (a list of node descriptors) into validated
- * ArchNodeDrafts. `level` is the layer this round is authoring. Paths must be
- * real files (L1/facet) or directories (L0); responsibilities are required.
+ * Parse one round's raw JSON list into validated ArchNodeDrafts. L0 is a
+ * directory module/domain/layer; L1 is a *semantic* entity (a class/service/
+ * component) that maps to one or more source files — not a 1:1 file node;
+ * facets are exported members that belong to an L1 entity.
  */
 function parseDesignNodes(
   rawNodes: Array<Record<string, unknown>>,
@@ -134,41 +135,122 @@ function parseDesignNodes(
   fileSet: Set<string>,
   dirSet: Set<string>,
   structuralByPath: Map<string, { kind: L1Kind }>,
+  knownParents?: Set<string>,
 ): ArchNodeDraft[] {
   const nodes: ArchNodeDraft[] = [];
+  if (level === "L0") {
+    const seen = new Set<string>();
+    for (const raw of rawNodes) {
+      const path = relPath(raw.path);
+      if (!path || !dirSet.has(path) || seen.has(path)) continue;
+      seen.add(path);
+      const responsibility = cleanText(raw.responsibility, MAX_RESPONSIBILITY);
+      if (!responsibility) continue;
+      const kind = validKindFor("L0", raw.kind);
+      const name =
+        typeof raw.name === "string" && raw.name.trim()
+          ? raw.name.trim()
+          : (path.split("/").filter(Boolean).pop() ?? path);
+      nodes.push({
+        id: stableIds.node("module", path),
+        level: "L0",
+        kind,
+        parentId: null,
+        name,
+        path,
+        file: "",
+        symbol: "",
+        responsibility,
+        intentId: null,
+        status: "active",
+        metadata: {
+          origin: "scan",
+          scanned: true,
+          semantic: true,
+          ...(typeof raw.domain === "string" && raw.domain.trim()
+            ? { domain: cleanText(raw.domain, MAX_DOMAIN).toLowerCase() }
+            : {}),
+        },
+      });
+      if (nodes.length >= MAX_DESIGN_NODES) break;
+    }
+    return nodes;
+  }
+
+  if (level === "L1") {
+    const seen = new Set<string>();
+    for (const raw of rawNodes) {
+      const responsibility = cleanText(raw.responsibility, MAX_RESPONSIBILITY);
+      if (!responsibility) continue;
+      const name = cleanText(raw.name, 64);
+      if (!name || seen.has(name)) continue;
+      // An L1 entity maps to one or more real source files. Every listed file
+      // must exist; the entity is dropped when it names no real file.
+      const rawFiles = Array.isArray(raw.files) ? raw.files : null;
+      const files = (rawFiles ?? [])
+        .map((value) => relPath(value))
+        .filter((value): value is string => value !== null && fileSet.has(value));
+      if (files.length === 0) continue;
+      seen.add(name);
+      const kind = validKindFor("L1", raw.kind, structuralByPath.get(files[0])?.kind);
+      nodes.push({
+        id: stableIds.node("entity", name),
+        level: "L1",
+        kind,
+        parentId: null,
+        name,
+        // path/file point at the primary file so the canvas can reveal source;
+        // the full file list is carried in metadata.files.
+        path: files[0],
+        file: files[0],
+        symbol: "",
+        responsibility,
+        intentId: null,
+        status: "active",
+        metadata: {
+          origin: "scan",
+          scanned: true,
+          semantic: true,
+          files,
+          ...(typeof raw.domain === "string" && raw.domain.trim()
+            ? { domain: cleanText(raw.domain, MAX_DOMAIN).toLowerCase() }
+            : {}),
+        },
+      });
+      if (nodes.length >= MAX_DESIGN_NODES) break;
+    }
+    return nodes;
+  }
+
+  // facet
   const seen = new Set<string>();
   for (const raw of rawNodes) {
-    const path = relPath(raw.path);
-    if (!path) continue;
     const responsibility = cleanText(raw.responsibility, MAX_RESPONSIBILITY);
     if (!responsibility) continue;
-    if (level === "L0") {
-      if (!dirSet.has(path)) continue;
-    } else {
-      if (!fileSet.has(path)) continue;
-      if (seen.has(path)) continue;
-      seen.add(path);
-    }
-    const kind = validKindFor(level, raw.kind, structuralByPath.get(path)?.kind);
+    const name = cleanText(raw.name, 64) || cleanText(raw.symbol, 64);
+    if (!name) continue;
+    // Facets are keyed by the L1 entity they belong to (raw.parent) plus the
+    // member name; the file is optional ground truth.
+    const parent = cleanText(raw.parent, 64);
+    if (!parent) continue;
+    // A facet must hang off a real L1 entity from the previous round; drop
+    // facets that name an unknown parent so the tree stays coherent.
+    if (knownParents && !knownParents.has(parent)) continue;
+    const key = `${parent}|${name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const file = relPath(raw.file) ?? "";
+    if (file && !fileSet.has(file)) continue;
     const symbol = typeof raw.symbol === "string" ? raw.symbol : "";
-    const name =
-      typeof raw.name === "string" && raw.name.trim()
-        ? raw.name.trim()
-        : (path.split("/").filter(Boolean).pop() ?? path);
-    const facetName = level === "facet" ? cleanText(raw.name, 64) : "";
-    const node: ArchNodeDraft = {
-      id:
-        level === "L1"
-          ? stableIds.node("file", path)
-          : level === "facet"
-            ? stableIds.facet(stableIds.node("file", path), facetName || symbol || "f")
-            : stableIds.node("module", path),
-      level,
+    const kind = validKindFor("facet", raw.kind);
+    nodes.push({
+      id: stableIds.facet(stableIds.node("entity", parent), name),
+      level: "facet",
       kind,
       parentId: null,
       name,
-      path,
-      file: level === "L0" ? "" : path,
+      path: file,
+      file,
       symbol,
       responsibility,
       intentId: null,
@@ -177,24 +259,24 @@ function parseDesignNodes(
         origin: "scan",
         scanned: true,
         semantic: true,
-        ...(typeof raw.domain === "string" && raw.domain.trim()
-          ? { domain: cleanText(raw.domain, MAX_DOMAIN).toLowerCase() }
-          : {}),
+        parent,
       },
-    };
-    nodes.push(node);
+    });
     if (nodes.length >= MAX_DESIGN_NODES) break;
   }
   return nodes;
 }
 
-/** Parent wiring: facet → its L1 file; L1 → containing L0 dir; L0 → containing L0 dir, else system. */
+/**
+ * Parent wiring: facet → its L1 entity (by name); L1 → the L0 directory that
+ * contains its files; L0 → the containing L0 directory, else the system root.
+ */
 function repairParents(nodes: ArchNodeDraft[], systemId: string): ArchNodeDraft[] {
   const l0ByPath = new Map<string, ArchNodeDraft>();
-  const l1ByPath = new Map<string, ArchNodeDraft>();
+  const l1ByName = new Map<string, ArchNodeDraft>();
   for (const node of nodes) {
     if (node.level === "L0") l0ByPath.set(node.path, node);
-    else if (node.level === "L1") l1ByPath.set(node.path, node);
+    else if (node.level === "L1") l1ByName.set(node.name, node);
   }
   const dirL0 = (path: string): ArchNodeDraft | null => {
     let dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
@@ -207,12 +289,37 @@ function repairParents(nodes: ArchNodeDraft[], systemId: string): ArchNodeDraft[
     }
     return null;
   };
+  const nodeFiles = (node: ArchNodeDraft): string[] => {
+    const meta = node.metadata;
+    if (Array.isArray(meta?.files) && meta.files.length > 0) {
+      return meta.files.filter((value): value is string => typeof value === "string");
+    }
+    return node.path ? [node.path] : [];
+  };
   return nodes.map((node) => {
-    // A facet hangs off the L1 file it describes; fall back to the containing
-    // L0 directory when that file was not itself authored.
     if (node.level === "facet") {
-      const file = l1ByPath.get(node.path);
-      if (file) return { ...node, parentId: file.id };
+      const parentName = typeof node.metadata?.parent === "string" ? node.metadata.parent : "";
+      const parent = l1ByName.get(parentName);
+      return { ...node, parentId: parent ? parent.id : systemId };
+    }
+    if (node.level === "L1") {
+      // An entity may span directories; hang it under the L0 that contains
+      // the majority of its files, else the first file's containing L0.
+      const files = nodeFiles(node);
+      let best: ArchNodeDraft | null = null;
+      const counts = new Map<string, number>();
+      for (const file of files) {
+        const match = dirL0(file);
+        if (!match) continue;
+        counts.set(match.id, (counts.get(match.id) ?? 0) + 1);
+      }
+      for (const [id, count] of counts) {
+        if (!best || count > (counts.get(best.id) ?? 0)) {
+          const found = nodes.find((candidate) => candidate.id === id);
+          if (found) best = found;
+        }
+      }
+      return { ...node, parentId: best ? best.id : systemId };
     }
     const parent = dirL0(node.path);
     return { ...node, parentId: parent ? parent.id : systemId };
@@ -249,15 +356,32 @@ function buildArchitectureScan(structural: ScanResult, designed: ArchNodeDraft[]
     nodes.push(node);
   }
 
+  // Map each source file to the L1 entity that owns it. An entity may span
+  // several files and a file may be shared, so build a file -> [L1] index and
+  // pick the first owner for display/edge purposes. L0 only covers files when
+  // no L1 owns them (a module acting as the owner of its contents).
   const l1ByPath = new Map<string, ArchNodeDraft>();
   const l0ByPath = new Map<string, ArchNodeDraft>();
+  const fileOwners = new Map<string, ArchNodeDraft[]>();
   for (const node of designed) {
-    if (node.level === "L1") l1ByPath.set(node.path, node);
-    else if (node.level === "L0") l0ByPath.set(node.path, node);
+    if (node.level === "L0") l0ByPath.set(node.path, node);
+    else if (node.level === "L1") {
+      l1ByPath.set(node.path, node);
+      const files = node.metadata.files;
+      const list = Array.isArray(files)
+        ? (files.filter((value): value is string => typeof value === "string") as string[])
+        : [];
+      for (const file of list) {
+        const owners = fileOwners.get(file) ?? [];
+        owners.push(node);
+        fileOwners.set(file, owners);
+      }
+    }
   }
   const nodeForFile = (path: string): ArchNodeDraft | null => {
-    const exact = l1ByPath.get(path);
-    if (exact) return exact;
+    const owners = fileOwners.get(path);
+    if (owners && owners.length > 0) return owners[0];
+    if (l1ByPath.has(path)) return l1ByPath.get(path)!;
     let dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
     while (dir) {
       const match = l0ByPath.get(dir);
@@ -445,11 +569,12 @@ export async function runArchitectureDesignAgent(
     structuralByPath,
   );
 
-  // Round 2 — L1 files under the L0s.
-  input.onProgress?.("designing L1 files");
+  // Round 2 — L1 semantic entities/components under the L0s. An entity maps
+  // to one or more files; a file may hold several entities.
+  input.onProgress?.("designing L1 entities");
   const l1Raw = await runRound(
     "L1",
-    `${systemBase}You design the L1 file layer. For each source file, choose its kind (component/hook/entity/service/repository/route/store/type/module/function/table/schema/config) and write one concrete sentence on what it does for the system (not what it is). Assign each file to the best L0 module path from the list. Output strict JSON: {"files":[{"path":"src/billing/charge.ts","kind":"service","responsibility":"…","domain":"optional","parentPath":"src/billing"}]}. Only use files present in the input.`,
+    `${systemBase}You design the L1 entity layer: the semantic units (classes, services, components, repositories, routes, stores, types, tables) the system is built from. Each entity is one logical unit, NOT one file — an entity may span several files and a file may contain several entities. For each, choose its kind (component/hook/entity/service/repository/route/store/type/module/function/table/schema/config), write one concrete sentence on what it does for the system (not what it is), and list the real source file(s) it lives in. Output strict JSON: {"entities":[{"name":"BillingService","kind":"service","responsibility":"…","files":["src/billing/charge.ts","src/billing/refund.ts"],"domain":"optional"}]}. Use only file paths present in the input.`,
     JSON.stringify(
       {
         modules: l0Nodes.map((node) => node.path),
@@ -459,14 +584,32 @@ export async function runArchitectureDesignAgent(
       2,
     ),
   );
-  const l1Nodes = parseDesignNodes(asArray(l1Raw?.files), "L1", fileSet, dirSet, structuralByPath);
+  const l1Nodes = parseDesignNodes(
+    asArray(l1Raw?.entities),
+    "L1",
+    fileSet,
+    dirSet,
+    structuralByPath,
+  );
+  const l1Names = new Set(l1Nodes.map((node) => node.name));
 
-  // Round 3 — facets (key members) per file.
+  // Round 3 — facets: key exported members of each L1 entity. The facet round
+  // is told the exact L1 names so facets hang off the right entity.
   input.onProgress?.("designing facets");
   const facetRaw = await runRound(
     "facets",
-    `${systemBase}You design facets: the key exported members (methods/fields/properties) of files worth describing. For each, write one concrete sentence on what the member does. Output strict JSON: {"facets":[{"path":"src/billing/charge.ts","name":"charge","symbol":"charge","kind":"method|field|property","responsibility":"…"}]}. Only use files/members present in the input.`,
-    JSON.stringify({ members: buildMembersContext(input.scan, input.lspFacts) }, null, 2),
+    `${systemBase}You design facets: the key exported members (methods/fields/properties) of the L1 entities worth describing. For each, write one concrete sentence on what the member does for the system. The "parent" field MUST be exactly one of the L1 entity names in "l1Entities". Output strict JSON: {"facets":[{"parent":"BillingService","name":"charge","kind":"method","file":"src/billing/charge.ts","responsibility":"…"}]}. Only use entities/members present in the input.`,
+    JSON.stringify(
+      {
+        l1Entities: l1Nodes.map((node) => ({
+          name: node.name,
+          files: node.metadata.files,
+        })),
+        members: buildMembersContext(input.scan, input.lspFacts),
+      },
+      null,
+      2,
+    ),
   );
   const facetNodes = parseDesignNodes(
     asArray(facetRaw?.facets),
@@ -474,6 +617,7 @@ export async function runArchitectureDesignAgent(
     fileSet,
     dirSet,
     structuralByPath,
+    l1Names,
   );
 
   const designed = [...l0Nodes, ...l1Nodes, ...facetNodes];
