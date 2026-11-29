@@ -1626,23 +1626,23 @@ export class ProjectSession {
         // The architecture design is a single agent pass: the model is given
         // the whole structural/LSP picture plus read tools, assembles the
         // design, and submits it. No per-node back-and-forth.
-        const design = await this.runArchitectureDesign(
-          scan,
-          provider as ProviderConfig,
-          settings,
-          null,
-        );
+        const design = await this.runArchitectureDesign(scan, provider as ProviderConfig, settings);
         scan = design.scan;
-        if (design.unrefined.files.length + design.unrefined.modules.length > 0) {
-          this.pendingSemanticUnrefined = design.unrefined;
-        } else {
-          this.pendingSemanticUnrefined = null;
-        }
+        // A failed design (no submission) leaves every unit structural; a
+        // successful one is authoritative and complete.
+        const hasUnrefined = !design.applied;
+        this.pendingSemanticUnrefined = hasUnrefined
+          ? {
+              files: scan.files,
+              modules: scan.nodes.filter(
+                (node) => node.level === "L0" && node.kind !== "system" && node.kind !== "external",
+              ),
+            }
+          : null;
         if (design.summary) {
           semanticSummary = design.summary;
           this.rag.update(this.root, scan, this.snapshot);
         }
-        const hasUnrefined = this.pendingSemanticUnrefined !== null;
         this.scanResult = scan;
         this.scanStatus = {
           ...this.scanStatus,
@@ -1657,15 +1657,13 @@ export class ProjectSession {
         };
         this.emitState();
         if (!initialImport && hasUnrefined) {
-          // Tell the user which parts were not LLM-described so they can
-          // retry instead of silently accepting local templates. The first
-          // scan reports its own failure state below.
+          // Tell the user the design failed so they can retry.
           this.addMessage(
             "assistant",
             "scan",
             this.t("session.semanticPartial", {
-              files: design.unrefined.files.length,
-              modules: design.unrefined.modules.length,
+              files: scan.files.length,
+              modules: this.pendingSemanticUnrefined!.modules.length,
             }),
           );
         }
@@ -1937,10 +1935,8 @@ export class ProjectSession {
     base: ScanResult,
     provider: ProviderConfig,
     settings: AppSettings,
-    only: { files: string[]; modules: string[] } | null,
   ): Promise<{
     scan: ScanResult;
-    unrefined: { files: ScanResult["files"]; modules: ScanResult["nodes"][number][] };
     summary: string;
     applied: boolean;
   }> {
@@ -1960,23 +1956,12 @@ export class ProjectSession {
       signal: this.abortController?.signal ?? new AbortController().signal,
       onUsage: (usage) => this.recordUsage("semantic", provider.model, usage),
       onProgress,
-      only: only ?? undefined,
     });
-    // `only` filters which units count as "expected"; anything in the design
-    // output that still has an empty responsibility is unrefined.
-    const inScope = only ? new Set([...only.files, ...only.modules]) : null;
-    const unrefinedFiles = result.scan.files.filter((file) => {
-      if (inScope && !inScope.has(file.path)) return false;
-      return !file.responsibility.trim();
-    });
-    const unrefinedModules = result.scan.nodes.filter((node) => {
-      if (node.level !== "L0" || node.kind === "system" || node.kind === "external") return false;
-      if (inScope && !inScope.has(node.path ?? "")) return false;
-      return !node.responsibility.trim();
-    });
+    // The LLM-authored design is authoritative: a first scan is complete once
+    // the agent submits a usable design. No per-file "unrefined" bookkeeping —
+    // the model decides the node granularity.
     return {
       scan: result.scan,
-      unrefined: { files: unrefinedFiles, modules: unrefinedModules },
       summary: result.summary,
       applied: result.applied,
     };
@@ -2008,24 +1993,23 @@ export class ProjectSession {
     this.emitState();
     this.abortController = new AbortController();
     try {
-      // Re-scan structural facts so the pending set stays consistent with the
-      // current source, then design only the still-undescribed units.
+      // Re-scan structural facts so the retry sees the current source, then
+      // let the model re-author the architecture.
       const isFirstScan = !this.scanStatus.firstScanComplete;
       const base = await this.refreshFacts(this.abortController.signal);
-      const design = await this.runArchitectureDesign(base, provider as ProviderConfig, settings, {
-        files: pending.files.map((file) => file.path),
-        modules: pending.modules
-          .map((node) => node.path)
-          .filter((path): path is string => Boolean(path)),
-      });
+      const design = await this.runArchitectureDesign(base, provider as ProviderConfig, settings);
       const scan = design.scan;
-      this.pendingSemanticUnrefined =
-        design.unrefined.files.length + design.unrefined.modules.length > 0
-          ? design.unrefined
-          : null;
+      const hasUnrefined = !design.applied;
+      this.pendingSemanticUnrefined = hasUnrefined
+        ? {
+            files: scan.files,
+            modules: scan.nodes.filter(
+              (node) => node.level === "L0" && node.kind !== "system" && node.kind !== "external",
+            ),
+          }
+        : null;
       this.scanResult = scan;
       this.rag.update(this.root, scan, this.snapshot);
-      const hasUnrefined = this.pendingSemanticUnrefined !== null;
 
       // If this retry finished a first scan, establish the architecture
       // directly (no reject) instead of leaving an in-review proposal.

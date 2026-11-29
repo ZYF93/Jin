@@ -1,12 +1,12 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ArchNodeDraft, L1Kind, NodeKind } from "../../../shared/arch/types";
+import type { ArchEdgeDraft, ArchNodeDraft, L1Kind, NodeKind } from "../../../shared/arch/types";
 import type { LspFacts } from "../lsp/client";
 import type { ProviderConfig, ProviderTokenUsage } from "../agent/provider";
 import { resilientProviderFetch } from "../agent/provider";
 import { configuredEkoModules, type EkoModule } from "../agent/eko-runtime";
 import { grepFiles, globFiles } from "../agent/code-search";
-import type { ScanResult, ScannedFile } from "./scanner";
+import type { ScanResult } from "./scanner";
 import { stableIds } from "../ids/stable";
 
 /**
@@ -658,7 +658,7 @@ export async function runArchitectureDesignAgent(
     };
   }
   const repaired = repairParents(submittedNodes(), systemId);
-  const scan = graftDesign(input.scan, repaired);
+  const scan = buildArchitectureScan(input.scan, repaired);
   return {
     scan,
     designed: repaired,
@@ -669,90 +669,117 @@ export async function runArchitectureDesignAgent(
 }
 
 /**
- * Graft the LLM-designed nodes onto a structural scan. The structural scan is
- * authoritative for file/edge facts and stable node ids; the design supplies
- * responsibilities, kinds, domains and parent wiring for L0/L1/facet nodes.
- * Matching is by path (L0/L1) and path+symbol (facets), so the design need
- * not know Jin's stable ids. Anything the design did not cover keeps its
- * structural (empty) description.
+ * Build the architecture scan from the LLM-authored design. The design nodes
+ * ARE the architecture (no preset file/dir tree): a file may map to several
+ * nodes and several files may form one node — the model decides granularity.
+ * The structural scan is used only for facts (which files/imports exist) to
+ * ground the design and rebuild edges. Every designed node's path must be a
+ * real file or directory (validated at submit time), so nothing is invented.
  */
-function graftDesign(scan: ScanResult, designed: ArchNodeDraft[]): ScanResult {
-  const designByPath = new Map<string, ArchNodeDraft>();
-  const designByPathLevel = new Map<string, ArchNodeDraft>();
-  const facetDesign = new Map<string, ArchNodeDraft>();
+function buildArchitectureScan(structural: ScanResult, designed: ArchNodeDraft[]): ScanResult {
+  const systemNode =
+    structural.nodes.find((node) => node.kind === "system") ??
+    ({
+      id: stableIds.system("project"),
+      level: "L0",
+      kind: "system",
+      parentId: null,
+      name: "project",
+      path: "",
+      file: "",
+      symbol: "",
+      responsibility: "",
+      intentId: null,
+      status: "active",
+      metadata: { origin: "scan", scanned: true },
+    } as ArchNodeDraft);
+
+  // Dedupe designed nodes by id (a file mapped twice collapses to one node).
+  const seen = new Set<string>();
+  const nodes: ArchNodeDraft[] = [systemNode];
   for (const node of designed) {
-    if (node.level === "facet") {
-      facetDesign.set(`${node.path}|${node.symbol || node.name}`, node);
-    } else {
-      designByPath.set(node.path, node);
-      designByPathLevel.set(`${node.path}|${node.level}`, node);
-    }
+    if (seen.has(node.id)) continue;
+    seen.add(node.id);
+    nodes.push(node);
   }
-  const designFor = (node: ArchNodeDraft): ArchNodeDraft | undefined => {
-    if (node.level === "facet") {
-      return (
-        facetDesign.get(`${node.path}|${node.symbol}`) ??
-        facetDesign.get(`${node.path}|${node.name}`)
-      );
+
+  // Map each source file to the designed node that best represents it, so the
+  // file facts (kind/responsibility) and import edges can be attached to the
+  // authored tree. Prefer an L1 node on the exact path, else the deepest L0
+  // directory that contains the file.
+  const l1ByPath = new Map<string, ArchNodeDraft>();
+  const l0ByPath = new Map<string, ArchNodeDraft>();
+  for (const node of designed) {
+    if (node.level === "L1") l1ByPath.set(node.path, node);
+    else if (node.level === "L0") l0ByPath.set(node.path, node);
+  }
+  const nodeForFile = (path: string): ArchNodeDraft | null => {
+    const exact = l1ByPath.get(path);
+    if (exact) return exact;
+    let dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+    while (dir) {
+      const match = l0ByPath.get(dir);
+      if (match) return match;
+      const next = dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : "";
+      if (!next) break;
+      dir = next;
     }
-    if (node.level === "L0")
-      return designByPathLevel.get(`${node.path}|L0`) ?? designByPath.get(node.path);
-    return designByPathLevel.get(`${node.path}|L1`) ?? designByPath.get(node.path);
+    return null;
   };
 
-  const files = scan.files.map((file) => {
-    const design = designFor(nodeFromPath(file));
-    if (!design) return file;
+  // File facts: keep every structural file, but mirror the covering node's
+  // kind/responsibility so file-level views agree with the authored tree.
+  const files = structural.files.map((file) => {
+    const cover = nodeForFile(file.path);
+    if (!cover || cover.level === "L0") return file;
     const kind =
-      design.kind === "method" || design.kind === "field" || design.kind === "property"
+      cover.kind === "method" || cover.kind === "field" || cover.kind === "property"
         ? file.kind
-        : (design.kind as L1Kind);
-    return {
-      ...file,
-      kind,
-      responsibility: design.responsibility || file.responsibility,
-    };
+        : (cover.kind as L1Kind);
+    return { ...file, kind, responsibility: cover.responsibility || file.responsibility };
   });
 
-  const nodes = scan.nodes.map((node) => {
-    const design = designFor(node);
-    if (!design) return node;
-    return {
-      ...node,
-      kind: design.kind || node.kind,
-      responsibility: design.responsibility || node.responsibility,
-      metadata: {
-        ...node.metadata,
-        ...(typeof design.metadata.domain === "string"
-          ? { domain: design.metadata.domain, domains: [design.metadata.domain] }
-          : {}),
-        semantic: true,
-      },
-    };
-  });
+  // Edges: "contains" from the authored parents, plus structural imports
+  // remapped to the covering nodes (dropped when a file has no authored node).
+  const nodeIds = new Set(nodes.map((node) => node.id));
+  const edgeKeys = new Set<string>();
+  const edges: ArchEdgeDraft[] = [];
+  const addEdge = (from: string, kind: ArchEdgeDraft["kind"], to: string): void => {
+    if (from === to || !nodeIds.has(from) || !nodeIds.has(to)) return;
+    const key = `${from}|${kind}|${to}`;
+    if (edgeKeys.has(key)) return;
+    edgeKeys.add(key);
+    edges.push({
+      id: stableIds.edge(from, kind, to),
+      from,
+      to,
+      kind,
+      metadata: { origin: "scan" },
+    });
+  };
+  for (const node of nodes) {
+    if (node.parentId) addEdge(node.parentId, "contains", node.id);
+  }
+  for (const edge of structural.edges) {
+    if (edge.kind !== "depends_on") continue;
+    const fromFile = structural.nodes.find((node) => node.id === edge.from);
+    const toFile = structural.nodes.find((node) => node.id === edge.to);
+    if (!fromFile || !toFile) continue;
+    const fromNode = nodeForFile(fromFile.path);
+    const toNode = nodeForFile(toFile.path);
+    if (fromNode && toNode) addEdge(fromNode.id, "depends_on", toNode.id);
+  }
 
   return {
-    ...scan,
+    ...structural,
     files,
     nodes,
-    stats: { ...scan.stats },
-  };
-}
-
-function nodeFromPath(file: ScannedFile): ArchNodeDraft {
-  return {
-    id: "",
-    level: "L1",
-    kind: file.kind,
-    parentId: null,
-    name: file.title,
-    path: file.path,
-    file: file.path,
-    symbol: "",
-    responsibility: "",
-    intentId: null,
-    status: "active",
-    metadata: {},
+    edges,
+    stats: {
+      ...structural.stats,
+      nodes: nodes.length,
+      edges: edges.length,
+    },
   };
 }
 

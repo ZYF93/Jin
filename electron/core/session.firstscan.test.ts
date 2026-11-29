@@ -48,25 +48,35 @@ function makeDesigner(
 ): (input: ArchitectureDesignInput) => Promise<ArchitectureDesignResult> {
   return async (input) => {
     const scan = input.scan;
+    // A successful design is authoritative and complete; a failed one leaves
+    // the structural scan untouched (applied:false) to exercise the retry path.
+    if (!fillAll) {
+      return {
+        scan,
+        designed: [],
+        warnings: ["design failed"],
+        applied: false,
+        summary: "failed",
+      } as unknown as ArchitectureDesignResult;
+    }
     const nodes = scan.nodes.map((node) => {
       if (node.kind === "system" || node.kind === "external") return node;
-      const responsibility = fillAll
-        ? `${node.name} does what it says for the system.`
-        : node.level === "L0"
-          ? "Coordinates its children."
-          : "";
-      return { ...node, responsibility, metadata: { ...node.metadata, semantic: true } };
+      return {
+        ...node,
+        responsibility: `${node.name} does what it says for the system.`,
+        metadata: { ...node.metadata, semantic: true },
+      };
     });
-    const files = scan.files.map((file) =>
-      fillAll ? { ...file, responsibility: `${file.title} role.` } : file,
-    );
-    const unrefined = !fillAll;
+    const files = scan.files.map((file) => ({
+      ...file,
+      responsibility: `${file.title} role.`,
+    }));
     return {
       scan: { ...scan, nodes, files },
       designed: nodes,
       warnings: [],
       applied: true,
-      summary: unrefined ? "partial" : "complete",
+      summary: "complete",
     } as unknown as ArchitectureDesignResult;
   };
 }
