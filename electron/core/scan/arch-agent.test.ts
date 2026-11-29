@@ -2,7 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { runArchitectureDesignAgent } from "./arch-agent";
 import type { ScanResult } from "./scanner";
 
-/** A minimal structural scan: one directory, two files. */
+/** A minimal structural scan: one directory, two files, an import edge. */
 function scanFixture(): ScanResult {
   const files = [
     {
@@ -82,7 +82,7 @@ function scanFixture(): ScanResult {
     ],
     edges: [
       {
-        id: "edge-router-billing",
+        id: "e1",
         from: "file-router",
         to: "file-billing",
         kind: "depends_on",
@@ -96,71 +96,83 @@ function scanFixture(): ScanResult {
   };
 }
 
-type ToolLike = { name: string; execute: (args: Record<string, unknown>) => Promise<unknown> };
-
-/**
- * A fake Eko module. Its Agent stores the tools; its Eko.execute finds the
- * submit_architecture tool and calls it with a hand-built design. No real LLM.
- */
-function fakeEkoModule(nodes: Array<Record<string, unknown>>): unknown {
-  class Agent {
-    tools: ToolLike[];
-    constructor(opts: { tools: ToolLike[] }) {
-      this.tools = opts.tools;
-    }
-    async extSysPrompt(): Promise<string> {
-      return "";
-    }
-  }
-  class Eko {
-    readonly agent: Agent;
-    constructor(opts: { agents: Agent[] }) {
-      this.agent = opts.agents[0];
-    }
-    async initContext(): Promise<void> {}
-    async execute() {
-      const submit = this.agent.tools.find((tool) => tool.name === "submit_architecture");
-      if (submit) await submit.execute({ nodes } as never);
-      return { success: true, result: "ok", stopReason: "complete" };
-    }
-    abortTask(): void {}
-    deleteTask(): void {}
-  }
-  return {
-    Agent,
-    Eko,
-    buildSimpleAgentWorkflow: () => ({}),
-    config: { maxReactNum: 0 },
+/** A `complete` stub that answers each round (L0/L1/facets) with fixed JSON. */
+function completeStub(answers: {
+  modules?: Array<Record<string, unknown>>;
+  files?: Array<Record<string, unknown>>;
+  facets?: Array<Record<string, unknown>>;
+}): (system: string, user: string) => Promise<Record<string, unknown>> {
+  return async (system) => {
+    if (/L0 module layer/i.test(system)) return { modules: answers.modules ?? [] };
+    if (/L1 file layer/i.test(system)) return { files: answers.files ?? [] };
+    if (/design facets/i.test(system)) return { facets: answers.facets ?? [] };
+    return {};
   };
 }
 
-describe("runArchitectureDesignAgent", () => {
-  it("grafts a submitted design onto the scan and drops invented paths", async () => {
-    const module = fakeEkoModule([
-      { level: "L1", path: "src/billing.ts", kind: "service", responsibility: "Charges cards." },
-      { level: "L1", path: "src/invented.ts", kind: "service", responsibility: "Invented." },
-    ]);
-    const result = await runArchitectureDesignAgent({
-      root: "/tmp/p",
-      provider: {
-        kind: "openai-compatible",
-        baseUrl: "https://x/v1",
-        model: "m",
-        apiKey: "k",
-      } as never,
-      scan: scanFixture(),
-      signal: new AbortController().signal,
-      load: () => Promise.resolve(module as never),
+const baseInput = (complete: (s: string, u: string) => Promise<Record<string, unknown>>) => ({
+  root: "/tmp/p",
+  provider: {
+    kind: "openai-compatible",
+    baseUrl: "https://x/v1",
+    model: "m",
+    apiKey: "k",
+  } as never,
+  scan: scanFixture(),
+  signal: new AbortController().signal,
+  complete,
+});
+
+describe("runArchitectureDesignAgent (layered L0/L1/facets)", () => {
+  it("authors L0/L1/facets across three rounds and drops invented paths", async () => {
+    const complete = completeStub({
+      modules: [
+        { path: "src", name: "src", kind: "module", responsibility: "Holds billing and routing." },
+      ],
+      files: [
+        {
+          path: "src/billing.ts",
+          kind: "service",
+          responsibility: "Charges cards.",
+          parentPath: "src",
+        },
+        { path: "src/invented.ts", kind: "service", responsibility: "Invented." },
+      ],
+      facets: [
+        {
+          path: "src/billing.ts",
+          name: "charge",
+          symbol: "charge",
+          kind: "method",
+          responsibility: "Issues a charge.",
+        },
+      ],
     });
+    const result = await runArchitectureDesignAgent(baseInput(complete));
+
     expect(result.applied).toBe(true);
-    const billing = result.scan.files.find((file) => file.path === "src/billing.ts");
+    const l0 = result.scan.nodes.find((node) => node.level === "L0" && node.path === "src");
+    expect(l0?.responsibility).toBe("Holds billing and routing.");
+    const billing = result.scan.nodes.find(
+      (node) => node.level === "L1" && node.path === "src/billing.ts",
+    );
     expect(billing?.responsibility).toBe("Charges cards.");
-    expect(result.scan.files.some((file) => file.path === "src/invented.ts")).toBe(false);
+    // Invented file dropped.
+    expect(result.scan.nodes.some((node) => node.path === "src/invented.ts")).toBe(false);
+    // Facet authored and parented under the L1 file.
+    const facet = result.scan.nodes.find(
+      (node) => node.level === "facet" && node.name === "charge",
+    );
+    expect(facet?.responsibility).toBe("Issues a charge.");
+    expect(facet?.parentId).toBe(billing?.id);
+    // Import edge remapped onto authored nodes.
+    expect(result.scan.edges.some((edge) => edge.kind === "depends_on")).toBe(true);
+    // Summary reports per-layer counts.
+    expect(result.summary).toMatch(/L0.*L1.*facet/);
   });
 
-  it("leaves the scan untouched when the agent submits no usable design", async () => {
-    const module = fakeEkoModule([]);
-    const input = scanFixture();
+  it("keeps the structural scan when every round yields nothing", async () => {
+    const scan = scanFixture();
     const result = await runArchitectureDesignAgent({
       root: "/tmp/p",
       provider: {
@@ -169,65 +181,25 @@ describe("runArchitectureDesignAgent", () => {
         model: "m",
         apiKey: "k",
       } as never,
-      scan: input,
+      scan,
       signal: new AbortController().signal,
-      load: () => Promise.resolve(module as never),
+      complete: completeStub({}),
     });
     expect(result.applied).toBe(false);
-    expect(result.scan).toBe(input);
+    expect(result.scan).toBe(scan);
   });
 
-  it("makes the LLM-authored nodes authoritative (not a preset file tree)", async () => {
-    // The model groups the two files under ONE L0 module and adds a cross-file
-    // L1 node — a shape the structural file tree could never produce.
-    const module = fakeEkoModule([
-      {
-        level: "L0",
-        path: "src",
-        kind: "module",
-        name: "src",
-        responsibility: "Holds the whole billing+routing subsystem.",
-      },
-      {
-        level: "L1",
-        path: "src/billing.ts",
-        kind: "service",
-        name: "billing",
-        responsibility: "Charges cards.",
-      },
-      {
-        level: "L1",
-        path: "src/router.ts",
-        kind: "route",
-        name: "router",
-        responsibility: "Routes requests to billing.",
-      },
-    ]);
-    const result = await runArchitectureDesignAgent({
-      root: "/tmp/p",
-      provider: {
-        kind: "openai-compatible",
-        baseUrl: "https://x/v1",
-        model: "m",
-        apiKey: "k",
-      } as never,
-      scan: scanFixture(),
-      signal: new AbortController().signal,
-      load: () => Promise.resolve(module as never),
+  it("still applies a partial design when only L1 succeeds", async () => {
+    const complete = completeStub({
+      files: [{ path: "src/router.ts", kind: "route", responsibility: "Routes requests." }],
     });
+    const result = await runArchitectureDesignAgent(baseInput(complete));
     expect(result.applied).toBe(true);
-    // The authored nodes are present with their LLM responsibilities.
-    const l0 = result.scan.nodes.find((node) => node.level === "L0" && node.path === "src");
-    expect(l0?.responsibility).toBe("Holds the whole billing+routing subsystem.");
     const router = result.scan.nodes.find(
       (node) => node.level === "L1" && node.path === "src/router.ts",
     );
-    expect(router?.responsibility).toBe("Routes requests to billing.");
-    // The system root is preserved as the parent of the authored L0.
-    const system = result.scan.nodes.find((node) => node.kind === "system");
-    expect(system).toBeDefined();
-    expect(l0?.parentId).toBe(system?.id);
-    // Import edge (billing -> router's dependency) is remapped onto authored nodes.
-    expect(result.scan.edges.some((edge) => edge.kind === "depends_on")).toBe(true);
+    expect(router?.responsibility).toBe("Routes requests.");
+    // System root preserved as the fallback parent.
+    expect(result.scan.nodes.find((node) => node.kind === "system")).toBeDefined();
   });
 });
