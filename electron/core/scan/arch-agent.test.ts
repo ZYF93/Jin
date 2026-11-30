@@ -255,4 +255,51 @@ describe("runArchitectureDesignAgent (layered L0/L1/facets)", () => {
     // System root preserved as the fallback parent.
     expect(result.scan.nodes.find((node) => node.kind === "system")).toBeDefined();
   });
+
+  it("keeps an L1 entity that names its files via `path` instead of `files`", async () => {
+    // A weaker model may emit a single `path` (or `parentPath`) instead of a
+    // `files` array. The parser must still keep the entity rather than drop
+    // the whole L1 layer when `files` is absent.
+    const complete = completeStub({
+      entities: [
+        {
+          name: "BillingService",
+          kind: "service",
+          responsibility: "Charges.",
+          path: "src/billing.ts",
+        },
+      ],
+    });
+    const result = await runArchitectureDesignAgent(baseInput(complete));
+    expect(result.applied).toBe(true);
+    const billing = result.scan.nodes.find(
+      (node) => node.level === "L1" && node.name === "BillingService",
+    );
+    expect(billing?.metadata.files).toEqual(["src/billing.ts"]);
+  });
+
+  it("writes L1 responsibilities in Chinese when the rules require it", async () => {
+    // The rules text fixing a Chinese answer language must be honored for the
+    // structured responsibility fields, not just chat replies.
+    const complete = completeStub({
+      entities: [
+        {
+          name: "BillingService",
+          kind: "service",
+          responsibility: "处理客户卡片的扣款并持久化账单记录。",
+          files: ["src/billing.ts"],
+        },
+      ],
+    });
+    const input = baseInput(complete);
+    const result = await runArchitectureDesignAgent({
+      ...input,
+      rules: "GLOBAL RULES:\n- 总是使用中文回答",
+    });
+    expect(result.applied).toBe(true);
+    const billing = result.scan.nodes.find(
+      (node) => node.level === "L1" && node.name === "BillingService",
+    );
+    expect(billing?.responsibility).toMatch(/[\u4e00-\u9fff]/);
+  });
 });

@@ -184,12 +184,20 @@ function parseDesignNodes(
       if (!responsibility) continue;
       const name = cleanText(raw.name, 64);
       if (!name || seen.has(name)) continue;
-      // An L1 entity maps to one or more real source files. Every listed file
-      // must exist; the entity is dropped when it names no real file.
+      // An L1 entity maps to one or more real source files. Prefer the explicit
+      // `files` list; fall back to a single `path`/`parentPath` when the model
+      // omits `files` (older habits / weaker models). Keep the entity if at
+      // least one real file is named, so a single malformed list cannot nuke
+      // the whole L1 layer.
       const rawFiles = Array.isArray(raw.files) ? raw.files : null;
-      const files = (rawFiles ?? [])
-        .map((value) => relPath(value))
-        .filter((value): value is string => value !== null && fileSet.has(value));
+      const candidates: unknown[] = rawFiles ? [...rawFiles] : [raw.path, raw.file, raw.parentPath];
+      const files = [
+        ...new Set(
+          candidates
+            .map((value) => relPath(value))
+            .filter((value): value is string => value !== null && fileSet.has(value)),
+        ),
+      ];
       if (files.length === 0) continue;
       seen.add(name);
       const kind = validKindFor("L1", raw.kind, structuralByPath.get(files[0])?.kind);
@@ -531,6 +539,17 @@ export async function runArchitectureDesignAgent(
       }));
 
   const systemBase = input.rules?.trim() ? `${input.rules.trim()}\n\n` : "";
+  // If the user's AGENTS.md rules fix an answer language, responsibilities in
+  // the JSON must follow it — otherwise a free/weak model defaults to English
+  // for structured fields even when the rules say "always answer in Chinese".
+  const rulesText = (input.rules ?? "").toLowerCase();
+  const wantsChinese =
+    /中文|chinese|cn\b|简体中文/.test(rulesText) &&
+    !/english only|用英文|english only/.test(rulesText);
+  const languageDirective = wantsChinese
+    ? " Write every node's \"responsibility\" (and any free-text field) in 简体中文, per the user's rules — even though the field names stay in English.\n\n"
+    : "";
+  const systemPrompt = (body: string): string => `${systemBase}${languageDirective}${body}`;
 
   const runRound = async (
     label: string,
@@ -558,7 +577,9 @@ export async function runArchitectureDesignAgent(
   input.onProgress?.("designing L0 modules");
   const l0Raw = await runRound(
     "L0",
-    `${systemBase}You design the L0 module layer of a project's architecture. Group the code into L0 modules/domains based on the directory layout and per-directory symbol counts. Output strict JSON: {"modules":[{"path":"src/billing","name":"billing","kind":"module|layer|domain","responsibility":"one concrete sentence on what this module does for the system","domain":"optional"}]}. path must be a real directory. Do not restate the name.`,
+    systemPrompt(
+      `You design the L0 module layer of a project's architecture. Group the code into L0 modules/domains based on the directory layout and per-directory symbol counts. Output strict JSON: {"modules":[{"path":"src/billing","name":"billing","kind":"module|layer|domain","responsibility":"one concrete sentence on what this module does for the system","domain":"optional"}]}. path must be a real directory. Do not restate the name.`,
+    ),
     JSON.stringify({ layout: buildLayoutContext(input.scan) }, null, 2),
   );
   const l0Nodes = parseDesignNodes(
@@ -574,7 +595,9 @@ export async function runArchitectureDesignAgent(
   input.onProgress?.("designing L1 entities");
   const l1Raw = await runRound(
     "L1",
-    `${systemBase}You design the L1 entity layer: the semantic units (classes, services, components, repositories, routes, stores, types, tables) the system is built from. Each entity is one logical unit, NOT one file — an entity may span several files and a file may contain several entities. For each, choose its kind (component/hook/entity/service/repository/route/store/type/module/function/table/schema/config), write one concrete sentence on what it does for the system (not what it is), and list the real source file(s) it lives in. Output strict JSON: {"entities":[{"name":"BillingService","kind":"service","responsibility":"…","files":["src/billing/charge.ts","src/billing/refund.ts"],"domain":"optional"}]}. Use only file paths present in the input.`,
+    systemPrompt(
+      `You design the L1 entity layer: the semantic units (classes, services, components, repositories, routes, stores, types, tables) the system is built from. Each entity is one logical unit, NOT one file — an entity may span several files and a file may contain several entities. For each, choose its kind (component/hook/entity/service/repository/route/store/type/module/function/table/schema/config), write one concrete sentence on what it does for the system (not what it is), and list the real source file(s) it lives in. Output strict JSON: {"entities":[{"name":"BillingService","kind":"service","responsibility":"…","files":["src/billing/charge.ts","src/billing/refund.ts"],"domain":"optional"}]}. Use only file paths present in the input.`,
+    ),
     JSON.stringify(
       {
         modules: l0Nodes.map((node) => node.path),
@@ -598,7 +621,9 @@ export async function runArchitectureDesignAgent(
   input.onProgress?.("designing facets");
   const facetRaw = await runRound(
     "facets",
-    `${systemBase}You design facets: the key exported members (methods/fields/properties) of the L1 entities worth describing. For each, write one concrete sentence on what the member does for the system. The "parent" field MUST be exactly one of the L1 entity names in "l1Entities". Output strict JSON: {"facets":[{"parent":"BillingService","name":"charge","kind":"method","file":"src/billing/charge.ts","responsibility":"…"}]}. Only use entities/members present in the input.`,
+    systemPrompt(
+      `You design facets: the key exported members (methods/fields/properties) of the L1 entities worth describing. For each, write one concrete sentence on what the member does for the system. The "parent" field MUST be exactly one of the L1 entity names in "l1Entities". Output strict JSON: {"facets":[{"parent":"BillingService","name":"charge","kind":"method","file":"src/billing/charge.ts","responsibility":"…"}]}. Only use entities/members present in the input.`,
+    ),
     JSON.stringify(
       {
         l1Entities: l1Nodes.map((node) => ({
