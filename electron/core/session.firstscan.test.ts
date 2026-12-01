@@ -56,6 +56,7 @@ function makeDesigner(
         designed: [],
         warnings: ["design failed"],
         applied: false,
+        complete: false,
         summary: "failed",
       } as unknown as ArchitectureDesignResult;
     }
@@ -76,6 +77,7 @@ function makeDesigner(
       designed: nodes,
       warnings: [],
       applied: true,
+      complete: true,
       summary: "complete",
     } as unknown as ArchitectureDesignResult;
   };

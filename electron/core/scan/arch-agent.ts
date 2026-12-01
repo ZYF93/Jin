@@ -40,9 +40,29 @@ export interface ArchitectureDesignInput {
   rules?: string;
   temperature?: number;
   maxTokens?: number;
+  /**
+   * Nodes already committed in earlier scans (marked `semantic`). The agent
+   * reuses them instead of re-authoring: L0 paths and L1 entities present here
+   * are skipped, so a rescan resumes rather than starting over from L0.
+   */
+  existingNodes?: ArchNodeDraft[];
   signal: AbortSignal;
   onUsage?: (usage: ProviderTokenUsage) => void;
   onProgress?: (message: string) => void;
+  /**
+   * Incremental commit hook. Fired after the L0 layer is designed and again
+   * after each L1 module round completes, delivering the design built *so far*
+   * plus whether it is complete. The session commits each partial design to the
+   * WAL, so a scan interrupted by rate limits / a crash resumes from the last
+   * committed layer instead of starting over. `complete` is true on the final
+   * call (or when no further progress is possible).
+   */
+  onCommit?: (progress: {
+    scan: ScanResult;
+    designed: ArchNodeDraft[];
+    summary: string;
+    complete: boolean;
+  }) => void | Promise<void>;
   /** Override the completion primitive (tests). Defaults to completeJson. */
   complete?: (
     system: string,
@@ -62,8 +82,10 @@ export interface ArchitectureDesignResult {
   /** The LLM-authored L0/L1/facet nodes that were applied. */
   designed: ArchNodeDraft[];
   warnings: string[];
-  /** True when at least one layer produced a usable design. */
+  /** True when at least the L0 layer was designed (partial L1/facets allowed). */
   applied: boolean;
+  /** True when the design finished (all L1 modules + facets), not just partial. */
+  complete: boolean;
   summary: string;
 }
 
@@ -643,21 +665,61 @@ export async function runArchitectureDesignAgent(
     ),
     JSON.stringify({ layout: buildLayoutContext(input.scan) }, null, 2),
   );
-  const l0Nodes = parseDesignNodes(
-    asArray(l0Raw?.modules),
-    "L0",
-    fileSet,
-    dirSet,
-    structuralByPath,
-  );
+  let l0Nodes = parseDesignNodes(asArray(l0Raw?.modules), "L0", fileSet, dirSet, structuralByPath);
+  let l1Nodes: ArchNodeDraft[] = [];
+  const l1Names = new Set<string>();
+  // Resume: reuse L0/L1 nodes committed in earlier scans instead of re-authoring
+  // them. This is what makes a second scan pick up where the first left off
+  // instead of restarting from L0.
+  const existing = (input.existingNodes ?? []).filter((node) => node.metadata?.semantic === true);
+  const committedL0Paths = new Set<string>();
+  const committedL1Names = new Set<string>();
+  const existingL0 = existing.filter((node) => node.level === "L0");
+  const existingL1 = existing.filter((node) => node.level === "L1");
+  const existingFacet = existing.filter((node) => node.level === "facet");
+  for (const node of existingL0) committedL0Paths.add(node.path);
+  for (const node of existingL1) committedL1Names.add(node.name);
+  // Drop newly-authored L0 that duplicate a committed one (keep the committed).
+  l0Nodes = l0Nodes.filter((node) => !committedL0Paths.has(node.path));
+  l0Nodes = [...existingL0, ...l0Nodes];
+  l1Nodes = [...existingL1, ...existingFacet];
+  for (const node of existingL1) l1Names.add(node.name);
+  // Seed the L1 "done" set with committed entities so their module rounds skip.
+  const committedL1ByModule = new Map<string, Set<string>>();
+  for (const node of existingL1) {
+    const module = typeof node.metadata?.module === "string" ? node.metadata.module : "";
+    const set = committedL1ByModule.get(module) ?? new Set<string>();
+    set.add(node.name);
+    committedL1ByModule.set(module, set);
+  }
+
+  // Incremental commit: after each meaningful progress step (L0 done, each L1
+  // module done, facets done) hand the design-built-so-far to the session so it
+  // can persist it. An interrupted scan then resumes from the last commit.
+  const commitProgress = async (designed: ArchNodeDraft[], complete: boolean): Promise<void> => {
+    if (!input.onCommit || designed.length === 0) return;
+    const l0Count = designed.filter((node) => node.level === "L0").length;
+    const l1Count = designed.filter((node) => node.level === "L1").length;
+    const facetCount = designed.filter((node) => node.level === "facet").length;
+    const systemId =
+      input.scan.nodes.find((node) => node.kind === "system")?.id ?? stableIds.system("project");
+    const repaired = repairParents(designed, systemId);
+    const partialScan = buildArchitectureScan(input.scan, repaired);
+    await input.onCommit({
+      scan: partialScan,
+      designed: repaired,
+      summary: `Architecture designed: ${repaired.length} nodes (${l0Count} L0, ${l1Count} L1, ${facetCount} facets).`,
+      complete,
+    });
+  };
+  // Commit the L0 layer as soon as it is done, even before L1/facets.
+  await commitProgress(l0Nodes, false);
 
   // Round 2 — L1 entities, authored *per L0 module* so each round's context is
   // small enough that a free model actually returns entities (a single whole-
   // repo L1 round blows up and returns empty on large projects). Files not
   // under any authored L0 are handled by a final ungrouped pass.
   input.onProgress?.("designing L1 entities");
-  const l1Nodes: ArchNodeDraft[] = [];
-  const l1Names = new Set<string>();
   const filesForModule = (modulePath: string): string[] =>
     input.scan.files
       .filter((file) => file.path.startsWith(`${modulePath}/`))
@@ -723,20 +785,24 @@ export async function runArchitectureDesignAgent(
       l1Names.add(node.name);
     }
   };
-  // Run L1 rounds concurrently across modules (bounded). Skip external/system
-  // modules that own no source files, and cap the number of module rounds.
+  // Run L1 rounds serially per module so we can commit after each one. (A free
+  // model is slow; serial keeps incremental checkpoints fine-grained. Rate
+  // limits are absorbed by runRound's backoff.) Skip external/system modules
+  // that own no source files, and cap the number of module rounds.
   const l1Modules = l0Nodes
     .filter((module) => filesForModule(module.path).length > 0)
     .slice(0, MAX_L1_ROUNDS);
-  await runParallel(
-    l1Modules.map(
-      (module) => () =>
-        runRound(`L1/${module.path}`, l1PromptFor(module), l1UserFor(module)).then((raw) => {
-          ingestL1(raw, module);
-          return raw;
-        }),
-    ),
-  );
+  let l1RoundsCompleted = false;
+  for (const module of l1Modules) {
+    if (input.signal.aborted) break;
+    // Resume: skip a module that already has committed L1 entities — its
+    // entities are already in the design, so there is nothing new to author.
+    if ((committedL1ByModule.get(module.path) ?? new Set<string>()).size > 0) continue;
+    const raw = await runRound(`L1/${module.path}`, l1PromptFor(module), l1UserFor(module));
+    ingestL1(raw, module);
+    await commitProgress([...l0Nodes, ...l1Nodes], false);
+  }
+  l1RoundsCompleted = !input.signal.aborted && l1Modules.length > 0;
   // Ungrouped files: real files not under any authored L0.
   const covered = new Set(l0Nodes.map((module) => module.path));
   const ungroupedFiles = input.scan.files.filter(
@@ -776,6 +842,7 @@ export async function runArchitectureDesignAgent(
       ),
     );
     ingestL1(raw, null);
+    await commitProgress([...l0Nodes, ...l1Nodes], false);
   }
 
   // Round 3 — facets, scoped per L1 entity, run concurrently (bounded).
@@ -832,11 +899,13 @@ export async function runArchitectureDesignAgent(
 
   const designed = [...l0Nodes, ...l1Nodes, ...facetNodes];
   if (designed.length === 0) {
+    await commitProgress([], true);
     return {
       scan: input.scan,
       designed: [],
       warnings: [...warnings, "Architecture design produced no usable nodes in any round."],
       applied: false,
+      complete: false,
       summary: "Architecture design produced no usable design.",
     };
   }
@@ -846,11 +915,14 @@ export async function runArchitectureDesignAgent(
   const repaired = repairParents(designed, systemId);
   const scan = buildArchitectureScan(input.scan, repaired);
   input.onProgress?.(`architecture designed: ${repaired.length} nodes`);
+  // Final commit of the complete design.
+  await commitProgress(repaired, l1RoundsCompleted);
   return {
     scan,
     designed: repaired,
     warnings,
     applied: true,
+    complete: l1RoundsCompleted,
     summary: `Architecture designed: ${repaired.length} nodes (${l0Nodes.length} L0, ${l1Nodes.length} L1, ${facetNodes.length} facets).`,
   };
 }

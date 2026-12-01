@@ -19,6 +19,7 @@ import { translate, type MessageKey, type TranslationParams } from "../../shared
 import { isProviderConfigured } from "../../shared/provider";
 import type {
   ArchNode,
+  ArchNodeDraft,
   ArchOp,
   ArchSnapshot,
   Actor,
@@ -1628,9 +1629,12 @@ export class ProjectSession {
         // design, and submits it. No per-node back-and-forth.
         const design = await this.runArchitectureDesign(scan, provider as ProviderConfig, settings);
         scan = design.scan;
-        // A failed design (no submission) leaves every unit structural; a
-        // successful one is authoritative and complete.
-        const hasUnrefined = !design.applied;
+        // The LLM design commits incrementally (L0, then each L1 module) via
+        // onCommit, so even a not-yet-complete design has persisted its
+        // finished layers. "Unrefined" now means the design has not finished
+        // (some L1/facets remain), which leaves a retry pending — the next
+        // scan resumes from the last commit rather than restarting from L0.
+        const hasUnrefined = !design.complete;
         this.pendingSemanticUnrefined = hasUnrefined
           ? {
               files: scan.files,
@@ -1939,12 +1943,16 @@ export class ProjectSession {
     scan: ScanResult;
     summary: string;
     applied: boolean;
+    complete: boolean;
   }> {
     const onProgress = (message: string): void => {
       this.scanStatus = { ...this.scanStatus, phase: "scanning", message };
       this.emitState();
     };
     const runner = this.deps.designArchitecture ?? runArchitectureDesignAgent;
+    // Resume: hand the agent whatever is already committed so it skips L0/L1
+    // that were authored in earlier (possibly interrupted) scans instead of
+    // restarting from L0 every time.
     const result = await runner({
       root: this.root,
       provider,
@@ -1956,15 +1964,68 @@ export class ProjectSession {
       signal: this.abortController?.signal ?? new AbortController().signal,
       onUsage: (usage) => this.recordUsage("semantic", provider.model, usage),
       onProgress,
+      existingNodes: Object.values(this.snapshot.nodes),
+      onCommit: (progress) => this.commitArchitectureIncrement(progress),
     });
-    // The LLM-authored design is authoritative: a first scan is complete once
-    // the agent submits a usable design. No per-file "unrefined" bookkeeping —
-    // the model decides the node granularity.
+    // The LLM-authored design is authoritative. `applied` = at least L0 done;
+    // `complete` = the whole design finished (all L1 modules + facets).
     return {
       scan: result.scan,
       summary: result.summary,
       applied: result.applied,
+      complete: result.complete,
     };
+  }
+
+  /**
+   * Persist an incremental architecture commit (L0 done, or one more L1 module
+   * done). Only new nodes/edges are appended, so repeated commits never
+   * duplicate. This lets a scan interrupted by rate limits or a crash resume
+   * from the last checkpoint on the next run.
+   */
+  private async commitArchitectureIncrement(progress: {
+    scan: ScanResult;
+    designed: ArchNodeDraft[];
+    complete: boolean;
+  }): Promise<void> {
+    if (progress.complete) return; // final commit is handled by the caller
+    const result = diffScanToOps(this.snapshot, progress.scan);
+    const addOps = result.ops.filter((op) => op.op === "node.add" || op.op === "edge.add");
+    if (addOps.length === 0) return;
+    const intent: Intent = {
+      id: ulid(),
+      versionId: ulid(),
+      title: this.t("session.syncTitle.import"),
+      goal: this.t("session.syncGoal.import", { files: progress.scan.stats.files }),
+      tasks: [
+        {
+          id: ulid(),
+          title: this.t("session.syncTask.import"),
+          status: "pending",
+          dependsOn: [],
+          acceptance: [
+            this.t("session.syncAcceptance.import.1"),
+            this.t("session.syncAcceptance.import.2"),
+            this.t("session.syncAcceptance.import.3"),
+          ],
+        },
+      ],
+      nodeIntents: scanNodeIntents(progress.designed),
+      author: this.currentActor(),
+      createdAt: nowIso(),
+      mode: "architecture",
+    };
+    try {
+      const proposal = this.makeProposal(intent, addOps, [], null);
+      proposal.architectureOnly = true;
+      this.appendBundle(proposal, "approved", "");
+      this.rag.update(this.root, progress.scan, this.snapshot);
+      this.emitState();
+    } catch {
+      // An incremental commit that conflicts (e.g. snapshot shifted mid-scan)
+      // must not abort the whole scan; the next commit / final commit still
+      // picks up the diff.
+    }
   }
 
   /**
@@ -1999,7 +2060,7 @@ export class ProjectSession {
       const base = await this.refreshFacts(this.abortController.signal);
       const design = await this.runArchitectureDesign(base, provider as ProviderConfig, settings);
       const scan = design.scan;
-      const hasUnrefined = !design.applied;
+      const hasUnrefined = !design.complete;
       this.pendingSemanticUnrefined = hasUnrefined
         ? {
             files: scan.files,

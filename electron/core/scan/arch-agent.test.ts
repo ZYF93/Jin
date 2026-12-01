@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { runArchitectureDesignAgent } from "./arch-agent";
+import { runArchitectureDesignAgent, type ArchitectureDesignInput } from "./arch-agent";
 import type { ScanResult } from "./scanner";
 
 /** A minimal structural scan: one directory, two files, an import edge. */
@@ -110,7 +110,15 @@ function completeStub(answers: {
   };
 }
 
-const baseInput = (complete: (s: string, u: string) => Promise<Record<string, unknown>>) => ({
+const baseInput = (
+  complete: (s: string, u: string) => Promise<Record<string, unknown>>,
+): Omit<ArchitectureDesignInput, "root" | "provider" | "scan" | "signal" | "complete"> & {
+  root: string;
+  provider: never;
+  scan: ScanResult;
+  signal: AbortSignal;
+  complete: (s: string, u: string) => Promise<Record<string, unknown>>;
+} => ({
   root: "/tmp/p",
   provider: {
     kind: "openai-compatible",
@@ -170,6 +178,75 @@ describe("runArchitectureDesignAgent (layered L0/L1/facets)", () => {
     expect(result.scan.edges.some((edge) => edge.kind === "depends_on")).toBe(true);
     // Summary reports per-layer counts.
     expect(result.summary).toMatch(/L0.*L1.*facet/);
+  });
+
+  it("fires onCommit incrementally (after L0, after each L1 module)", async () => {
+    const complete = completeStub({
+      modules: [{ path: "src", name: "src", kind: "module", responsibility: "Holds things." }],
+      entities: [
+        {
+          name: "BillingService",
+          kind: "service",
+          responsibility: "Charges.",
+          files: ["src/billing.ts"],
+        },
+      ],
+    });
+    const commits: Array<{ l0: number; l1: number; complete: boolean }> = [];
+    const input = baseInput(complete);
+    input.onCommit = (progress) => {
+      commits.push({
+        l0: progress.scan.nodes.filter((n) => n.level === "L0" && n.kind !== "system").length,
+        l1: progress.scan.nodes.filter((n) => n.level === "L1").length,
+        complete: progress.complete,
+      });
+    };
+    const result = await runArchitectureDesignAgent(input);
+    expect(result.applied).toBe(true);
+    // At least one non-complete commit before the final complete one.
+    expect(commits.length).toBeGreaterThan(1);
+    expect(commits.some((c) => !c.complete && c.l0 > 0)).toBe(true);
+    expect(commits[commits.length - 1].complete).toBe(true);
+  });
+
+  it("resumes: skips L0/L1 already committed in earlier scans", async () => {
+    // Simulate a prior scan that committed the L0 "src" and its L1 "BillingService".
+    const committed = scanFixture()
+      .nodes.filter((n) => n.kind === "system" || (n.level === "L0" && n.path === "src"))
+      .map((n) => ({ ...n, metadata: { ...n.metadata, semantic: true } }));
+    const committedL1 = {
+      id: "l1-billing",
+      level: "L1" as const,
+      kind: "service" as const,
+      parentId: null,
+      name: "BillingService",
+      path: "src/billing.ts",
+      file: "src/billing.ts",
+      symbol: "",
+      responsibility: "Charges cards.",
+      intentId: null,
+      status: "active" as const,
+      metadata: {
+        origin: "scan",
+        scanned: true,
+        semantic: true,
+        files: ["src/billing.ts"],
+        module: "src",
+      },
+    };
+    committed.push(committedL1 as unknown as (typeof committed)[number]);
+    // The L1 round answer is empty now (the entity is already committed) — it
+    // must not re-author it, and the result should still carry the committed L1.
+    const complete = completeStub({
+      modules: [{ path: "src", name: "src", kind: "module", responsibility: "Holds things." }],
+      entities: [],
+    });
+    const input = baseInput(complete);
+    input.existingNodes = committed;
+    const result = await runArchitectureDesignAgent(input);
+    expect(result.applied).toBe(true);
+    // The committed L1 entity survived into the final design.
+    expect(result.scan.nodes.some((n) => n.name === "BillingService")).toBe(true);
   });
 
   it("drops an L1 entity that maps to no real file", async () => {
