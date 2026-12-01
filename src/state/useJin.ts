@@ -988,6 +988,17 @@ export const useJin = create<JinStore>((set, get) => {
         return;
       }
       if (get().selectedVersionId === versionId && get().versionReplay?.versionId === versionId) {
+        // Re-clicking the open version closes it (toggle off). Without this the
+        // diff has no way to be dismissed.
+        set({
+          selectedVersionId: null,
+          versionReplay: null,
+          versionReplayLoading: false,
+          versionReplayError: null,
+          selectedNodeId: null,
+          focusNodeId: null,
+          expandedL0: {},
+        });
         return;
       }
       set({

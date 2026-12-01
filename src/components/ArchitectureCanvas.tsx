@@ -28,7 +28,13 @@ import {
   X,
 } from "lucide-react";
 import type { ArchDiff, ChangeKind } from "../../shared/arch/diff";
-import type { ArchEdge, ArchNode, ArchSnapshot, Intent, NodeIntent } from "../../shared/ledger/types";
+import type {
+  ArchEdge,
+  ArchNode,
+  ArchSnapshot,
+  Intent,
+  NodeIntent,
+} from "../../shared/ledger/types";
 import { buildDemoGraph } from "../lib/demo-graph";
 import {
   buildArchitectureGraph,
@@ -860,6 +866,7 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
   const versionReplay = useJin((state) => state.versionReplay);
   const versionReplayLoading = useJin((state) => state.versionReplayLoading);
   const versionReplayError = useJin((state) => state.versionReplayError);
+  const selectVersion = useJin((state) => state.selectVersion);
   const [localExpanded, setLocalExpanded] = useState<ExpandedL0>({});
   const [localSelectedNodeId, setLocalSelectedNodeId] = useState<string | null>(null);
   const [localFocusNodeId, setLocalFocusNodeId] = useState<string | null>(null);
@@ -1197,12 +1204,18 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
               {t("graph.demoDiff")}
             </span>
           ) : model.mode === "replay" ? (
-            <span className="chip chip-accent">
+            <button
+              className="chip chip-accent gap-1"
+              onClick={() => void selectVersion(null)}
+              title={t("graph.closeReplay")}
+              aria-label={t("graph.closeReplay")}
+            >
               <GitCompareArrows size={10} />
               {t("graph.replayDiff", {
                 ordinal: ordinalLabel(versionReplay?.ordinal ?? null),
               })}
-            </span>
+              <X size={9} />
+            </button>
           ) : model.mode === "proposal" ? (
             <span className="chip chip-warning">
               <GitBranch size={10} />

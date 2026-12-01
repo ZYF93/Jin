@@ -88,6 +88,7 @@ import {
   consumeToolsUnsupportedHint,
 } from "./agent/provider";
 import { readConfig, walPath, cachePath, type JinConfig } from "./project/config";
+import { clearArchProgress, readArchProgress, writeArchProgress } from "./scan/arch-progress";
 import { loadWal, appendRecord, appendRecords } from "./wal/io";
 import { foldWal } from "./wal/fold";
 import { replayVersion as replayWalVersion } from "./wal/replay";
@@ -1631,9 +1632,12 @@ export class ProjectSession {
         scan = design.scan;
         // The LLM design commits incrementally (L0, then each L1 module) via
         // onCommit, so even a not-yet-complete design has persisted its
-        // finished layers. "Unrefined" now means the design has not finished
-        // (some L1/facets remain), which leaves a retry pending — the next
-        // scan resumes from the last commit rather than restarting from L0.
+        // finished layers to a checkpoint. "Unrefined" now means the design has
+        // not finished (some L1/facets remain), which leaves a retry pending —
+        // the next scan resumes from the last checkpoint rather than from L0.
+        // A finished design commits its single version below; clear the
+        // checkpoint so the next scan does not re-resume stale nodes.
+        if (design.complete) clearArchProgress(cachePath(this.root));
         const hasUnrefined = !design.complete;
         this.pendingSemanticUnrefined = hasUnrefined
           ? {
@@ -1950,9 +1954,20 @@ export class ProjectSession {
       this.emitState();
     };
     const runner = this.deps.designArchitecture ?? runArchitectureDesignAgent;
-    // Resume: hand the agent whatever is already committed so it skips L0/L1
-    // that were authored in earlier (possibly interrupted) scans instead of
-    // restarting from L0 every time.
+    // Resume: hand the agent whatever is already done so it skips L0/L1 that
+    // were authored in earlier (possibly interrupted) scans instead of
+    // restarting from L0 every time. Source: semantic nodes already in the
+    // committed WAL snapshot, PLUS a checkpoint from a scan that crashed before
+    // its single version commit (L0/partial L1 designed but not yet committed).
+    const checkpointNodes = readArchProgress(cachePath(this.root), this.root);
+    const seenIds = new Set<string>();
+    const existingNodes: ArchNodeDraft[] = [];
+    for (const node of [...Object.values(this.snapshot.nodes), ...checkpointNodes]) {
+      if (node.metadata?.semantic !== true) continue;
+      if (seenIds.has(node.id)) continue;
+      seenIds.add(node.id);
+      existingNodes.push(node);
+    }
     const result = await runner({
       root: this.root,
       provider,
@@ -1964,7 +1979,7 @@ export class ProjectSession {
       signal: this.abortController?.signal ?? new AbortController().signal,
       onUsage: (usage) => this.recordUsage("semantic", provider.model, usage),
       onProgress,
-      existingNodes: Object.values(this.snapshot.nodes),
+      existingNodes,
       onCommit: (progress) => this.commitArchitectureIncrement(progress),
     });
     // The LLM-authored design is authoritative. `applied` = at least L0 done;
@@ -1978,54 +1993,18 @@ export class ProjectSession {
   }
 
   /**
-   * Persist an incremental architecture commit (L0 done, or one more L1 module
-   * done). Only new nodes/edges are appended, so repeated commits never
-   * duplicate. This lets a scan interrupted by rate limits or a crash resume
-   * from the last checkpoint on the next run.
+   * Persist an incremental architecture-design checkpoint (L0 done, or one more
+   * L1 module done). Written to a cache-local progress file, NOT a WAL version,
+   * so the version history stays at one version per scan. A scan interrupted by
+   * rate limits or a crash resumes from the last checkpoint on the next run.
    */
   private async commitArchitectureIncrement(progress: {
     scan: ScanResult;
     designed: ArchNodeDraft[];
     complete: boolean;
   }): Promise<void> {
-    if (progress.complete) return; // final commit is handled by the caller
-    const result = diffScanToOps(this.snapshot, progress.scan);
-    const addOps = result.ops.filter((op) => op.op === "node.add" || op.op === "edge.add");
-    if (addOps.length === 0) return;
-    const intent: Intent = {
-      id: ulid(),
-      versionId: ulid(),
-      title: this.t("session.syncTitle.import"),
-      goal: this.t("session.syncGoal.import", { files: progress.scan.stats.files }),
-      tasks: [
-        {
-          id: ulid(),
-          title: this.t("session.syncTask.import"),
-          status: "pending",
-          dependsOn: [],
-          acceptance: [
-            this.t("session.syncAcceptance.import.1"),
-            this.t("session.syncAcceptance.import.2"),
-            this.t("session.syncAcceptance.import.3"),
-          ],
-        },
-      ],
-      nodeIntents: scanNodeIntents(progress.designed),
-      author: this.currentActor(),
-      createdAt: nowIso(),
-      mode: "architecture",
-    };
-    try {
-      const proposal = this.makeProposal(intent, addOps, [], null);
-      proposal.architectureOnly = true;
-      this.appendBundle(proposal, "approved", "");
-      this.rag.update(this.root, progress.scan, this.snapshot);
-      this.emitState();
-    } catch {
-      // An incremental commit that conflicts (e.g. snapshot shifted mid-scan)
-      // must not abort the whole scan; the next commit / final commit still
-      // picks up the diff.
-    }
+    if (progress.complete) return; // final commit is a single WAL version (handled by caller)
+    writeArchProgress(cachePath(this.root), this.root, progress.designed);
   }
 
   /**
@@ -2061,6 +2040,7 @@ export class ProjectSession {
       const design = await this.runArchitectureDesign(base, provider as ProviderConfig, settings);
       const scan = design.scan;
       const hasUnrefined = !design.complete;
+      if (design.complete) clearArchProgress(cachePath(this.root));
       this.pendingSemanticUnrefined = hasUnrefined
         ? {
             files: scan.files,
