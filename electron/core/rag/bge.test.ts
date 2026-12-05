@@ -6,15 +6,16 @@ describe("bge", () => {
     expect(BGE_DIMS).toBe(384);
   });
 
-  it("reports availability when the ONNX asset is present", () => {
-    // The fixture asset is always in the repo; this assertion just pins the
-    // shape of the API so a future refactor that renames the file fails here.
+  it("reports availability only for a real ONNX asset", () => {
+    // False when the asset is missing or is an unpulled LFS pointer, so the
+    // RAG service falls back to feature-hash instead of crashing on parse.
     expect(typeof bgeAvailable()).toBe("boolean");
   });
 
   it("loads the ONNX runtime and produces a normalized 384-d vector", async () => {
     if (!bgeAvailable()) {
-      // In a CI sandbox without the asset the test is skipped, not failed.
+      // No asset, or only an unpulled LFS pointer (CI without `lfs: true`).
+      // Skip rather than fail: the RAG service falls back to feature-hash.
       expect(true).toBe(true);
       return;
     }

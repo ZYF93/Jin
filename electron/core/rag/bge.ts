@@ -212,13 +212,18 @@ async function loadBgeModel(): Promise<BgePipeline> {
 }
 
 /**
- * Returns true when the BGE model file is present in the install. Used by
- * the RAG service to decide between BGE and feature-hash vectors without
- * paying the ONNX load cost at module import.
+ * Returns true when the BGE model file is present AND is a real ONNX model,
+ * not an unpulled Git LFS pointer. Used by the RAG service to decide between
+ * BGE and feature-hash vectors without paying the ONNX load cost at import.
  */
 export function bgeAvailable(): boolean {
   try {
-    return existsSync(modelAssetPath());
+    const path = modelAssetPath();
+    if (!existsSync(path)) return false;
+    // A checked-out LFS pointer is a small text file starting with this line;
+    // treating it as "available" would make ONNX parsing throw at load time.
+    const head = readFileSync(path, "utf8").slice(0, 64);
+    return !head.startsWith("version https://git-lfs.github.com/spec/v1");
   } catch {
     return false;
   }
