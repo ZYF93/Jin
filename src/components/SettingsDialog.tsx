@@ -11,6 +11,7 @@ import {
   KeyRound,
   Layers3,
   Palette,
+  Pencil,
   Plug,
   RefreshCw,
   Search,
@@ -31,6 +32,9 @@ import type {
   LspStatus,
   MarketplaceExtension,
   MarketplaceSearchResult,
+  McpConfigScope,
+  McpImportSourceInfo,
+  McpServerConfig,
   ProviderModel,
   ReasoningEffort,
   SettingsPatch,
@@ -1307,6 +1311,194 @@ function TeamTab() {
   );
 }
 
+interface McpEditorProps {
+  /** Empty name means "add a new server". A real name means "edit this". */
+  server: { name: string; transport: "stdio" | "http" | "sse" };
+  scope: McpConfigScope;
+  onClose: () => void;
+}
+
+function McpEditor({ server, scope, onClose }: McpEditorProps) {
+  const t = useT();
+  const mcpUpsert = useJin((state) => state.mcpUpsert);
+  const mcpRemove = useJin((state) => state.mcpRemove);
+  const mcpReadLayer = useJin((state) => state.mcpReadLayer);
+
+  // Pull the raw record for this server so the form pre-fills with current values.
+  const [config, setConfig] = useState<McpServerConfig>({});
+  const [loading, setLoading] = useState(server.name !== "");
+  const [name, setName] = useState(server.name);
+
+  useEffect(() => {
+    if (server.name === "") {
+      // "Add" mode — nothing to load, just start with a clean config.
+      setConfig({});
+      setLoading(false);
+      return;
+    }
+    void (async () => {
+      const layer = await mcpReadLayer(scope);
+      if (!layer) return;
+      const found = layer.find((item) => item.name === server.name);
+      if (found) setConfig(found.config);
+      setLoading(false);
+    })();
+  }, [server.name, scope, mcpReadLayer]);
+
+  const isAdding = server.name === "";
+
+  const save = async (): Promise<void> => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const next: McpServerConfig = { ...config };
+    if (!next.command && !next.url) next.disabled = true;
+    await mcpUpsert(scope, trimmed, next);
+    onClose();
+  };
+
+  const remove = async (): Promise<void> => {
+    await mcpRemove(scope, server.name);
+    onClose();
+  };
+
+  const patch = (delta: Partial<McpServerConfig>): void =>
+    setConfig((current) => ({ ...current, ...delta }));
+
+  return (
+    <div className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] p-2.5">
+      <div className="flex items-center gap-1.5 text-[9px] font-semibold text-[var(--muted)]">
+        <Pencil size={10} />
+        {isAdding ? t("settings.mcp.addTitle") : t("settings.mcp.edit")}
+        <span className="chip ml-auto h-[16px] px-1 text-[7.5px]">
+          {t(scope === "user" ? "settings.mcp.layer.user" : "settings.mcp.layer.project")}
+        </span>
+      </div>
+      {loading ? (
+        <div className="mt-2 flex items-center gap-1.5 text-[8.5px] text-[var(--faint)]">
+          <Spinner size={10} /> …
+        </div>
+      ) : (
+        <div className="mt-2 space-y-1.5">
+          <label className="block text-[8.5px] text-[var(--faint)]">
+            {t("settings.mcp.serverName")}
+            <input
+              className="input mt-0.5"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              disabled={!isAdding}
+              placeholder="my-server"
+            />
+          </label>
+          <div className="grid grid-cols-2 gap-1.5">
+            <label className="block text-[8.5px] text-[var(--faint)]">
+              {t("settings.mcp.transport")}
+              <select
+                className="input mt-0.5"
+                value={config.transport ?? (config.url ? "http" : "stdio")}
+                onChange={(event) =>
+                  patch({
+                    transport: event.target.value as McpServerConfig["transport"],
+                    ...(event.target.value === "stdio" ? { url: undefined } : {}),
+                  })
+                }
+              >
+                <option value="stdio">stdio</option>
+                <option value="http">http</option>
+                <option value="sse">sse</option>
+              </select>
+            </label>
+            <label className="block text-[8.5px] text-[var(--faint)]">
+              {config.transport === "stdio" ? t("settings.mcp.command") : t("settings.mcp.url")}
+              <input
+                className="input mt-0.5"
+                value={config.transport === "stdio" ? (config.command ?? "") : (config.url ?? "")}
+                onChange={(event) =>
+                  patch(
+                    config.transport === "stdio"
+                      ? { command: event.target.value }
+                      : { url: event.target.value },
+                  )
+                }
+                placeholder={
+                  config.transport === "stdio"
+                    ? "npx -y @modelcontextprotocol/server-…"
+                    : "https://…"
+                }
+              />
+            </label>
+          </div>
+          {(config.transport ?? "stdio") === "stdio" ? (
+            <>
+              <label className="block text-[8.5px] text-[var(--faint)]">
+                {t("settings.mcp.args")}
+                <input
+                  className="input mt-0.5"
+                  value={(config.args ?? []).join(" ")}
+                  onChange={(event) =>
+                    patch({
+                      args: event.target.value
+                        .split(/\s+/)
+                        .filter(Boolean)
+                        .map((part) => part.trim()),
+                    })
+                  }
+                  placeholder="--stdio"
+                />
+              </label>
+              <label className="block text-[8.5px] text-[var(--faint)]">
+                {t("settings.mcp.env")}
+                <textarea
+                  className="input mt-0.5 min-h-[44px]"
+                  value={Object.entries(config.env ?? {})
+                    .map(([k, v]) => `${k}=${v}`)
+                    .join("\n")}
+                  onChange={(event) => {
+                    const next: Record<string, string> = {};
+                    for (const line of event.target.value.split("\n")) {
+                      const idx = line.indexOf("=");
+                      if (idx < 1) continue;
+                      const key = line.slice(0, idx).trim();
+                      const value = line.slice(idx + 1).trim();
+                      if (key) next[key] = value;
+                    }
+                    patch({ env: next });
+                  }}
+                  placeholder="TOKEN=…"
+                />
+              </label>
+            </>
+          ) : null}
+          <div className="flex items-center gap-1.5 pt-1">
+            <button
+              className="btn h-7 px-2.5 text-[9px]"
+              onClick={() => void save()}
+              disabled={name.trim() === ""}
+            >
+              <Check size={10} /> {t("settings.mcp.save")}
+            </button>
+            {!isAdding ? (
+              <button
+                className="btn h-7 px-2.5 text-[9px] text-[var(--danger)]"
+                onClick={() => void remove()}
+              >
+                <Trash2 size={10} /> {t("settings.mcp.remove")}
+              </button>
+            ) : null}
+            <button className="btn h-7 px-2.5 text-[9px]" onClick={onClose}>
+              {t("settings.mcp.cancel")}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface McpImportRow {
+  name: string;
+  config: McpServerConfig;
+}
+
 function ToolsTab() {
   const t = useT();
   const app = useJin((state) => state.app);
@@ -1314,12 +1506,25 @@ function ToolsTab() {
   const searchExtensions = useJin((state) => state.searchExtensions);
   const installLspExtension = useJin((state) => state.installLspExtension);
   const uninstallLspExtension = useJin((state) => state.uninstallLspExtension);
+  const mcpImportSources = useJin((state) => state.mcpImportSources);
+  const mcpImport = useJin((state) => state.mcpImport);
+  const mcpReadImport = useJin((state) => state.mcpReadImport);
   const notify = useJin((state) => state.notify);
   const [refreshing, setRefreshing] = useState(false);
   const [query, setQuery] = useState("language server");
   const [results, setResults] = useState<MarketplaceSearchResult | null>(null);
   const [searching, setSearching] = useState(false);
   const [installing, setInstalling] = useState<string | null>(null);
+  // MCP editor / import state.
+  const [editingServer, setEditingServer] = useState<{
+    name: string;
+    transport: "stdio" | "http" | "sse";
+  } | null>(null);
+  const [importSources, setImportSources] = useState<McpImportSourceInfo[]>([]);
+  const [importPreview, setImportPreview] = useState<Record<string, McpImportRow[]>>({});
+  const [importing, setImporting] = useState(false);
+  const [importSource, setImportSource] = useState<McpImportSourceInfo["id"] | null>(null);
+  const [scope, setScope] = useState<McpConfigScope>(app?.project ? "project" : "user");
   const autoSearch = useRef(false);
   const tools = app?.tools;
 
@@ -1388,6 +1593,31 @@ function ToolsTab() {
     notify(ok ? "success" : "error", ok ? t("common.copied", { label }) : t("common.copyFailed"));
   };
 
+  // Load MCP import sources once, and pre-fetch a preview for sources that have a file.
+  useEffect(() => {
+    void (async () => {
+      const sources = await mcpImportSources();
+      setImportSources(sources);
+      const preview: Record<string, McpImportRow[]> = {};
+      for (const source of sources.filter((item) => item.path)) {
+        preview[source.id] = (await mcpReadImport(source.id)).map((row) => ({
+          name: row.name,
+          config: row.config,
+        }));
+      }
+      setImportPreview(preview);
+    })();
+  }, [mcpImportSources, mcpReadImport]);
+
+  const previewRows = importPreview[importSource ?? ""] ?? [];
+  const runImport = async (): Promise<void> => {
+    if (!importSource) return;
+    setImporting(true);
+    await mcpImport(importSource, scope);
+    setImporting(false);
+    setImportSource(null);
+  };
+
   if (!tools)
     return <div className="text-[10px] text-[var(--faint)]">{t("settings.tools.noTools")}</div>;
 
@@ -1409,6 +1639,13 @@ function ToolsTab() {
         extension: server.extensionId ?? server.id,
         version: server.version ? ` v${server.version}` : "",
       });
+    }
+    if (server.source === "bundled") {
+      return t(
+        server.status === "available"
+          ? "settings.lsp.detail.bundled"
+          : "settings.lsp.detail.bundledMissing",
+      );
     }
     return server.status === "missing"
       ? t("settings.lsp.detail.pathMissing")
@@ -1616,7 +1853,9 @@ function ToolsTab() {
                       {t(
                         server.source === "marketplace"
                           ? "settings.lsp.source.marketplace"
-                          : "settings.lsp.source.path",
+                          : server.source === "bundled"
+                            ? "settings.lsp.source.bundled"
+                            : "settings.lsp.source.path",
                       )}
                     </span>
                   ) : null}
@@ -1690,13 +1929,104 @@ function ToolsTab() {
       </section>
 
       <section>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <SectionLabel>{t("settings.mcp")}</SectionLabel>
-          <span className="chip ml-auto h-[18px] px-1.5 text-[8px]">{tools.mcpServers.length}</span>
+          <span className="chip h-[18px] px-1.5 text-[8px]">{tools.mcpServers.length}</span>
+          {/* Scope switcher. Only show "Project" when a project is open. */}
+          {app?.project ? (
+            <div className="flex items-center gap-1 text-[8px]">
+              <button
+                className={`chip h-[18px] cursor-pointer px-1.5 transition-colors ${
+                  scope === "user" ? "chip-success" : ""
+                }`}
+                onClick={() => setScope("user")}
+                title={t("settings.mcp.layerHint")}
+              >
+                {t("settings.mcp.layer.user")}
+              </button>
+              <button
+                className={`chip h-[18px] cursor-pointer px-1.5 transition-colors ${
+                  scope === "project" ? "chip-success" : ""
+                }`}
+                onClick={() => setScope("project")}
+              >
+                {t("settings.mcp.layer.project")}
+              </button>
+            </div>
+          ) : null}
+          <div className="ml-auto flex items-center gap-1.5">
+            <button
+              className="btn h-7 px-2 text-[9px]"
+              onClick={() => setEditingServer({ name: "", transport: "stdio" })}
+            >
+              <Plug size={10} /> {t("settings.mcp.add")}
+            </button>
+            <button
+              className="btn h-7 px-2 text-[9px]"
+              onClick={() => setImportSource(importSource ? null : "codex")}
+              disabled={!importSources.some((item) => item.path)}
+              title={t("settings.mcp.importHint")}
+            >
+              <Download size={10} /> {t("settings.mcp.importTitle")}
+            </button>
+          </div>
         </div>
         <p className="mt-1 text-[9px] leading-relaxed text-[var(--faint)]">
           {t("settings.mcpDetail")}
         </p>
+
+        {/* Import preview (shown when a source is selected). */}
+        {importSource ? (
+          <div className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] p-2.5">
+            <div className="flex items-center gap-1.5 text-[9px] font-semibold text-[var(--muted)]">
+              <Download size={10} />
+              {t("settings.mcp.importTitle")}
+              <span className="chip ml-auto h-[16px] px-1 text-[7.5px]">{previewRows.length}</span>
+            </div>
+            {previewRows.length === 0 ? (
+              <p className="mt-2 text-[8.5px] text-[var(--faint)]">
+                {t("settings.mcp.importEmpty")}
+              </p>
+            ) : (
+              <div className="mt-2 space-y-1">
+                {previewRows.map((row) => (
+                  <div
+                    key={row.name}
+                    className="flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--panel-soft)] px-2 py-1.5"
+                  >
+                    <span className="text-[9px] font-semibold">{row.name}</span>
+                    <span className="chip h-[16px] px-1 text-[7.5px]">
+                      {row.config.transport ?? (row.config.url ? "http" : "stdio")}
+                    </span>
+                    <span className="font-mono-ui min-w-0 flex-1 truncate text-[8px] text-[var(--faint)]">
+                      {row.config.url ?? row.config.command ?? ""}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="mt-2 flex items-center gap-1.5">
+              <button
+                className="btn h-7 px-2.5 text-[9px]"
+                onClick={() => void runImport()}
+                disabled={importing || previewRows.length === 0}
+              >
+                {importing ? <Spinner size={10} /> : <Check size={10} />}
+                {t("settings.mcp.save")} ·{" "}
+                {t(scope === "user" ? "settings.mcp.layer.user" : "settings.mcp.layer.project")}
+              </button>
+              <button className="btn h-7 px-2.5 text-[9px]" onClick={() => setImportSource(null)}>
+                {t("settings.mcp.cancel")}
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Inline editor (add or update). */}
+        {editingServer ? (
+          <McpEditor server={editingServer} scope={scope} onClose={() => setEditingServer(null)} />
+        ) : null}
+
         {tools.mcpServers.length === 0 ? (
           <div className="mt-2 rounded-lg border border-dashed border-[var(--border)] px-3 py-3 text-[9.5px] text-[var(--faint)]">
             {t("settings.mcp.none")}
@@ -1738,6 +2068,20 @@ function ToolsTab() {
                     ))}
                   </div>
                 ) : null}
+                <div className="mt-1.5 flex items-center gap-1.5 pl-4">
+                  <button
+                    className="icon-btn h-5 w-5"
+                    title={t("settings.mcp.edit")}
+                    onClick={() =>
+                      setEditingServer({
+                        name: server.name,
+                        transport: server.transport,
+                      })
+                    }
+                  >
+                    <Pencil size={10} />
+                  </button>
+                </div>
               </div>
             ))}
           </div>

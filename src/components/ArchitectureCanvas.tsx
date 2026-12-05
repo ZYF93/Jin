@@ -272,15 +272,56 @@ function intentFor(
   return null;
 }
 
-function factsFor(snapshot: ArchSnapshot, diff: ArchDiff | null, nodeId: string): ArchNode[] {
-  const byId = new Map<string, ArchNode>();
+function factsFor(
+  snapshot: ArchSnapshot,
+  diff: ArchDiff | null,
+  parent: Pick<ArchNode, "id" | "name" | "file" | "path" | "metadata">,
+): ArchNode[] {
+  const files = new Set<string>();
+  const metaFiles = Array.isArray(parent.metadata?.files)
+    ? (parent.metadata.files as unknown[]).filter((f): f is string => typeof f === "string")
+    : [];
+  for (const f of metaFiles) if (f) files.add(f);
+  if (parent.file) files.add(parent.file);
+  if (parent.path) files.add(parent.path);
+
+  // Primary: facets whose parentId is this L1.
+  // Secondary: facets whose metadata.parent matches the L1 name (orphaned
+  // because repairParents couldn't resolve the name → they hung off the
+  // system root instead).
+  // Tertiary: facets whose file is one of this L1's files, when neither of
+  // the above found anything (covers LLM-authored facets where the parent
+  // name differs by case / whitespace from the authored L1 name).
+  const direct = new Map<string, ArchNode>();
+  const named = new Map<string, ArchNode>();
+  const fileOwned = new Map<string, ArchNode>();
   for (const node of Object.values(snapshot.nodes)) {
-    if (node.parentId === nodeId && node.level === "facet") byId.set(node.id, node);
+    if (node.level !== "facet") continue;
+    if (node.parentId === parent.id) direct.set(node.id, node);
+    else if (typeof node.metadata?.parent === "string" && node.metadata.parent === parent.name) {
+      named.set(node.id, node);
+    } else if ((node.file && files.has(node.file)) || (node.path && files.has(node.path))) {
+      fileOwned.set(node.id, node);
+    }
   }
+  // Build the pool of facets to show: direct (by parentId), named
+  // (by metadata.parent === L1 name), and as a last resort file-owned.
+  const pool = new Map<string, ArchNode>();
+  if (direct.size > 0 || named.size > 0) {
+    for (const entry of direct) pool.set(entry[0], entry[1]);
+    for (const entry of named) pool.set(entry[0], entry[1]);
+  } else {
+    for (const entry of fileOwned) pool.set(entry[0], entry[1]);
+  }
+  const byId = pool;
   if (diff) {
     for (const change of Object.values(diff.nodes)) {
       const before = change.before;
-      if (change.change === "removed" && before?.level === "facet" && before.parentId === nodeId) {
+      if (
+        change.change === "removed" &&
+        before?.level === "facet" &&
+        before.parentId === parent.id
+      ) {
         byId.set(before.id, before);
       }
     }
@@ -370,7 +411,7 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
   const directChange = diff?.nodes[detail.id]?.change ?? null;
   const propagated = diff?.colors[detail.id] ?? null;
   const fields = directChange === "modified" ? (diff?.nodes[detail.id]?.fields ?? []) : [];
-  const facets = detail.level === "L1" ? factsFor(snapshot, diff, detail.id) : [];
+  const facets = detail.level === "L1" ? factsFor(snapshot, diff, detail) : [];
   const childModules = detail.level === "L0" ? unitRows(snapshot, diff, detail.id, "L0") : [];
   const childUnits = detail.level === "L0" ? unitRows(snapshot, diff, detail.id, "L1") : [];
   const relations = directRelations(snapshot, diff, detail.id);
@@ -745,7 +786,7 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
                   </div>
                   <div className="space-y-1">
                     {childUnits.map((unit) => {
-                      const unitFacts = factsFor(snapshot, diff, unit.id);
+                      const unitFacts = factsFor(snapshot, diff, unit);
                       return (
                         <button
                           key={unit.id}

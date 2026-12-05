@@ -15,6 +15,10 @@ import {
   type LspInstallResult,
   type MarketplaceSearchResult,
   type McpCallResult,
+  type McpConfigScope,
+  type McpEditResult,
+  type McpImportSourceInfo,
+  type McpServerConfig,
   type ProviderModelCatalog,
   type ProviderModelRequest,
   type ReuseCandidate,
@@ -87,6 +91,24 @@ const bridge: JinBridge = {
     ipcRenderer.invoke(IPC_CHANNELS.listModels, request) as Promise<ProviderModelCatalog>,
   mcpCall: (server: string, tool: string, args?: Record<string, unknown>) =>
     ipcRenderer.invoke(IPC_CHANNELS.mcpCall, server, tool, args) as Promise<McpCallResult>,
+  mcpImportSources: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.mcpImportSources) as Promise<McpImportSourceInfo[]>,
+  mcpReadImport: (source: McpImportSourceInfo["id"]) =>
+    ipcRenderer.invoke(IPC_CHANNELS.mcpReadImport, source) as Promise<
+      Array<{ name: string; config: McpServerConfig }>
+    >,
+  mcpImport: (source: McpImportSourceInfo["id"], scope: McpConfigScope, names?: string[]) =>
+    ipcRenderer.invoke(IPC_CHANNELS.mcpImport, source, scope, names) as Promise<McpEditResult>,
+  mcpUpsert: (scope: McpConfigScope, name: string, config: McpServerConfig) =>
+    ipcRenderer.invoke(IPC_CHANNELS.mcpUpsert, scope, name, config) as Promise<McpEditResult>,
+  mcpRemove: (scope: McpConfigScope, name: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.mcpRemove, scope, name) as Promise<McpEditResult>,
+  mcpToggle: (scope: McpConfigScope, name: string, disabled: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.mcpToggle, scope, name, disabled) as Promise<McpEditResult>,
+  mcpReadLayer: (scope: McpConfigScope) =>
+    ipcRenderer.invoke(IPC_CHANNELS.mcpReadLayer, scope) as Promise<
+      Array<{ name: string; config: McpServerConfig }>
+    >,
   undoImplementation: (versionId?: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.undoImplementation, versionId) as Promise<AppState>,
   deleteChatMessage: (id: string) =>

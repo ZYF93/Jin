@@ -14,6 +14,10 @@ import type {
   LspInstallResult,
   MarketplaceSearchResult,
   MenuAction,
+  McpConfigScope,
+  McpEditResult,
+  McpImportSourceInfo,
+  McpServerConfig,
   ProposalView,
   SettingsPatch,
   ToolsInfo,
@@ -132,6 +136,29 @@ interface JinStore {
   cancelAgent: () => Promise<void>;
   saveSettings: (patch: SettingsPatch) => Promise<boolean>;
   refreshTools: () => Promise<ToolsInfo | null>;
+  mcpImportSources: () => Promise<McpImportSourceInfo[]>;
+  mcpReadImport: (
+    source: McpImportSourceInfo["id"],
+  ) => Promise<Array<{ name: string; config: McpServerConfig }>>;
+  mcpImport: (
+    source: McpImportSourceInfo["id"],
+    scope: McpConfigScope,
+    names?: string[],
+  ) => Promise<McpEditResult | null>;
+  mcpUpsert: (
+    scope: McpConfigScope,
+    name: string,
+    config: McpServerConfig,
+  ) => Promise<McpEditResult | null>;
+  mcpRemove: (scope: McpConfigScope, name: string) => Promise<McpEditResult | null>;
+  mcpToggle: (
+    scope: McpConfigScope,
+    name: string,
+    disabled: boolean,
+  ) => Promise<McpEditResult | null>;
+  mcpReadLayer: (
+    scope: McpConfigScope,
+  ) => Promise<Array<{ name: string; config: McpServerConfig }> | null>;
   /** Probe RTK for the settings status row. */
   rtkStatus: () => Promise<import("../../shared/ipc").RtkStatus>;
   /** Download and install RTK, then re-probe it. */
@@ -674,6 +701,81 @@ export const useJin = create<JinStore>((set, get) => {
         const tools = await window.jin.refreshTools();
         set((state) => (state.app ? { app: { ...state.app, tools } } : { app: state.app }));
         return tools;
+      } catch (error) {
+        notify("error", errorMessage(error));
+        return null;
+      }
+    },
+
+    mcpImportSources: async () => {
+      try {
+        return await window.jin.mcpImportSources();
+      } catch (error) {
+        notify("error", errorMessage(error));
+        return [];
+      }
+    },
+
+    mcpReadImport: async (source) => {
+      try {
+        return await window.jin.mcpReadImport(source);
+      } catch (error) {
+        notify("error", errorMessage(error));
+        return [];
+      }
+    },
+
+    mcpImport: async (source, scope, names) => {
+      try {
+        const result = await window.jin.mcpImport(source, scope, names);
+        if (result.ok) await get().refreshTools();
+        notify(result.ok ? "success" : "error", result.message);
+        return result;
+      } catch (error) {
+        notify("error", errorMessage(error));
+        return null;
+      }
+    },
+
+    mcpUpsert: async (scope, name, config) => {
+      try {
+        const result = await window.jin.mcpUpsert(scope, name, config);
+        if (result.ok) await get().refreshTools();
+        notify(result.ok ? "success" : "error", result.message);
+        return result;
+      } catch (error) {
+        notify("error", errorMessage(error));
+        return null;
+      }
+    },
+
+    mcpRemove: async (scope, name) => {
+      try {
+        const result = await window.jin.mcpRemove(scope, name);
+        if (result.ok) await get().refreshTools();
+        notify(result.ok ? "success" : "error", result.message);
+        return result;
+      } catch (error) {
+        notify("error", errorMessage(error));
+        return null;
+      }
+    },
+
+    mcpToggle: async (scope, name, disabled) => {
+      try {
+        const result = await window.jin.mcpToggle(scope, name, disabled);
+        if (result.ok) await get().refreshTools();
+        notify(result.ok ? "success" : "error", result.message);
+        return result;
+      } catch (error) {
+        notify("error", errorMessage(error));
+        return null;
+      }
+    },
+
+    mcpReadLayer: async (scope) => {
+      try {
+        return await window.jin.mcpReadLayer(scope);
       } catch (error) {
         notify("error", errorMessage(error));
         return null;

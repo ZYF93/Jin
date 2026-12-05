@@ -110,6 +110,13 @@ function serverArgs(spec: LanguageServerSpec, command: string): string[] {
   if (spec.args) return spec.args;
   const base = command.split(/[\\/]/).pop() ?? command;
   if (spec.id === "typescript" || spec.id === "vue") return ["--stdio"];
+  if (spec.id === "typescript-bundled") {
+    // The bundled spec's `args` already points at the CLI; the launch helper
+    // adds the LSP protocol flag and the CLI as the first argv item.
+    const cli = spec.entryPath ?? "";
+    if (!cli) return [];
+    return [cli, "--stdio"];
+  }
   if (spec.id === "python" && base.includes("pyright")) return ["--stdio"];
   return [];
 }

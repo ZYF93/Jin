@@ -230,7 +230,7 @@ export interface EkoCoderInput {
   intent: Intent;
   ops: ArchOp[];
   reusePlan: ReusePlan | null;
-  searchCode: (query: string, limit?: number) => ReuseCandidate[];
+  searchCode: (query: string, limit?: number) => ReuseCandidate[] | Promise<ReuseCandidate[]>;
   /** MCP tools exposed to the agent, in addition to Jin's built-ins. */
   mcpTools?: readonly EkoMcpTool[];
   /** Optional configured search endpoint for the web_search tool. */
@@ -763,7 +763,7 @@ export async function runEkoCoder(
             ? Math.max(1, Math.min(20, Math.trunc(args.limit)))
             : 8;
         try {
-          const results = input.searchCode(query, limit);
+          const results = await input.searchCode(query, limit);
           if (results.length === 0) return toolResult("No existing implementation matched.");
           return toolResult(
             results

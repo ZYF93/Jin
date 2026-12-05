@@ -352,8 +352,8 @@ export interface LspStatus {
   status: LspAvailability;
   installHint: string;
   detail: string;
-  /** `path` means a system-installed server; `marketplace` means a VSIX download. */
-  source?: "path" | "marketplace";
+  /** `path` means a system-installed server; `marketplace` means a VSIX download; `bundled` means shipped with the app. */
+  source?: "path" | "marketplace" | "bundled";
   extensionId?: string;
   version?: string;
   /** File extensions covered by this server. */
@@ -392,11 +392,35 @@ export interface LspInstallResult {
   lsp: LspStatus[];
 }
 
-export interface SkillInfo {
+export interface McpServerConfig {
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  transport?: "stdio" | "http" | "sse";
+  disabled?: boolean;
+}
+
+export type McpConfigScope = "user" | "project";
+
+/** One import source advertised by `mcpImportSources`. */
+export interface McpImportSourceInfo {
+  id: "codex" | "opencode" | "claude" | "antigravity";
+  label: string;
+  path: string | null;
+}
+
+/** A server imported from a foreign config, ready to be committed to a layer. */
+export interface McpImportedServer {
   name: string;
-  description: string;
-  scope: "project" | "user";
-  path: string;
+  config: McpServerConfig;
+}
+
+/** Result of an import / edit operation. */
+export interface McpEditResult {
+  ok: boolean;
+  message: string;
+  imported?: string[];
 }
 
 export interface McpServerInfo {
@@ -406,6 +430,13 @@ export interface McpServerInfo {
   status: "configured" | "ready" | "error" | "disabled";
   tools: string[];
   error: string | null;
+}
+
+export interface SkillInfo {
+  name: string;
+  description: string;
+  scope: "project" | "user";
+  path: string;
 }
 
 export interface McpCallResult {
@@ -671,6 +702,13 @@ export const IPC_CHANNELS = {
   saveGlobalAgentsMd: "jin:save-global-agents-md",
   getTools: "jin:get-tools",
   refreshTools: "jin:refresh-tools",
+  mcpImportSources: "jin:mcp-import-sources",
+  mcpReadImport: "jin:mcp-read-import",
+  mcpImport: "jin:mcp-import",
+  mcpUpsert: "jin:mcp-upsert",
+  mcpRemove: "jin:mcp-remove",
+  mcpToggle: "jin:mcp-toggle",
+  mcpReadLayer: "jin:mcp-read-layer",
   rtkStatus: "jin:rtk-status",
   installRtk: "jin:install-rtk",
   searchExtensions: "jin:search-extensions",
@@ -737,6 +775,24 @@ export interface JinBridge {
   saveGlobalAgentsMd(content: string): Promise<{ path: string }>;
   getTools(): Promise<ToolsInfo>;
   refreshTools(): Promise<ToolsInfo>;
+  /** The foreign MCP config files Jin can import from. */
+  mcpImportSources(): Promise<McpImportSourceInfo[]>;
+  /** Read one import source's servers (preview, no write). */
+  mcpReadImport(source: McpImportSourceInfo["id"]): Promise<McpImportedServer[]>;
+  /** Import selected servers (or all) into a config layer. */
+  mcpImport(
+    source: McpImportSourceInfo["id"],
+    scope: McpConfigScope,
+    names?: string[],
+  ): Promise<McpEditResult>;
+  /** Create or update one server in a config layer. */
+  mcpUpsert(scope: McpConfigScope, name: string, config: McpServerConfig): Promise<McpEditResult>;
+  /** Remove one server from a config layer. */
+  mcpRemove(scope: McpConfigScope, name: string): Promise<McpEditResult>;
+  /** Toggle the `disabled` flag on one server in a config layer. */
+  mcpToggle(scope: McpConfigScope, name: string, disabled: boolean): Promise<McpEditResult>;
+  /** Read one config layer as editable records. */
+  mcpReadLayer(scope: McpConfigScope): Promise<Array<{ name: string; config: McpServerConfig }>>;
   /** Probe the RTK CLI so settings can show whether compression will work. */
   rtkStatus(): Promise<RtkStatus>;
   /** Download and install the latest RTK release into Jin's user-data dir. */

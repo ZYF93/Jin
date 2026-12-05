@@ -9,11 +9,38 @@
     output: "release/${version}",
     buildResources: "build",
   },
-  files: ["dist/**/*", "dist-electron/**/*", "build/icon.png", "build/icon.ico", "package.json"],
+  files: [
+    "dist/**/*",
+    "dist-electron/**/*",
+    "build/icon.png",
+    "build/icon.ico",
+    "package.json",
+    // RAG embedding assets: BGE-small ONNX weights (~130 MB) and vocabulary.
+    "electron/core/rag/assets/bge-small.onnx",
+    "electron/core/rag/assets/bge-small-vocab.txt",
+  ],
   // The Git merge driver is executed by Electron in Node mode. Keeping it
   // outside the asar archive makes it addressable by plain Node-compatible
   // runtimes and by teammates' Git clients.
-  asarUnpack: ["dist-electron/merge-wal.cjs"],
+  //
+  // The bundled TypeScript language server is also unpacked: it is a Node
+  // module tree that the in-app LSP client spawns as a sibling process.
+  //
+  // The BGE-small ONNX weights (~130 MB) and vocabulary are unpacked so the
+  // RAG service can load them directly from the filesystem without the asar
+  // shim. The `onnxruntime-node` platform binary and its HuggingFace runtime
+  // dependencies are unpacked as well.
+  asarUnpack: [
+    "dist-electron/merge-wal.cjs",
+    "node_modules/typescript-language-server/**/*",
+    "node_modules/typescript/**/*",
+    "node_modules/onnxruntime-node/**/*",
+    "node_modules/@huggingface/transformers/**/*",
+    "node_modules/@huggingface/tokenizers/**/*",
+    "node_modules/@huggingface/jinja/**/*",
+    "electron/core/rag/assets/bge-small.onnx",
+    "electron/core/rag/assets/bge-small-vocab.txt",
+  ],
   // electron-updater needs a zip artifact on macOS even when the DMG is the
   // user-facing installer; the zip is the update payload.
   mac: {

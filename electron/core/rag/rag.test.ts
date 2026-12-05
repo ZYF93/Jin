@@ -56,7 +56,7 @@ function archNode(id: string, name: string, path: string, responsibility: string
 }
 
 describe("RagService", () => {
-  it("ranks the unit that owns the requested concept first", () => {
+  it("ranks the unit that owns the requested concept first", async () => {
     const root = fixture({
       "invoice.ts": [
         "/** Calculate invoice totals, tax, and line item amounts. */",
@@ -72,15 +72,15 @@ describe("RagService", () => {
       ].join("\n"),
     });
     const service = new RagService();
-    service.update(root, scanProject(root, CONFIG), null);
+    await service.update(root, scanProject(root, CONFIG), null);
 
-    const results = service.search("calculate invoice tax totals", 3);
+    const results = await service.search("calculate invoice tax totals", 3);
     expect(results.length).toBeGreaterThan(0);
     expect(results[0]?.path).toBe("src/invoice.ts");
     expect(results[0]?.score).toBeGreaterThan(0);
   });
 
-  it("supports Chinese bigram retrieval without a tokenizer service", () => {
+  it("supports Chinese bigram retrieval without a tokenizer service", async () => {
     const root = fixture({
       "billing.ts": [
         "/** 发票税额计算，支持多行明细。 */",
@@ -91,13 +91,13 @@ describe("RagService", () => {
       "color.ts": '/** 主题颜色。 */\nexport const accent = "cyan";\n',
     });
     const service = new RagService();
-    service.update(root, scanProject(root, CONFIG), null);
+    await service.update(root, scanProject(root, CONFIG), null);
 
-    const results = service.search("发票 税额", 3);
+    const results = await service.search("发票 税额", 3);
     expect(results[0]?.path).toBe("src/billing.ts");
   });
 
-  it("expands one hop through architecture edges", () => {
+  it("expands one hop through architecture edges", async () => {
     const root = fixture({
       "invoice.ts": "/** Invoice total helper. */\nexport function invoiceTotal() { return 0; }\n",
       "report.ts":
@@ -121,14 +121,14 @@ describe("RagService", () => {
       },
     };
     const service = new RagService();
-    service.update(root, scanProject(root, CONFIG), snapshot);
+    await service.update(root, scanProject(root, CONFIG), snapshot);
 
-    const results = service.search("invoice total", 4);
+    const results = await service.search("invoice total", 4);
     expect(results[0]?.path).toBe("src/invoice.ts");
     expect(results.some((candidate) => candidate.path === "src/report.ts")).toBe(true);
   });
 
-  it("indexes facet member responsibilities for retrieval", () => {
+  it("indexes facet member responsibilities for retrieval", async () => {
     const root = fixture({
       "ledger.ts": "/** Journal primitives. */\nexport function record() { return 0; }\n",
       "report.ts": "/** Reporting export. */\nexport function build() { return 0; }\n",
@@ -152,13 +152,13 @@ describe("RagService", () => {
       edges: {},
     };
     const service = new RagService();
-    service.update(root, scanProject(root, CONFIG), snapshot);
+    await service.update(root, scanProject(root, CONFIG), snapshot);
 
-    const results = service.search("balanced flag", 3);
+    const results = await service.search("balanced flag", 3);
     expect(results[0]?.path).toBe("src/ledger.ts");
   });
 
-  it("persists text, vectors, and Chinese FTS tokens across service restarts", () => {
+  it("persists text, vectors, and Chinese FTS tokens across service restarts", async () => {
     const root = fixture({
       "billing.ts": [
         "/** 发票税额计算，支持多行明细。 */",
@@ -172,14 +172,15 @@ describe("RagService", () => {
     try {
       const store = new RagStore(db);
       const service = new RagService(store);
-      service.update(root, scanProject(root, CONFIG), null);
+      await service.update(root, scanProject(root, CONFIG), null);
       expect(store.count()).toBe(2);
       expect(store.searchPaths("发票 税额")[0]).toBe("src/billing.ts");
 
       const restored = new RagService(store);
       restored.hydrate();
       expect(restored.size).toBe(2);
-      expect(restored.search("发票税额", 3)[0]?.path).toBe("src/billing.ts");
+      const restoredResults = await restored.search("发票税额", 3);
+      expect(restoredResults[0]?.path).toBe("src/billing.ts");
     } finally {
       db.close();
     }

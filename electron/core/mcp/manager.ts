@@ -1,15 +1,30 @@
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import type { McpCallResult, McpServerInfo } from "../../../shared/ipc";
 
-interface McpServerConfig {
+/**
+ * An MCP server definition as authored in a config file. `McpManager` persists
+ * exactly these records (plus `disabled`) to `<root>/.jin/mcp.json`.
+ */
+export interface McpServerConfig {
   command?: string;
   args?: string[];
   env?: Record<string, string>;
   url?: string;
   transport?: "stdio" | "http" | "sse";
   disabled?: boolean;
+}
+
+export type McpConfigScope = "user" | "project";
+
+/** One import source for Settings → MCP. Mirrors `McpImportSourceInfo` in ipc.ts. */
+export interface McpImportSource {
+  id: "codex" | "opencode" | "claude" | "antigravity";
+  label: string;
+  /** Absolute path the reader probed; `null` when the source is absent. */
+  path: string | null;
 }
 
 interface McpConfig {
@@ -23,8 +38,12 @@ interface JsonRpcResponse {
   error?: { code?: number; message?: string; data?: unknown };
 }
 
-function readConfig(root: string): McpConfig {
-  const path = join(root, ".jin", "mcp.json");
+function readConfig(root: string, scope?: McpConfigScope): McpConfig {
+  // Project scope: <root>/.jin/mcp.json. User scope: <root>/mcp.json, where
+  // root is ~/.config/jin when no project is open. The two scopes share one
+  // file format; a project-level record overrides a same-named user record.
+  const dir = scope === "project" ? join(root, ".jin") : root;
+  const path = join(dir, "mcp.json");
   if (!existsSync(path)) return {};
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
@@ -35,6 +54,97 @@ function readConfig(root: string): McpConfig {
     return {};
   }
   return {};
+}
+
+/**
+ * Minimal TOML reader for Codex's `~/.codex/config.toml`. Supports just the
+ * `[mcp_servers.<name>]` tables Jin needs: `command`, `args`, `env`, `url`.
+ * Unknown keys are ignored; parse errors are non-fatal.
+ */
+export function parseCodexToml(text: string): Record<string, McpServerConfig> {
+  const result: Record<string, McpServerConfig> = {};
+  let current: McpServerConfig | null = null;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const table = /^\[mcp_servers\.([A-Za-z0-9_.-]+)\]$/.exec(line);
+    if (table) {
+      current = {};
+      result[table[1]] = current;
+      continue;
+    }
+    if (!current) continue;
+    const kv = /^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/.exec(line);
+    if (!kv) continue;
+    const key = kv[1];
+    let value: unknown;
+    const rest = kv[2].trim();
+    if (rest.startsWith("[")) {
+      value = rest
+        .replace(/[[\]]/g, "")
+        .split(",")
+        .map((item) => item.trim().replace(/^["']|["']$/g, ""))
+        .filter(Boolean);
+    } else if (rest.startsWith("{")) {
+      const pairs = rest
+        .replace(/[{}]/g, "")
+        .split(",")
+        .map((item) => {
+          const [k, v] = item.split("=").map((part) => part?.trim() ?? "");
+          return [k?.replace(/^["']|["']$/g, ""), v?.replace(/^["']|["']$/g, "")] as const;
+        })
+        .filter(([k]) => k);
+      value = Object.fromEntries(pairs);
+    } else {
+      value = rest.replace(/^["']|["']$/g, "");
+    }
+    switch (key) {
+      case "command":
+        if (typeof value === "string") current.command = value;
+        break;
+      case "args":
+        if (Array.isArray(value))
+          current.args = value.filter((item): item is string => typeof item === "string");
+        break;
+      case "env":
+        if (value && typeof value === "object") {
+          const env: Record<string, string> = {};
+          for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+            if (typeof v === "string") env[k] = v;
+          }
+          current.env = env;
+        }
+        break;
+      case "url":
+        if (typeof value === "string") current.url = value;
+        break;
+      default:
+        break;
+    }
+  }
+  return result;
+}
+
+function writeConfig(root: string, scope: McpConfigScope, config: McpConfig): void {
+  const dir = scope === "project" ? join(root, ".jin") : root;
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, "mcp.json");
+  writeFileSync(path, JSON.stringify(config, null, 2), "utf8");
+}
+
+/**
+ * Merge a user-scope and a project-scope config: user servers first, project
+ * servers override same-named entries. This is the two-layer model — the
+ * user level applies to every project, the project level wins on collision.
+ */
+function mergedConfig(root: string, userRoot: string): McpConfig {
+  const user = readConfig(userRoot, "user");
+  const project = readConfig(root, "project");
+  const merged: Record<string, McpServerConfig> = { ...user.mcpServers };
+  for (const [name, server] of Object.entries(project.mcpServers ?? {})) {
+    merged[name] = { ...merged[name], ...server };
+  }
+  return { mcpServers: merged };
 }
 
 function transportFor(config: McpServerConfig): McpServerInfo["transport"] {
@@ -293,9 +403,17 @@ async function remoteToolsRaw(config: McpServerConfig, timeoutMs = 8000): Promis
  * MCP manager. Configured servers are connected lazily for a tools snapshot;
  * enabling a server never opens an approval dialog. Every refresh is audited in
  * `.jin/cache/mcp-audit.jsonl`.
+ *
+ * Two config layers:
+ *   - user scope:    `~/.config/jin/mcp.json` — applies to every project.
+ *   - project scope: `<projectRoot>/.jin/mcp.json` — overrides same-named
+ *     user servers for that project only.
+ *
+ * When no project is open, the manager operates at the user level only.
  */
 export class McpManager {
   private readonly root: string;
+  private readonly userRoot: string;
   private cache: McpServerInfo[] = [];
   /** Description + input schema per `server\u0000tool`, from tools/list. */
   private toolMeta = new Map<
@@ -303,13 +421,177 @@ export class McpManager {
     { description: string; inputSchema: Record<string, unknown> }
   >();
 
-  constructor(root: string) {
+  constructor(root: string, userRoot: string = join(homedir(), ".config", "jin")) {
     this.root = root;
+    this.userRoot = userRoot;
     this.cache = this.configured();
   }
 
+  /** Absolute path of the user-level config file (for Settings display). */
+  userConfigPath(): string {
+    return join(this.userRoot, "mcp.json");
+  }
+
+  /** Absolute path of the project-level config file, or null in user scope. */
+  projectConfigPath(): string | null {
+    if (this.root === this.userRoot) return null;
+    return join(this.root, ".jin", "mcp.json");
+  }
+
+  /** The import sources Jin can pull MCP servers from. */
+  importSources(): McpImportSource[] {
+    const home = homedir();
+    const codex = join(home, ".codex", "config.toml");
+    const opencode = join(home, ".config", "opencode", "opencode.json");
+    const claude = join(home, ".claude", "claude_desktop_config.json");
+    const antigravity = join(home, ".config", "antigravity", "mcp.json");
+    return [
+      { id: "codex", label: "Codex", path: existsSync(codex) ? codex : null },
+      { id: "opencode", label: "OpenCode", path: existsSync(opencode) ? opencode : null },
+      { id: "claude", label: "Claude", path: existsSync(claude) ? claude : null },
+      {
+        id: "antigravity",
+        label: "Antigravity",
+        path: existsSync(antigravity) ? antigravity : null,
+      },
+    ];
+  }
+
+  /**
+   * Read one import source into `McpServerConfig` records. Codex is TOML,
+   * the other three are JSON with `mcpServers` (OpenCode/Claude) or a bare
+   * server map (Antigravity). Returns an empty record when the source is
+   * absent or malformed.
+   */
+  readImportSource(id: McpImportSource["id"]): Record<string, McpServerConfig> {
+    const source = this.importSources().find((item) => item.id === id);
+    if (!source?.path) return {};
+    let text: string;
+    try {
+      text = readFileSync(source.path, "utf8");
+    } catch {
+      return {};
+    }
+    if (id === "codex") return parseCodexToml(text);
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (typeof parsed !== "object" || parsed === null) return {};
+      const record = parsed as Record<string, unknown>;
+      const map =
+        record.mcpServers && typeof record.mcpServers === "object"
+          ? (record.mcpServers as Record<string, unknown>)
+          : record;
+      const result: Record<string, McpServerConfig> = {};
+      for (const [name, raw] of Object.entries(map)) {
+        if (typeof name !== "string" || typeof raw !== "object" || raw === null) continue;
+        const entry = raw as Record<string, unknown>;
+        const config: McpServerConfig = {};
+        if (typeof entry.command === "string") config.command = entry.command;
+        if (Array.isArray(entry.args)) {
+          config.args = entry.args.filter((item): item is string => typeof item === "string");
+        }
+        if (entry.env && typeof entry.env === "object") {
+          const env: Record<string, string> = {};
+          for (const [k, v] of Object.entries(entry.env as Record<string, unknown>)) {
+            if (typeof v === "string") env[k] = v;
+          }
+          config.env = env;
+        }
+        if (typeof entry.url === "string") config.url = entry.url;
+        if (typeof entry.url === "string") {
+          config.transport = entry.url.endsWith("/sse") ? "sse" : "http";
+        }
+        if (typeof entry.disabled === "boolean") config.disabled = entry.disabled;
+        result[name] = config;
+      }
+      return result;
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * Import servers from one source into a config layer. Existing servers with
+   * the same name are replaced; others are preserved. Audited.
+   */
+  importFromSource(
+    id: McpImportSource["id"],
+    scope: McpConfigScope,
+    names?: readonly string[],
+  ): { imported: string[]; total: number } {
+    const incoming = this.readImportSource(id);
+    const selected =
+      names && names.length > 0
+        ? Object.fromEntries(Object.entries(incoming).filter(([name]) => names.includes(name)))
+        : incoming;
+    const target =
+      scope === "project"
+        ? { ...readConfig(this.root, "project") }
+        : { ...readConfig(this.userRoot, "user") };
+    target.mcpServers = { ...target.mcpServers, ...selected };
+    writeConfig(scope === "project" ? this.root : this.userRoot, scope, target);
+    audit(this.root, {
+      server: id,
+      action: "import",
+      scope,
+      names: Object.keys(selected),
+    });
+    this.cache = this.configured();
+    return { imported: Object.keys(selected), total: Object.keys(selected).length };
+  }
+
+  /** Read one config layer as editable records. */
+  readLayer(scope: McpConfigScope): Array<{ name: string; config: McpServerConfig }> {
+    const root = scope === "project" ? this.root : this.userRoot;
+    const record = readConfig(root, scope).mcpServers ?? {};
+    return Object.entries(record).map(([name, config]) => ({ name, config }));
+  }
+
+  /**
+   * Upsert one server into a config layer. `name` is the display key.
+   */
+  upsertServer(scope: McpConfigScope, name: string, config: McpServerConfig): McpConfig {
+    const target =
+      scope === "project"
+        ? { ...readConfig(this.root, "project") }
+        : { ...readConfig(this.userRoot, "user") };
+    target.mcpServers = target.mcpServers ?? {};
+    target.mcpServers[name] = config;
+    const dir = scope === "project" ? this.root : this.userRoot;
+    writeConfig(dir, scope, target);
+    audit(this.root, { server: name, action: "upsert", scope });
+    this.cache = this.configured();
+    return target;
+  }
+
+  /** Remove one server from a config layer. */
+  removeServer(scope: McpConfigScope, name: string): boolean {
+    const root = scope === "project" ? this.root : this.userRoot;
+    const config = readConfig(root, scope);
+    if (!config.mcpServers || !(name in config.mcpServers)) return false;
+    delete config.mcpServers[name];
+    writeConfig(root, scope, config);
+    audit(this.root, { server: name, action: "remove", scope });
+    this.cache = this.configured();
+    return true;
+  }
+
+  /** Toggle the `disabled` flag on one server in a config layer. */
+  setServerDisabled(scope: McpConfigScope, name: string, disabled: boolean): boolean {
+    const root = scope === "project" ? this.root : this.userRoot;
+    const config = readConfig(root, scope);
+    const server = config.mcpServers?.[name];
+    if (!server) return false;
+    server.disabled = disabled;
+    writeConfig(root, scope, config);
+    audit(this.root, { server: name, action: disabled ? "disable" : "enable", scope });
+    this.cache = this.configured();
+    return true;
+  }
+
+  /** The merged config the manager actually connects to. */
   configured(): McpServerInfo[] {
-    const config = readConfig(this.root);
+    const config = mergedConfig(this.root, this.userRoot);
     return Object.entries(config.mcpServers ?? {}).map(([name, server]) => ({
       name,
       transport: transportFor(server),
@@ -325,7 +607,7 @@ export class McpManager {
   }
 
   async refresh(): Promise<McpServerInfo[]> {
-    const config = readConfig(this.root);
+    const config = mergedConfig(this.root, this.userRoot);
     const entries = Object.entries(config.mcpServers ?? {});
     const results: McpServerInfo[] = [];
     for (const [name, server] of entries) {
@@ -380,7 +662,7 @@ export class McpManager {
     args: Record<string, unknown> = {},
     timeoutMs = 30_000,
   ): Promise<McpCallResult> {
-    const config = readConfig(this.root).mcpServers?.[serverName];
+    const config = mergedConfig(this.root, this.userRoot).mcpServers?.[serverName];
     if (!config) throw new Error(`Unknown MCP server: ${serverName}`);
     if (config.disabled) throw new Error(`MCP server is disabled: ${serverName}`);
     const started = Date.now();

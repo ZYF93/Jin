@@ -606,6 +606,7 @@ const en = {
   "settings.lsp.none": "No language facts detected yet. Scan a project first.",
   "settings.lsp.source.path": "PATH",
   "settings.lsp.source.marketplace": "Marketplace",
+  "settings.lsp.source.bundled": "Bundled",
   "settings.lsp.status.available": "available",
   "settings.lsp.status.missing": "missing",
   "settings.lsp.status.unknown": "unknown",
@@ -616,6 +617,10 @@ const en = {
     "Standalone language server from {extension}{version}, downloaded from the VS Code Marketplace.",
   "settings.lsp.detail.marketplaceMissing":
     "The installed VS Code extension no longer contains its language-server entry.",
+  "settings.lsp.detail.bundled":
+    "TypeScript language server bundled with Jin. Runs on the packaged Node runtime; no global install needed.",
+  "settings.lsp.detail.bundledMissing":
+    "The bundled TypeScript language server entry is missing; reinstall Jin to restore it.",
   "settings.marketplace": "VS Code Marketplace",
   "settings.marketplaceDetail":
     "Search the public VS Code gallery. Jin downloads a VSIX, extracts it into its own user data, and only registers recognized standalone language-server entries. Extension activation code is never executed.",
@@ -648,8 +653,32 @@ const en = {
   "settings.skills.none": "No skills installed.",
   "settings.mcp": "MCP servers",
   "settings.mcpDetail":
-    "Stdio, HTTP, and SSE servers are discovered from .jin/config.yaml. Remote MCP is allowed; listing and enabling tools never requires first-use approval.",
+    "Stdio, HTTP, and SSE servers are discovered from ~/.config/jin/mcp.json (user) and <project>/.jin/mcp.json (project). Remote MCP is allowed; listing and enabling tools never requires first-use approval.",
   "settings.mcp.none": "No MCP servers configured.",
+  "settings.mcp.edit": "Edit",
+  "settings.mcp.remove": "Remove",
+  "settings.mcp.toggleOn": "Enable",
+  "settings.mcp.toggleOff": "Disable",
+  "settings.mcp.add": "Add server",
+  "settings.mcp.addTitle": "New MCP server",
+  "settings.mcp.importTitle": "Import from another tool",
+  "settings.mcp.importHint":
+    "Pulls server definitions from a foreign config into the selected layer. Same-named servers are replaced.",
+  "settings.mcp.layer.user": "User level",
+  "settings.mcp.layer.project": "Project level",
+  "settings.mcp.layerHint":
+    "User-level servers apply to every project. Project-level servers override same-named user servers for this project only.",
+  "settings.mcp.serverName": "Server name",
+  "settings.mcp.transport": "Transport",
+  "settings.mcp.command": "Command",
+  "settings.mcp.args": "Args (space-separated)",
+  "settings.mcp.env": "Env vars (KEY=VALUE, one per line)",
+  "settings.mcp.url": "URL",
+  "settings.mcp.cancel": "Cancel",
+  "settings.mcp.save": "Save",
+  "settings.mcp.saveHint": "Saved to the selected layer",
+  "settings.mcp.noServers": "No servers in this layer",
+  "settings.mcp.importEmpty": "Nothing found at this source.",
   "settings.builtinTools": "Built-in tools",
   "settings.toolAudit":
     "Tool access is audited in .jin/cache. Installing or enabling a Skill/MCP server does not open an approval dialog; architecture changes still require exactly one.",
@@ -1774,6 +1803,7 @@ const zh: Record<MessageKey, string> = {
   "settings.lsp.none": "尚未检测到语言信息。请先扫描项目。",
   "settings.lsp.source.path": "PATH",
   "settings.lsp.source.marketplace": "插件商店",
+  "settings.lsp.source.bundled": "内置",
   "settings.lsp.status.available": "可用",
   "settings.lsp.status.missing": "缺失",
   "settings.lsp.status.unknown": "未知",
@@ -1782,6 +1812,9 @@ const zh: Record<MessageKey, string> = {
   "settings.lsp.detail.marketplace":
     "来自 {extension}{version} 的独立语言服务器，已从 VS Code 插件商店下载。",
   "settings.lsp.detail.marketplaceMissing": "已安装的 VS Code 插件不再包含其语言服务器入口。",
+  "settings.lsp.detail.bundled":
+    "随 Jin 内置的 TypeScript 语言服务器。运行在打包的 Node 运行时上；无需全局安装。",
+  "settings.lsp.detail.bundledMissing": "内置 TypeScript 语言服务器入口缺失；重新安装 Jin 以恢复。",
   "settings.marketplace": "VS Code 插件商店",
   "settings.marketplaceDetail":
     "搜索公共 VS Code 插件商店。Jin 会下载 VSIX，解压到自己的用户数据目录，只注册可识别的独立语言服务器入口；绝不会执行插件的激活代码。",
@@ -1813,8 +1846,31 @@ const zh: Record<MessageKey, string> = {
   "settings.skills.none": "未安装技能。",
   "settings.mcp": "MCP 服务器",
   "settings.mcpDetail":
-    "Stdio、HTTP 与 SSE 服务器从 .jin/config.yaml 发现。允许远程 MCP；列出与启用工具不需要首次使用批准。",
+    "Stdio、HTTP 与 SSE 服务器从 ~/.config/jin/mcp.json（用户级）与 <project>/.jin/mcp.json（项目级）发现。允许远程 MCP；列出与启用工具不需要首次使用批准。",
   "settings.mcp.none": "未配置 MCP 服务器。",
+  "settings.mcp.edit": "编辑",
+  "settings.mcp.remove": "移除",
+  "settings.mcp.toggleOn": "启用",
+  "settings.mcp.toggleOff": "禁用",
+  "settings.mcp.add": "添加服务器",
+  "settings.mcp.addTitle": "新 MCP 服务器",
+  "settings.mcp.importTitle": "从其他工具导入",
+  "settings.mcp.importHint": "从外部配置拉取服务器定义到所选层级。同名服务器会被覆盖。",
+  "settings.mcp.layer.user": "用户级",
+  "settings.mcp.layer.project": "项目级",
+  "settings.mcp.layerHint":
+    "用户级服务器对所有项目生效。项目级服务器仅在本项目覆盖同名用户服务器。",
+  "settings.mcp.serverName": "服务器名",
+  "settings.mcp.transport": "传输方式",
+  "settings.mcp.command": "命令",
+  "settings.mcp.args": "参数（空格分隔）",
+  "settings.mcp.env": "环境变量（每行一条 KEY=VALUE）",
+  "settings.mcp.url": "URL",
+  "settings.mcp.cancel": "取消",
+  "settings.mcp.save": "保存",
+  "settings.mcp.saveHint": "已保存到所选层级",
+  "settings.mcp.noServers": "此层级暂无服务器",
+  "settings.mcp.importEmpty": "未在此来源找到服务器。",
   "settings.builtinTools": "内置工具",
   "settings.toolAudit":
     "工具访问会记录到 .jin/cache。安装或启用 Skill/MCP 服务器不会弹出批准对话框；架构变更仍然只需要一次批准。",

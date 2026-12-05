@@ -1,6 +1,52 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { join } from "node:path";
 import type { LspStatus } from "../../../shared/ipc";
+
+/**
+ * Locate a Node module inside Jin's packaged app. In development, `node_modules`
+ * lives at the project root. In a packaged Electron app, it is under the asar
+ * archive; the bundled `typescript-language-server` entry is unpacked into
+ * `process.resourcesPath` (see `electron-builder.json5` → `asarUnpack`).
+ */
+function locateNodeModuleModule(module: "typescript-language-server"): string | null {
+  const candidates: string[] = [];
+  // Packaged app: resourcesPath/node_modules/typescript-language-server.
+  const resources = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  if (resources) candidates.push(join(resources, "node_modules", module));
+  // Development: walk up from this file's location to find node_modules.
+  const here = join(__dirname, "..", "..", "..");
+  candidates.push(join(here, "node_modules", module));
+  for (const candidate of candidates) {
+    const pkg = join(candidate, "package.json");
+    if (existsSync(pkg)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Detect the bundled `typescript-language-server` entry point. Returns a
+ * spec whose `commands[0]` is the Node binary and `entryPath` is the CLI.
+ * `null` when the bundled copy is absent (e.g. a stripped-down install).
+ */
+function bundledTypeScriptSpec(): LanguageServerSpec | null {
+  const moduleDir = locateNodeModuleModule("typescript-language-server");
+  if (!moduleDir) return null;
+  const cli = join(moduleDir, "lib", "cli.mjs");
+  if (!existsSync(cli)) return null;
+  const nodeBinary = process.execPath;
+  return {
+    id: "typescript-bundled",
+    language: "TypeScript / React (bundled)",
+    extensions: [".ts", ".tsx", ".js", ".jsx"],
+    commands: [nodeBinary],
+    args: [cli],
+    installHint: "Bundled with Jin — no install required.",
+    source: "bundled",
+    entryPath: cli,
+    commandLabel: `${nodeBinary} ${cli}`,
+  };
+}
 
 export interface LanguageServerSpec {
   id: string;
@@ -8,8 +54,8 @@ export interface LanguageServerSpec {
   extensions: string[];
   commands: string[];
   installHint: string;
-  /** Marketplace installs carry their own display metadata. */
-  source?: "path" | "marketplace";
+  /** `path` means a system-installed server; `marketplace` means a VSIX download. */
+  source?: "path" | "marketplace" | "bundled";
   extensionId?: string;
   version?: string;
   installedAt?: string;
@@ -26,7 +72,8 @@ export interface LanguageServerSpec {
 /**
  * LSP is deliberately bring-your-own-server. Jin detects the user's toolchain
  * and the language servers bundled in VS Code Marketplace extensions; it never
- * executes an extension's activation code.
+ * executes an extension's activation code. A bundled TypeScript LSP is always
+ * available out of the box when the packaged app ships it.
  */
 export const LANGUAGE_SERVERS: readonly LanguageServerSpec[] = [
   {
@@ -66,8 +113,7 @@ export const LANGUAGE_SERVERS: readonly LanguageServerSpec[] = [
     language: "Kotlin",
     extensions: [".kt", ".kts"],
     commands: ["kotlin-language-server"],
-    installHint:
-      "Download fwcd/kotlin-language-server and put `kotlin-language-server` on PATH",
+    installHint: "Download fwcd/kotlin-language-server and put `kotlin-language-server` on PATH",
   },
   {
     id: "go",
@@ -109,43 +155,42 @@ function commandExists(command: string): boolean {
 }
 
 function covers(spec: LanguageServerSpec, extensions: ReadonlySet<string>): boolean {
-  return (
-    extensions.size === 0 ||
-    spec.extensions.some((extension) => extensions.has(extension))
-  );
+  return extensions.size === 0 || spec.extensions.some((extension) => extensions.has(extension));
 }
 
 function availableCommand(spec: LanguageServerSpec): string | null {
   if (spec.entryPath) {
-    return existsSync(spec.entryPath) ? spec.commands[0] ?? null : null;
+    return existsSync(spec.entryPath) ? (spec.commands[0] ?? null) : null;
   }
   return spec.commands.find(commandExists) ?? null;
 }
 
-function statusFor(
-  spec: LanguageServerSpec,
-  found: string | null,
-): LspStatus {
+function statusFor(spec: LanguageServerSpec, found: string | null): LspStatus {
   const marketplace = spec.source === "marketplace";
+  const bundled = spec.source === "bundled";
   const server = marketplace
     ? `${spec.displayName ?? spec.id}${spec.version ? ` v${spec.version}` : ""}`
-    : found ?? spec.commands[0] ?? spec.id;
+    : (found ?? spec.commands[0] ?? spec.id);
   return {
     id: spec.id,
     language: spec.language,
     server,
     command:
       spec.commandLabel ??
-      (marketplace ? spec.entryPath ?? spec.commands[0] ?? spec.id : spec.commands.join(" | ")),
+      (marketplace ? (spec.entryPath ?? spec.commands[0] ?? spec.id) : spec.commands.join(" | ")),
     status: found ? "available" : "missing",
     installHint: spec.installHint,
     detail: marketplace
       ? found
         ? thisMarketplaceDetail(spec)
         : "The installed VS Code extension no longer contains its language-server entry."
-      : found
-        ? `Found ${found} on PATH`
-        : "No language server found on PATH; scanning falls back to structural analysis.",
+      : bundled
+        ? found
+          ? "Bundled with Jin — runs out of the box, no install needed."
+          : "The bundled TypeScript LSP entry is missing; run a full install to restore it."
+        : found
+          ? `Found ${found} on PATH`
+          : "No language server found on PATH; scanning falls back to structural analysis.",
     ...(marketplace
       ? {
           source: "marketplace" as const,
@@ -154,7 +199,9 @@ function statusFor(
           extensions: spec.extensions,
           installedAt: spec.installedAt,
         }
-      : { source: "path" as const, extensions: spec.extensions }),
+      : bundled
+        ? { source: "bundled" as const, extensions: spec.extensions }
+        : { source: "path" as const, extensions: spec.extensions }),
   };
 }
 
@@ -177,6 +224,15 @@ export function detectLanguageServers(
   );
   const statuses: LspStatus[] = [];
   const covered = new Set<string>();
+
+  // Bundled TypeScript LSP: always reported when the entry is present,
+  // regardless of PATH. It wins over any PATH/marketplace duplicate for
+  // .ts/.tsx/.js/.jsx so the user never needs a global install.
+  const bundled = bundledTypeScriptSpec();
+  if (bundled && covers(bundled, extensions)) {
+    statuses.push(statusFor(bundled, availableCommand(bundled)));
+    for (const extension of bundled.extensions) covered.add(extension);
+  }
 
   // Explicit Marketplace installs win over PATH duplicates. This avoids running
   // two servers for the same language during one scan.

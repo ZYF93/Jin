@@ -306,13 +306,31 @@ function parseDesignNodes(
 /**
  * Parent wiring: facet → its L1 entity (by name); L1 → the L0 directory that
  * contains its files; L0 → the containing L0 directory, else the system root.
+ *
+ * Facets are matched to L1 entities by the `metadata.parent` string the model
+ * emitted. When that string does not hit the L1 name map exactly (case/whitespace
+ * drift in the authored names), fall back to a case-insensitive lookup, then to
+ * matching the facet's own `file` against the L1's file set. This keeps facets
+ * attached to the right L1 instead of orphaning them at the system root.
  */
 function repairParents(nodes: ArchNodeDraft[], systemId: string): ArchNodeDraft[] {
   const l0ByPath = new Map<string, ArchNodeDraft>();
   const l1ByName = new Map<string, ArchNodeDraft>();
+  const l1ByFiles = new Map<string, ArchNodeDraft>();
+  const l1ByNameLower = new Map<string, ArchNodeDraft>();
   for (const node of nodes) {
     if (node.level === "L0") l0ByPath.set(node.path, node);
-    else if (node.level === "L1") l1ByName.set(node.name, node);
+    else if (node.level === "L1") {
+      l1ByName.set(node.name, node);
+      l1ByNameLower.set(node.name.toLowerCase(), node);
+      const files = node.metadata?.files;
+      if (Array.isArray(files)) {
+        for (const f of files) {
+          if (typeof f === "string" && !l1ByFiles.has(f)) l1ByFiles.set(f, node);
+        }
+      }
+      if (node.path) l1ByFiles.set(node.path, node);
+    }
   }
   const dirL0 = (path: string): ArchNodeDraft | null => {
     let dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
@@ -335,8 +353,14 @@ function repairParents(nodes: ArchNodeDraft[], systemId: string): ArchNodeDraft[
   return nodes.map((node) => {
     if (node.level === "facet") {
       const parentName = typeof node.metadata?.parent === "string" ? node.metadata.parent : "";
-      const parent = l1ByName.get(parentName);
-      return { ...node, parentId: parent ? parent.id : systemId };
+      const exact = l1ByName.get(parentName);
+      if (exact) return { ...node, parentId: exact.id };
+      const fuzzy = l1ByNameLower.get(parentName.toLowerCase());
+      if (fuzzy) return { ...node, parentId: fuzzy.id };
+      // Fall back to the facet's own file → the L1 entity that owns it.
+      const facetFile = node.file || node.path;
+      const byFile = facetFile ? l1ByFiles.get(facetFile) : undefined;
+      return { ...node, parentId: byFile ? byFile.id : systemId };
     }
     if (node.level === "L1") {
       // Prefer the L0 module the entity explicitly named; fall back to the L0

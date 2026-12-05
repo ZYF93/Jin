@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { ArchSnapshot } from "../../../shared/ledger/types";
 import type { ReuseCandidate, ReusePlan } from "../../../shared/ipc";
 import type { ScanResult, ScannedFile } from "../scan/scanner";
+import { bgeAvailable, bgePipeline } from "./bge";
 import { RagStore, type PersistedRagDoc } from "./rag-store";
 import { cosine, tokenMap, tokenize, vectorize } from "./tokens";
 
@@ -60,9 +61,75 @@ export class RagService {
   private hydrated = false;
   private pathToNodeId = new Map<string, string>();
   private neighbors = new Map<string, Set<string>>();
+  /**
+   * BGE pipeline promise. `null` until first use; set on demand. The model
+   * file is ~130 MB and loaded lazily so the app start cost is zero when
+   * the user never runs a semantic search.
+   */
+  private bgePromise: Promise<{
+    embed: (text: string) => Promise<Float32Array>;
+    dims: number;
+  }> | null = null;
+  /** True when the BGE model file is present on disk. */
+  private readonly bgePresent: boolean;
+  /**
+   * Vectorizer used for new docs. When BGE is present, this is the BGE
+   * embedder; otherwise the deterministic feature-hash in `tokens.ts`.
+   */
+  private readonly vectorizer: "bge" | "feature-hash";
+  /**
+   * In-flight BGE embedding jobs. A single in-memory promise is reused so
+   * parallel calls never double-load the ONNX session.
+   */
+  private bgeEmbedCache = new Map<string, Promise<Float32Array>>();
 
   constructor(store: RagStore | null = null) {
     this.store = store;
+    this.bgePresent = bgeAvailable();
+    this.vectorizer = this.bgePresent ? "bge" : "feature-hash";
+  }
+
+  /**
+   * Return the warm BGE pipeline. Triggers the first-time ONNX load.
+   * Throws when the model file is missing or the runtime is broken.
+   */
+  private async bge(): Promise<{
+    embed: (text: string) => Promise<Float32Array>;
+    dims: number;
+  }> {
+    if (!this.bgePromise) {
+      this.bgePromise = bgePipeline();
+    }
+    return this.bgePromise;
+  }
+
+  /**
+   * Embed a doc into a BGE vector. Returns null when BGE is unavailable
+   * so the caller can fall back to feature-hash.
+   */
+  private async bgeEmbedDoc(doc: {
+    path: string;
+    title: string;
+    symbols: string;
+    responsibility: string;
+    text: string;
+    architectureText: string;
+  }): Promise<Float32Array | null> {
+    if (this.vectorizer !== "bge") return null;
+    const text = `${doc.path}\n${doc.title}\n${doc.symbols}\n${doc.responsibility}\n${doc.text}\n${doc.architectureText}`;
+    const key = `${doc.path}\n${doc.text.length}\n${doc.title}`;
+    let job = this.bgeEmbedCache.get(key);
+    if (!job) {
+      job = this.bge().then((pipeline) => pipeline.embed(text));
+      this.bgeEmbedCache.set(key, job);
+    }
+    try {
+      return await job;
+    } catch {
+      // The ONNX session failed to load or crashed mid-call. Fall back to
+      // the feature-hash vector so retrieval quality degrades gracefully.
+      return null;
+    }
   }
 
   hydrate(): void {
@@ -99,7 +166,7 @@ export class RagService {
     this.hydrated = true;
   }
 
-  update(root: string, scan: ScanResult, snapshot: ArchSnapshot | null): void {
+  async update(root: string, scan: ScanResult, snapshot: ArchSnapshot | null): Promise<void> {
     this.hydrate();
     const previous = new Map(this.docs.map((doc) => [doc.path, doc]));
     // Every architecture node that lives in a file, including facet members.
@@ -203,6 +270,7 @@ export class RagService {
               const tokens = tokenMap(
                 `${file.path}\n${file.title}\n${file.exports.join(" ")}\n${file.responsibility}\n${text}\n${architectureText}`,
               );
+              const featureHashVector = vectorize(tokens);
               return {
                 path: file.path,
                 title: file.title,
@@ -211,7 +279,9 @@ export class RagService {
                 text,
                 nodeId,
                 tokens,
-                vector: vectorize(tokens),
+                // When BGE is present the vector is a placeholder; the caller
+                // replaces it with the BGE embedding after this pass.
+                vector: featureHashVector,
                 architectureText,
                 sourceMtimeMs,
                 sourceSize,
@@ -231,6 +301,20 @@ export class RagService {
     });
     this.updatedAt = now;
     this.hydrated = true;
+    // When BGE is available, replace the feature-hash placeholder with real
+    // BGE embeddings for new/changed docs. Cached docs keep their vectors.
+    // BGE model load failures are swallowed — the index still works with
+    // feature-hash vectors, just at slightly lower quality.
+    if (this.vectorizer === "bge") {
+      const jobs: Array<Promise<Float32Array | null>> = changed.map((doc) => this.bgeEmbedDoc(doc));
+      const vectors = await Promise.allSettled(jobs);
+      for (let index = 0; index < changed.length; index += 1) {
+        const result = vectors[index];
+        if (result && result.status === "fulfilled" && result.value) {
+          changed[index].vector = result.value;
+        }
+      }
+    }
     if (this.store) {
       try {
         const currentPaths = new Set(this.docs.map((doc) => doc.path));
@@ -262,11 +346,14 @@ export class RagService {
     return this.docs.length;
   }
 
-  search(query: string, limit = 8): ReuseCandidate[] {
+  async search(query: string, limit = 8): Promise<ReuseCandidate[]> {
     this.hydrate();
     const terms = [...new Set(tokenize(query))];
     if (terms.length === 0) return [];
-    const queryVector = vectorize(tokenMap(query));
+    // Pick the query vector to match the docs' vectorizer. When BGE is
+    // available we embed the query with BGE; otherwise the feature-hash.
+    const queryVector =
+      this.vectorizer === "bge" ? await this.bgeQueryVector(query) : vectorize(tokenMap(query));
     const documentCount = Math.max(1, this.docs.length);
     const averageLength =
       this.docs.reduce((sum, doc) => sum + doc.tokens.size, 0) / documentCount || 1;
@@ -336,8 +423,86 @@ export class RagService {
       }));
   }
 
+  /**
+   * Synchronous search using the feature-hash vector only. Used by `plan`
+   * which must not block on a BGE model load. The result is identical to the
+   * old search path when BGE is not installed; when BGE is installed the
+   * result is still useful but slightly less semantic.
+   */
+  private searchSync(query: string, limit: number): ReuseCandidate[] {
+    this.hydrate();
+    const terms = [...new Set(tokenize(query))];
+    if (terms.length === 0) return [];
+    const queryVector = vectorize(tokenMap(query));
+    const documentCount = Math.max(1, this.docs.length);
+    const averageLength =
+      this.docs.reduce((sum, doc) => sum + doc.tokens.size, 0) / documentCount || 1;
+    const documentFrequency = new Map<string, number>();
+    for (const term of terms) {
+      let count = 0;
+      for (const doc of this.docs) if (doc.tokens.has(term)) count += 1;
+      documentFrequency.set(term, count);
+    }
+    const ftsPaths = new Set(this.store?.searchPaths(query, 64) ?? []);
+    const scored = this.docs.map((doc) => {
+      let lexical = 0;
+      for (const term of terms) {
+        const frequency = doc.tokens.get(term) ?? 0;
+        if (frequency === 0) continue;
+        const idf = Math.log(
+          1 +
+            (documentCount - (documentFrequency.get(term) ?? 0) + 0.5) /
+              ((documentFrequency.get(term) ?? 0) + 0.5),
+        );
+        const lengthNorm = 1.2 * (0.25 + (0.75 * doc.tokens.size) / averageLength);
+        lexical += idf * ((frequency * 2.2) / (frequency + lengthNorm));
+        if (doc.path.toLowerCase().includes(term)) lexical += 1.4;
+        if (doc.title.toLowerCase().includes(term)) lexical += 1.1;
+        if (doc.symbols.toLowerCase().includes(term)) lexical += 0.9;
+        if (doc.architectureText.toLowerCase().includes(term)) lexical += 0.5;
+      }
+      if (ftsPaths.has(doc.path)) lexical += 0.35;
+      const vectorScore = Math.max(0, cosine(queryVector, doc.vector));
+      return { doc, score: lexical + vectorScore * 2.8 };
+    });
+    const preliminary = scored.sort((a, b) => b.score - a.score);
+    return preliminary
+      .filter((entry) => entry.score > 0.01)
+      .slice(0, Math.max(1, Math.min(30, limit)))
+      .map(({ doc, score }) => ({
+        path: doc.path,
+        symbol: doc.symbols.slice(0, 180),
+        score: Math.round(score * 100) / 100,
+        reason:
+          doc.responsibility || `Matches ${terms.slice(0, 5).join(", ")} in the scanned source.`,
+        snippet: snippetFor(doc.text, query),
+      }));
+  }
+
+  /**
+   * Embed a query string with the BGE model. Returns the feature-hash vector
+   * when BGE is not available so the caller never sees a missing vector.
+   */
+  private async bgeQueryVector(query: string): Promise<Float32Array> {
+    if (this.vectorizer !== "bge") return vectorize(tokenMap(query));
+    try {
+      const pipeline = await this.bge();
+      return await pipeline.embed(query);
+    } catch {
+      return vectorize(tokenMap(query));
+    }
+  }
+
+  /**
+   * Embed a query string with the BGE model. Public helper for callers that
+   * want a semantic vector without running the full `search` path.
+   */
+  async embedQuery(query: string): Promise<Float32Array> {
+    return this.bgeQueryVector(query);
+  }
+
   plan(query: string): ReusePlan {
-    const candidates = this.search(query, 8);
+    const candidates = this.searchSync(query, 8);
     return {
       query,
       summary:

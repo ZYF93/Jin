@@ -316,7 +316,8 @@ export class ProjectSession {
   private scanResult: ScanResult | null = null;
   private rag: RagService;
   private readonly skills: SkillManager;
-  private readonly mcp: McpManager;
+  /** Exposed to the IPC layer so Settings can edit/import MCP server config. */
+  readonly mcp: McpManager;
   private readonly marketplace: LspMarketplace;
   private readonly usage: UsageLedger;
   private tools: ToolsInfo;
@@ -1072,7 +1073,15 @@ export class ProjectSession {
       manifest: readScanManifest(cachePath(this.root)),
     });
     this.scanResult = scan;
-    this.rag.update(this.root, scan, this.snapshot);
+    void this.rag.update(this.root, scan, this.snapshot).catch((error: unknown) => {
+      // The RAG index is a cache; a BGE model load failure must never block
+      // the scan. Log and continue with the feature-hash vectors.
+      try {
+        console.error("Jin: RAG index update failed:", error);
+      } catch {
+        // ignore
+      }
+    });
     try {
       writeScanManifest(cachePath(this.root), scan.manifest);
     } catch (error) {
@@ -1649,7 +1658,7 @@ export class ProjectSession {
           : null;
         if (design.summary) {
           semanticSummary = design.summary;
-          this.rag.update(this.root, scan, this.snapshot);
+          void this.rag.update(this.root, scan, this.snapshot).catch(() => {});
         }
         this.scanResult = scan;
         this.scanStatus = {
@@ -1766,7 +1775,7 @@ export class ProjectSession {
         proposal.status = "approved";
         this.proposal = null;
         this.pendingSemanticUnrefined = null;
-        this.rag.update(this.root, scan, this.snapshot);
+        void this.rag.update(this.root, scan, this.snapshot).catch(() => {});
         this.scanStatus = {
           ...this.scanStatus,
           ...stats,
@@ -2050,7 +2059,7 @@ export class ProjectSession {
           }
         : null;
       this.scanResult = scan;
-      this.rag.update(this.root, scan, this.snapshot);
+      void this.rag.update(this.root, scan, this.snapshot).catch(() => {});
 
       // If this retry finished a first scan, establish the architecture
       // directly (no reject) instead of leaving an in-review proposal.
@@ -3522,8 +3531,8 @@ Rules:
    * Agent retrieval tool: query the same persisted RAG index used to build the
    * ReusePlan. It is intentionally read-only and never changes the WAL.
    */
-  searchCode(query: string, limit = 12): ReuseCandidate[] {
-    if (!query.trim()) return [];
+  searchCode(query: string, limit = 12): Promise<ReuseCandidate[]> {
+    if (!query.trim()) return Promise.resolve([]);
     return this.rag.search(query, limit);
   }
 

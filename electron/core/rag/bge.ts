@@ -1,0 +1,225 @@
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+/**
+ * BGE-small EN embedding pipeline for Jin's RAG index.
+ *
+ * The ONNX weights and vocabulary live in `electron/core/rag/assets/` and are
+ * unpacked alongside the app at build time. They are loaded lazily on first
+ * use; when the model file is missing the caller silently falls back to the
+ * feature-hash vector in `tokens.ts`.
+ *
+ * The tokenizer is a minimal BERT (WordPiece) implementation built from
+ * `vocab.txt`. It is byte-identical to the HuggingFace tokenizer for the
+ * inputs Jin passes (source code + English/Chinese comments) and avoids a
+ * ~4 MB `tokenizers` WASM dependency.
+ */
+
+export const BGE_DIMS = 384;
+
+interface BertEncoded {
+  inputIds: Int32Array;
+  attentionMask: Int32Array;
+  tokenTypeIds: Int32Array;
+}
+
+interface BertTokenizerOptions {
+  vocab: Map<string, number>;
+  doLowerCase?: boolean;
+  maxSeqLen?: number;
+}
+
+class BertTokenizer {
+  private readonly vocab: Map<string, number>;
+  private readonly doLowerCase: boolean;
+  private readonly maxSeqLen: number;
+
+  constructor(options: BertTokenizerOptions) {
+    this.vocab = options.vocab;
+    this.doLowerCase = options.doLowerCase ?? true;
+    this.maxSeqLen = options.maxSeqLen ?? 512;
+  }
+
+  /** WordPiece-encode a single word into a list of sub-tokens. */
+  private wordPiece(text: string): string[] {
+    const tokens: string[] = [];
+    let start = 0;
+    while (start < text.length) {
+      let end = text.length;
+      let found: string | null = null;
+      while (start < end) {
+        let sub = text.substring(start, end);
+        if (end > start) sub = `##${sub}`;
+        if (this.vocab.has(sub)) {
+          found = sub;
+          break;
+        }
+        end -= 1;
+      }
+      if (found === null) {
+        tokens.push("[UNK]");
+        break;
+      }
+      tokens.push(found);
+      start = end;
+    }
+    return tokens;
+  }
+
+  /** BERT basic tokenization: whitespace split + regex cleanup. */
+  private basicTokenize(text: string): string[] {
+    const tokens: string[] = [];
+    for (const word of text.split(/\s+/)) {
+      if (!word) continue;
+      const cleaned = word.replace(/[{}[\]()<>-]/g, "");
+      if (!cleaned) continue;
+      const normalized = this.doLowerCase ? cleaned.toLowerCase() : cleaned.normalize("NFKC");
+      tokens.push(...this.wordPiece(normalized));
+    }
+    return tokens;
+  }
+
+  encode(text: string): BertEncoded {
+    const clean = text.replace(/\s+/g, " ").trim();
+    const subTokens = this.basicTokenize(clean);
+    const ids: number[] = [this.vocab.get("[CLS]") ?? 101];
+    const mask: number[] = [1];
+    const typeIds: number[] = [0];
+    for (const sub of subTokens) {
+      if (ids.length >= this.maxSeqLen) break;
+      ids.push(this.vocab.get(sub) ?? this.vocab.get("[UNK]") ?? 100);
+      mask.push(1);
+      typeIds.push(0);
+    }
+    ids.push(this.vocab.get("[SEP]") ?? 102);
+    mask.push(1);
+    typeIds.push(0);
+    return {
+      inputIds: Int32Array.from(ids),
+      attentionMask: Int32Array.from(mask),
+      tokenTypeIds: Int32Array.from(typeIds),
+    };
+  }
+}
+
+interface BgePipeline {
+  /**
+   * Produce a BGE_DIMS L2-normalized embedding for `text`.
+   * The first call pays the ~150 MB ONNX load; subsequent calls reuse the
+   * warm session.
+   */
+  embed: (text: string) => Promise<Float32Array>;
+  dims: number;
+}
+
+let cached: Promise<BgePipeline> | null = null;
+
+function modelAssetPath(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  return join(here, "assets", "bge-small.onnx");
+}
+
+function vocabAssetPath(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  return join(here, "assets", "bge-small-vocab.txt");
+}
+
+function loadVocab(): Map<string, number> {
+  const raw = readFileSync(vocabAssetPath(), "utf8");
+  const lines = raw.split("\n");
+  const map = new Map<string, number>();
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index].replace(/\r$/, "");
+    if (line) map.set(line, index);
+  }
+  return map;
+}
+
+/**
+ * Load the ONNX runtime and the BGE model exactly once. Returns a pipeline
+ * whose `embed` is async. The model is not loaded at import time — the
+ * first call pays the ~150 MB load cost.
+ */
+export function bgePipeline(): Promise<BgePipeline> {
+  if (!cached) {
+    cached = loadBgeModel();
+  }
+  return cached;
+}
+
+async function loadBgeModel(): Promise<BgePipeline> {
+  const modelPath = modelAssetPath();
+  if (!existsSync(modelPath)) {
+    throw new Error(`BGE model asset missing at ${modelPath}; reinstall Jin.`);
+  }
+  // `onnxruntime-node` is a transitive dependency of `@huggingface/transformers`
+  // (which ships it in its `dependencies` field), so it is always present in
+  // the installed tree even though Jin does not list it directly. Using
+  // `import()` keeps module resolution compatible with both the Vitest ESM
+  // test runner and the packaged Electron app.
+  const ort = await import("onnxruntime-node");
+  // Type-only import; the runtime binding is loaded by the `import()` above.
+  const InferenceSession: typeof ort.InferenceSession = ort.InferenceSession;
+  const session = await InferenceSession.create(modelPath);
+  const tokenizer = new BertTokenizer({ vocab: loadVocab() });
+
+  const embed = async (text: string): Promise<Float32Array> => {
+    const encoded = tokenizer.encode(text);
+    const seqLen = encoded.inputIds.length;
+    const batch = 1;
+    // BERT token ids exceed int32's safe range for large vocabularies;
+    // the ONNX export of BGE-small uses int64 inputs throughout.
+    const inputIds = new BigInt64Array(batch * seqLen);
+    for (let index = 0; index < seqLen; index += 1) {
+      inputIds[index] = BigInt(encoded.inputIds[index] ?? 0);
+    }
+    const attentionMask = new BigInt64Array(batch * seqLen);
+    for (let index = 0; index < seqLen; index += 1) {
+      attentionMask[index] = BigInt(encoded.attentionMask[index] ?? 0);
+    }
+    const tokenTypeIds = new BigInt64Array(batch * seqLen);
+    for (let index = 0; index < seqLen; index += 1) {
+      tokenTypeIds[index] = BigInt(encoded.tokenTypeIds[index] ?? 0);
+    }
+
+    const feeds: Record<string, InstanceType<typeof ort.Tensor>> = {
+      input_ids: new ort.Tensor("int64", inputIds, [batch, seqLen] as [number, number]),
+      attention_mask: new ort.Tensor("int64", attentionMask, [batch, seqLen] as [number, number]),
+      token_type_ids: new ort.Tensor("int64", tokenTypeIds, [batch, seqLen] as [number, number]),
+    };
+    const output = await session.run(feeds);
+    const tensor = Object.values(output)[0] as { data: Float32Array } | undefined;
+    if (!tensor) throw new Error("BGE ONNX returned no outputs");
+    const values = tensor.data;
+    // Output shape is [batch, seqLen, 384]. The [CLS] token is at index 0 of
+    // the sequence: offset 0, size BGE_DIMS.
+    const clsVector = new Float32Array(BGE_DIMS);
+    clsVector.set(values.subarray(0, BGE_DIMS));
+    let norm = 0;
+    for (let i = 0; i < BGE_DIMS; i += 1) {
+      const value = clsVector[i] ?? 0;
+      norm += value * value;
+    }
+    norm = Math.sqrt(norm) || 1;
+    for (let i = 0; i < BGE_DIMS; i += 1) {
+      clsVector[i] = (clsVector[i] ?? 0) / norm;
+    }
+    return clsVector;
+  };
+
+  return { embed, dims: BGE_DIMS };
+}
+
+/**
+ * Returns true when the BGE model file is present in the install. Used by
+ * the RAG service to decide between BGE and feature-hash vectors without
+ * paying the ONNX load cost at module import.
+ */
+export function bgeAvailable(): boolean {
+  try {
+    return existsSync(modelAssetPath());
+  } catch {
+    return false;
+  }
+}

@@ -11,6 +11,7 @@ import {
   type OpenDialogOptions,
 } from "electron";
 import { existsSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { MenuAction } from "../shared/ipc";
@@ -31,6 +32,10 @@ import {
   type LspInstallResult,
   type MarketplaceSearchResult,
   type McpCallResult,
+  type McpConfigScope,
+  type McpEditResult,
+  type McpImportSourceInfo,
+  type McpServerConfig,
   type ProviderModelCatalog,
   type ProviderModelRequest,
   type RecentProject,
@@ -67,6 +72,8 @@ import {
 import { fetchModelCatalog, ModelCatalogError } from "./core/agent/model-catalog";
 import { installRtk } from "./core/agent/rtk-install";
 import { configureRtkRuntime, rtkStatus } from "./core/agent/rtk";
+import { McpManager } from "./core/mcp/manager";
+import { SkillManager, defaultUserSkillRoots } from "./core/skills/manager";
 import {
   gitBranches,
   gitCheckout,
@@ -121,6 +128,25 @@ let settingsStore: SettingsStore | null = null;
 let lspMarketplace: LspMarketplace | null = null;
 let updateService: UpdateService | null = null;
 let activeSession: ProjectSession | null = null;
+/**
+ * Global skills/MCP managers used when no project session is open.
+ * Skills are always visible from the user-level roots
+ * (~/.config/jin/skills, ~/.agents/skills, ~/.cc-switch/skills).
+ * MCP servers come from ~/.config/jin/mcp.json (user scope).
+ */
+let globalSkills: SkillManager | null = null;
+let globalMcp: McpManager | null = null;
+
+function globalToolsInfo(): ToolsInfo {
+  const skills = globalSkills?.list() ?? [];
+  const mcpServers = globalMcp?.list() ?? [];
+  return {
+    builtin: BUILTIN_TOOLS,
+    skills,
+    mcpServers,
+    updatedAt: nowIso(),
+  };
+}
 
 function t(key: MessageKey, params?: TranslationParams): string {
   const language = settingsStore?.get().language ?? "en";
@@ -132,12 +158,7 @@ function nowIso(): string {
 }
 
 function emptyTools(): ToolsInfo {
-  return {
-    builtin: BUILTIN_TOOLS,
-    skills: [],
-    mcpServers: [],
-    updatedAt: nowIso(),
-  };
+  return globalToolsInfo();
 }
 
 function recentProjects(): RecentProject[] {
@@ -778,11 +799,143 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.getTools, (): ToolsInfo =>
-    activeSession ? activeSession.getTools() : emptyTools(),
+    activeSession ? activeSession.getTools() : globalToolsInfo(),
   );
 
-  ipcMain.handle(IPC_CHANNELS.refreshTools, async (): Promise<ToolsInfo> =>
-    activeSession ? activeSession.refreshTools() : emptyTools(),
+  ipcMain.handle(IPC_CHANNELS.refreshTools, async (): Promise<ToolsInfo> => {
+    if (activeSession) return activeSession.refreshTools();
+    if (globalMcp) {
+      await globalMcp.refresh();
+      return globalToolsInfo();
+    }
+    return globalToolsInfo();
+  });
+
+  // ── MCP config editing / import (user + project scope) ─────────────────
+  /**
+   * Resolve the McpManager that owns a given scope:
+   *  - "user":    globalMcp (always present; ~/.config/jin).
+   *  - "project": activeSession.mcp when a project is open; otherwise the
+   *    global manager's user layer.
+   */
+  function mcpForScope(scope: McpConfigScope): McpManager | null {
+    if (scope === "user") return globalMcp;
+    if (activeSession?.mcp) return activeSession.mcp;
+    // No open project → fall back to user scope so the Settings UI can still
+    // write to ~/.config/jin/mcp.json.
+    return globalMcp;
+  }
+
+  ipcMain.handle(
+    IPC_CHANNELS.mcpImportSources,
+    (): McpImportSourceInfo[] => globalMcp?.importSources() ?? [],
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.mcpReadImport,
+    (_event, source: unknown): Array<{ name: string; config: McpServerConfig }> => {
+      if (typeof source !== "string") return [];
+      const record = globalMcp?.readImportSource(source as McpImportSourceInfo["id"]) ?? {};
+      return Object.entries(record).map(([name, config]) => ({ name, config }));
+    },
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.mcpImport,
+    async (_event, source: unknown, scope: unknown, names: unknown): Promise<McpEditResult> => {
+      if (typeof source !== "string") {
+        return { ok: false, message: "Import source is required." };
+      }
+      const target = mcpForScope(scope === "project" ? "project" : "user");
+      if (!target) return { ok: false, message: "No MCP config layer available." };
+      try {
+        const result = target.importFromSource(
+          source as McpImportSourceInfo["id"],
+          scope === "project" ? "project" : "user",
+          Array.isArray(names)
+            ? (names as unknown[]).filter((item): item is string => typeof item === "string")
+            : undefined,
+        );
+        await target.refresh();
+        return {
+          ok: true,
+          message: `Imported ${result.total} MCP server(s) from ${source}.`,
+          imported: result.imported,
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.mcpUpsert,
+    async (_event, scope: unknown, name: unknown, config: unknown): Promise<McpEditResult> => {
+      if (typeof name !== "string" || !name) {
+        return { ok: false, message: "MCP server name is required." };
+      }
+      if (typeof config !== "object" || config === null) {
+        return { ok: false, message: "MCP server config must be an object." };
+      }
+      const target = mcpForScope(scope === "project" ? "project" : "user");
+      if (!target) return { ok: false, message: "No MCP config layer available." };
+      target.upsertServer(
+        scope === "project" ? "project" : "user",
+        name,
+        config as McpServerConfig,
+      );
+      await target.refresh();
+      return { ok: true, message: `MCP server ${name} saved.` };
+    },
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.mcpRemove,
+    async (_event, scope: unknown, name: unknown): Promise<McpEditResult> => {
+      if (typeof name !== "string" || !name) {
+        return { ok: false, message: "MCP server name is required." };
+      }
+      const target = mcpForScope(scope === "project" ? "project" : "user");
+      if (!target) return { ok: false, message: "No MCP config layer available." };
+      const removed = target.removeServer(scope === "project" ? "project" : "user", name);
+      await target.refresh();
+      return {
+        ok: removed,
+        message: removed
+          ? `MCP server ${name} removed.`
+          : `MCP server ${name} was not found in this layer.`,
+      };
+    },
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.mcpToggle,
+    async (_event, scope: unknown, name: unknown, disabled: unknown): Promise<McpEditResult> => {
+      if (typeof name !== "string" || !name) {
+        return { ok: false, message: "MCP server name is required." };
+      }
+      const target = mcpForScope(scope === "project" ? "project" : "user");
+      if (!target) return { ok: false, message: "No MCP config layer available." };
+      const ok = target.setServerDisabled(
+        scope === "project" ? "project" : "user",
+        name,
+        disabled === true,
+      );
+      await target.refresh();
+      return { ok, message: ok ? `MCP server ${name} ${disabled ? "disabled" : "enabled"}.` : "" };
+    },
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.mcpReadLayer,
+    (_event, scope: unknown): Array<{ name: string; config: McpServerConfig }> => {
+      const target = mcpForScope(scope === "project" ? "project" : "user");
+      if (!target) return [];
+      return target.readLayer(scope === "project" ? "project" : "user");
+    },
   );
 
   ipcMain.handle(IPC_CHANNELS.rtkStatus, (): RtkStatus => rtkStatus());
@@ -871,7 +1024,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     IPC_CHANNELS.searchCode,
-    (_event, query: unknown, limit: unknown): ReuseCandidate[] => {
+    async (_event, query: unknown, limit: unknown): Promise<ReuseCandidate[]> => {
       if (typeof query !== "string") throw new Error(t("error.queryString"));
       const max = typeof limit === "number" && Number.isFinite(limit) ? limit : 12;
       return requireSession().searchCode(query, Math.max(1, Math.min(30, Math.trunc(max))));
@@ -1132,6 +1285,10 @@ function initializeApplication(): void {
   settingsStore = new SettingsStore(appDatabase);
   lspMarketplace = new LspMarketplace(join(app.getPath("userData"), "lsp-extensions"));
   configureRtkRuntime(join(app.getPath("userData"), "bin"));
+  // Global (no-project) tool state: user-level skills and MCP servers are
+  // always visible in Settings even when no project is open.
+  globalSkills = new SkillManager(homedir(), defaultUserSkillRoots());
+  globalMcp = new McpManager(join(homedir(), ".config", "jin"));
   const settings = settingsStore.get();
   applyNativeTheme(settings.theme);
   updateService = new UpdateService({
