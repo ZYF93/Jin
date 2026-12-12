@@ -4,13 +4,13 @@ Jin talks to language models through five wire protocols, all configurable in **
 
 ## Supported protocols
 
-| Kind | Endpoint | Auth | Notes |
-| --- | --- | --- | --- |
-| **OpenAI-compatible** | `<base>/chat/completions` | `Authorization: Bearer` | Default; works with most OpenAI-compatible gateways and Ollama |
-| **OpenAI Responses** | `<base>/responses` | `Authorization: Bearer` | The newer Responses API; reasoning effort maps to `reasoning.effort` |
-| **Anthropic** | `<base>/v1/messages` | `x-api-key` + `anthropic-version` | Base URL may or may not already end in `/v1` |
-| **Google Gemini** | `<base>/v1beta/models/<model>:generateContent` | `x-goog-api-key` | Thinking effort maps to `thinkingConfig.thinkingBudget` |
-| **Ollama** | `<base>/chat/completions` | none (or local) | Local OpenAI-compatible server |
+| Kind                  | Endpoint                                       | Auth                              | Notes                                                                |
+| --------------------- | ---------------------------------------------- | --------------------------------- | -------------------------------------------------------------------- |
+| **OpenAI-compatible** | `<base>/chat/completions`                      | `Authorization: Bearer`           | Default; works with most OpenAI-compatible gateways and Ollama       |
+| **OpenAI Responses**  | `<base>/responses`                             | `Authorization: Bearer`           | The newer Responses API; reasoning effort maps to `reasoning.effort` |
+| **Anthropic**         | `<base>/v1/messages`                           | `x-api-key` + `anthropic-version` | Base URL may or may not already end in `/v1`                         |
+| **Google Gemini**     | `<base>/v1beta/models/<model>:generateContent` | `x-goog-api-key`                  | Thinking effort maps to `thinkingConfig.thinkingBudget`              |
+| **Ollama**            | `<base>/chat/completions`                      | none (or local)                   | Local OpenAI-compatible server                                       |
 
 For the **implementation engine** (Eko), which speaks the OpenAI protocol, Jin automatically routes Anthropic and Gemini through their OpenAI-compatible layers, so every protocol works for both planning and implementation.
 

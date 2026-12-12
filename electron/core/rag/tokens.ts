@@ -68,14 +68,14 @@ export function cosine(left: Float32Array, right: Float32Array): number {
 
 /** FTS5 query built from the same tokens used by the vector index. */
 export function ftsQuery(value: string, limit = 24): string {
-  const tokens = [...new Set(tokenize(value))]
-    .filter((term) => term.length > 1)
-    .slice(0, limit);
+  const tokens = [...new Set(tokenize(value))].filter((term) => term.length > 1).slice(0, limit);
   return tokens.map((term) => `"${term.replace(/"/g, '""')}"`).join(" OR ");
 }
 
 export function vectorToBlob(vector: Float32Array): Uint8Array {
-  return new Uint8Array(vector.buffer.slice(vector.byteOffset, vector.byteOffset + vector.byteLength));
+  return new Uint8Array(
+    vector.buffer.slice(vector.byteOffset, vector.byteOffset + vector.byteLength),
+  );
 }
 
 export function blobToVector(blob: Uint8Array): Float32Array {

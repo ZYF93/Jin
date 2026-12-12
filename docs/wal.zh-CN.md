@@ -14,13 +14,13 @@
 
 ## 2. 标识
 
-| 标识 | 格式 | 说明 |
-| --- | --- | --- |
-| 记录 ID | ULID | 与 `hash` 结合用于内容寻址。 |
-| 版本 ID | ULID | 对应一轮变更和一次审批。 |
-| Intent ID | ULID | v1 中每个版本对应一个 Intent。 |
-| 节点/边 ID | ULID | 文件移动或重命名后仍保持稳定。 |
-| UI 序号 | 整数 | fold 时派生，只用于界面显示，不是真实 ID。 |
+| 标识       | 格式 | 说明                                       |
+| ---------- | ---- | ------------------------------------------ |
+| 记录 ID    | ULID | 与 `hash` 结合用于内容寻址。               |
+| 版本 ID    | ULID | 对应一轮变更和一次审批。                   |
+| Intent ID  | ULID | v1 中每个版本对应一个 Intent。             |
+| 节点/边 ID | ULID | 文件移动或重命名后仍保持稳定。             |
+| UI 序号    | 整数 | fold 时派生，只用于界面显示，不是真实 ID。 |
 
 ULID 使用 26 位 Crockford Base32。它们可按创建时间排序，但 WAL 内部顺序仍由 HLC 决定。
 
@@ -171,16 +171,16 @@ Touch 会将 facet 及其 L1 父节点的 `lastTouchedIn` 设为当前版本。�
 
 ## 6. 冲突
 
-| 冲突 | 原因 | 结果 |
-| --- | --- | --- |
-| `duplicate-id` | 同一记录 ID 对应不同哈希 | 致命合并错误 |
-| `missing-parent` | 合并后的记录集中缺少父记录 | 致命合并错误 |
-| `cycle` | 父记录关系形成环 | 致命合并错误 |
-| `missing-intent` | op/touch/decision 没有关联 Intent | 忽略该记录 |
-| `missing-node` | op 操作的目标节点不存在 | 版本状态为 `conflicted` |
-| `missing-edge` | 删除的边不存在 | 版本状态为 `conflicted` |
-| `stale-write` | `beforeHash` 已不匹配 | 版本状态为 `conflicted` |
-| `approval-mismatch` | `diffHash` 校验失败 | 版本状态为 `conflicted` |
+| 冲突                | 原因                              | 结果                    |
+| ------------------- | --------------------------------- | ----------------------- |
+| `duplicate-id`      | 同一记录 ID 对应不同哈希          | 致命合并错误            |
+| `missing-parent`    | 合并后的记录集中缺少父记录        | 致命合并错误            |
+| `cycle`             | 父记录关系形成环                  | 致命合并错误            |
+| `missing-intent`    | op/touch/decision 没有关联 Intent | 忽略该记录              |
+| `missing-node`      | op 操作的目标节点不存在           | 版本状态为 `conflicted` |
+| `missing-edge`      | 删除的边不存在                    | 版本状态为 `conflicted` |
+| `stale-write`       | `beforeHash` 已不匹配             | 版本状态为 `conflicted` |
+| `approval-mismatch` | `diffHash` 校验失败               | 版本状态为 `conflicted` |
 
 冲突版本会继续保留在历史中。桌面应用会将它们整理成 merge intent，供用户解决；WAL 不会被静默改写。
 

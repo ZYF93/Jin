@@ -12,10 +12,5 @@ export function isValidBranchName(value: string): boolean {
   if (name.endsWith("/") || name.endsWith(".") || name.endsWith(".lock")) return false;
   return name
     .split("/")
-    .every(
-      (part) =>
-        part.length > 0 &&
-        !part.startsWith(".") &&
-        !part.endsWith(".lock"),
-    );
+    .every((part) => part.length > 0 && !part.startsWith(".") && !part.endsWith(".lock"));
 }

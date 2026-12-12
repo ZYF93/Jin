@@ -129,17 +129,13 @@ function main() {
   child.on("close", (code) => {
     const ok = output.includes("JIN_SMOKE_OK");
     if (code === 0 && ok) {
-      const line = output
-        .split("\n")
-        .find((entry) => entry.includes("JIN_SMOKE_OK"));
+      const line = output.split("\n").find((entry) => entry.includes("JIN_SMOKE_OK"));
       finish(true, 0, line?.trim() ?? "renderer and preload bridge loaded");
     } else {
       finish(
         false,
         code ?? "signal",
-        ok
-          ? "smoke reported OK but the process exited non-zero"
-          : "JIN_SMOKE_OK was not reported",
+        ok ? "smoke reported OK but the process exited non-zero" : "JIN_SMOKE_OK was not reported",
       );
     }
   });

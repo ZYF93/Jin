@@ -111,9 +111,7 @@ describe("planMerge", () => {
     const target = snapshot([
       node({ metadata: { domain: "counter", scanned: true, owner: "team-a" } }),
     ]);
-    const live = snapshot([
-      node({ metadata: { domain: "counter", scanned: true, layer: "ui" } }),
-    ]);
+    const live = snapshot([node({ metadata: { domain: "counter", scanned: true, layer: "ui" } })]);
     const plan = planMerge(live, [{ versionId: V2, base, target }]);
     expect(plan.ops).toHaveLength(1);
     const patch = plan.ops[0]?.op === "node.update" ? plan.ops[0].patch : {};

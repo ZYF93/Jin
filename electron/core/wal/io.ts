@@ -11,15 +11,8 @@ import {
 } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
-import type {
-  WalParseResult,
-  WalRecord,
-} from "../../../shared/ledger/types";
-import {
-  parseRecordLine,
-  serializeRecord,
-  validateRecord,
-} from "./record";
+import type { WalParseResult, WalRecord } from "../../../shared/ledger/types";
+import { parseRecordLine, serializeRecord, validateRecord } from "./record";
 
 /** Parse a JSONL WAL, collecting per-line errors instead of failing the file. */
 export function parseWalText(text: string): WalParseResult {

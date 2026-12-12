@@ -111,10 +111,18 @@ function ArchitectureNodeView({ data, selected }: NodeProps<ArchGraphNode>) {
           <div className="arch-node-head">
             <span className={dotClass(node)} />
             <span className="arch-node-kind">{kindLabel(node.kind)}</span>
-            <span className="chip ml-auto h-[17px] px-1.5 text-[8px]">{node.level}</span>
+            <span className="chip ml-auto h-[20px] px-1.5 text-[10.5px]">{node.level}</span>
             {changeBadge}
           </div>
           <div className="arch-node-name">{node.name}</div>
+          {data.intentStatement ? (
+            <div
+              className="arch-node-intent arch-node-intent--region"
+              title={t("graph.intentStatement", { node: node.name })}
+            >
+              {data.intentStatement}
+            </div>
+          ) : null}
           <div className="arch-node-foot">
             <span className="truncate">{path}</span>
             <span className="ml-auto flex shrink-0 items-center gap-1.5">
@@ -180,10 +188,15 @@ function ArchitectureNodeView({ data, selected }: NodeProps<ArchGraphNode>) {
       <div className="arch-node-head">
         <span className={dotClass(node)} />
         <span className="arch-node-kind">{kindLabel(node.kind)}</span>
-        <span className="chip ml-auto h-[17px] px-1.5 text-[8px]">{node.level}</span>
+        <span className="chip ml-auto h-[20px] px-1.5 text-[10.5px]">{node.level}</span>
         {changeBadge}
       </div>
       <div className="arch-node-name">{node.name}</div>
+      {data.intentStatement ? (
+        <div className="arch-node-intent" title={t("graph.intentStatement", { node: node.name })}>
+          {data.intentStatement}
+        </div>
+      ) : null}
       <div className="arch-node-detail">{node.responsibility || t("graph.noResponsibility")}</div>
       <div className="arch-node-foot">
         <span className="truncate">{path}</span>
@@ -458,7 +471,7 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
             <span className="chip">{detail.level}</span>
             <span className="chip">{kindLabel(detail.kind)}</span>
             {context.readOnly ? (
-              <span className="chip h-[17px] gap-1 px-1.5 text-[8px]">
+              <span className="chip gap-1 px-1.5 text-[10px]">
                 <LockKeyhole size={8} /> {t("graph.readOnlyView")}
               </span>
             ) : null}
@@ -470,7 +483,7 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
             ) : null}
           </div>
           <div className="mt-2 truncate text-[14px] font-bold">{detail.name}</div>
-          <div className="font-mono-ui mt-0.5 truncate text-[9.5px] text-[var(--faint)]">
+          <div className="font-mono-ui mt-0.5 truncate text-[11px] text-[var(--faint)]">
             {detail.id}
           </div>
         </div>
@@ -487,20 +500,20 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
         </button>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-3">
-        <div className="space-y-2.5 text-[11px]">
+      <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
+        <div className="space-y-3 text-[12px]">
           <div>
             <div className="panel-title mb-1">{t("graph.responsibility")}</div>
             <p className="leading-relaxed text-[var(--muted)]">
               {detail.responsibility || t("graph.noResponsibilityApproved")}
             </p>
           </div>
-          <div className="grid grid-cols-[minmax(0,1fr)_64px] gap-2">
+          <div className="grid grid-cols-[minmax(0,1fr)_72px] gap-2">
             <button
               type="button"
-              className={`inner-panel min-w-0 p-2 text-left ${
+              className={`rounded-lg border border-[var(--border)] bg-[var(--panel)] min-w-0 p-2.5 text-left ${
                 filePath
-                  ? "cursor-pointer transition-colors hover:border-cyan-300/30 hover:bg-[var(--control)] disabled:cursor-default"
+                  ? "cursor-pointer transition-colors hover:border-[var(--accent)]/40 hover:bg-[var(--control)] disabled:cursor-default"
                   : "cursor-default"
               }`}
               onClick={() => {
@@ -510,41 +523,41 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
               title={filePath ? t("graph.revealFile") : undefined}
             >
               <div className="panel-title mb-1">{t("graph.path")}</div>
-              <div className="font-mono-ui truncate text-[10px] text-[var(--muted)]">
+              <div className="font-mono-ui truncate text-[11px] text-[var(--muted)]">
                 {detail.path || "—"}
               </div>
             </button>
-            <div className="inner-panel p-2">
+            <div className="rounded-lg border border-[var(--border)] bg-[var(--panel)] p-2.5">
               <div className="panel-title mb-1">{t("graph.status")}</div>
-              <div className="text-[10px] capitalize text-[var(--muted)]">
+              <div className="text-[11px] capitalize text-[var(--muted)]">
                 {nodeStatusLabel(detail.status)}
               </div>
             </div>
           </div>
           {filePath ? (
             <button
-              className="inner-panel flex w-full items-center gap-2 p-2 text-left transition-colors hover:bg-[var(--control)]"
+              className="flex w-full items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--panel)] p-2.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--control)]"
               onClick={() => revealFile()}
             >
-              <FileCode2 size={13} className="shrink-0 text-[var(--accent)]" />
-              <span className="font-mono-ui min-w-0 flex-1 truncate text-[10px] text-[var(--muted)]">
+              <FileCode2 size={14} className="shrink-0 text-[var(--accent)]" />
+              <span className="font-mono-ui min-w-0 flex-1 truncate text-[11.5px] text-[var(--muted)]">
                 {filePath}
               </span>
-              <ArrowUpRight size={11} className="shrink-0 text-[var(--faint)]" />
+              <ArrowUpRight size={12} className="shrink-0 text-[var(--faint)]" />
             </button>
           ) : null}
 
-          <div className="inner-panel p-2">
+          <div className="rounded-lg border border-[var(--border)] bg-[var(--panel)] p-2.5">
             <div className="flex items-center gap-1.5">
               <span className="panel-title">{t("graph.intent")}</span>
               {nodeIntent ? (
-                <span className="chip h-[17px] px-1.5 text-[8px]">
+                <span className="chip h-[20px] px-1.5 text-[10.5px]">
                   {snapshot.versions[nodeIntent.intent.versionId]?.ordinal
                     ? `v${snapshot.versions[nodeIntent.intent.versionId]?.ordinal}`
                     : `v${nodeIntent.intent.versionId.slice(-4)}`}
                 </span>
               ) : intent ? (
-                <span className="chip h-[17px] px-1.5 text-[8px]">
+                <span className="chip h-[20px] px-1.5 text-[10.5px]">
                   {snapshot.versions[intent.versionId]?.ordinal
                     ? `v${snapshot.versions[intent.versionId]?.ordinal}`
                     : `v${intent.versionId.slice(-4)}`}
@@ -553,20 +566,20 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
             </div>
             {nodeIntent ? (
               <>
-                <div className="mt-1 text-[10px] font-semibold text-[var(--muted)]">
+                <div className="mt-1.5 text-[12px] font-semibold text-[var(--text)]">
                   {nodeIntent.intent.title}
                 </div>
                 <p className="mt-1 leading-relaxed text-[var(--muted)]">
                   {nodeIntent.nodeIntent.statement}
                 </p>
                 {nodeIntent.nodeIntent.invariants.length > 0 ? (
-                  <div className="mt-1.5 space-y-0.5">
+                  <div className="mt-2 space-y-1">
                     {nodeIntent.nodeIntent.invariants.map((invariant) => (
                       <div
                         key={invariant}
-                        className="flex items-start gap-1 text-[9px] leading-relaxed text-[var(--faint)]"
+                        className="flex items-start gap-1.5 text-[11px] leading-relaxed text-[var(--muted)]"
                       >
-                        <span className="mt-1 h-0.5 w-0.5 shrink-0 rounded-full bg-[var(--faint)]" />
+                        <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-[var(--faint)]" />
                         <span>{invariant}</span>
                       </div>
                     ))}
@@ -575,34 +588,34 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
               </>
             ) : intent ? (
               <>
-                <div className="mt-1 text-[10px] font-semibold text-[var(--muted)]">
+                <div className="mt-1.5 text-[12px] font-semibold text-[var(--text)]">
                   {intent.title}
                 </div>
                 <p className="mt-1 leading-relaxed text-[var(--muted)]">{intent.goal}</p>
-                <div className="mt-1 text-[8.5px] text-[var(--faint)]">
+                <div className="mt-1.5 text-[11px] text-[var(--faint)]">
                   {t("graph.versionIntent")}
                 </div>
               </>
             ) : (
-              <p className="mt-1 text-[9.5px] leading-relaxed text-[var(--faint)]">
+              <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--faint)]">
                 {t("graph.noNodeIntent")}
               </p>
             )}
           </div>
 
-          <div className="inner-panel p-2">
+          <div className="rounded-lg border border-[var(--border)] bg-[var(--panel)] p-2.5">
             <div className="flex items-center gap-1.5">
               <span className="panel-title">{t("graph.relations")}</span>
-              <span className="chip h-[17px] px-1.5 text-[8px]">{relations.length}</span>
+              <span className="chip h-[20px] px-1.5 text-[10.5px]">{relations.length}</span>
             </div>
             {relations.length === 0 ? (
-              <p className="mt-1.5 text-[9.5px] text-[var(--faint)]">{t("graph.noRelations")}</p>
+              <p className="mt-1.5 text-[11px] text-[var(--faint)]">{t("graph.noRelations")}</p>
             ) : (
-              <div className="mt-1.5 space-y-1">
+              <div className="mt-2 space-y-1">
                 {relations.map((row) => (
                   <button
                     key={row.edge.id}
-                    className="flex w-full items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--panel-soft)] px-1.5 py-1 text-left transition-colors hover:bg-[var(--control)]"
+                    className="flex w-full items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--panel-soft)] px-2 py-1.5 text-left transition-colors hover:bg-[var(--control)]"
                     onClick={() => reveal(row.other.id)}
                     title={
                       row.direction === "out"
@@ -611,19 +624,19 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
                     }
                   >
                     {row.direction === "out" ? (
-                      <ArrowUpRight size={10} className="shrink-0 text-[var(--accent)]" />
+                      <ArrowUpRight size={11} className="shrink-0 text-[var(--accent)]" />
                     ) : (
-                      <ArrowDownLeft size={10} className="shrink-0 text-[var(--violet)]" />
+                      <ArrowDownLeft size={11} className="shrink-0 text-[var(--muted)]" />
                     )}
-                    <span className="chip h-[16px] shrink-0 px-1 text-[7.5px]">
+                    <span className="chip h-[19px] shrink-0 px-1.5 text-[10.5px]">
                       {kindLabel(row.edge.kind)}
                     </span>
-                    <span className="min-w-0 flex-1 truncate text-[9.5px] text-[var(--muted)]">
+                    <span className="min-w-0 flex-1 truncate text-[11.5px] text-[var(--text)]">
                       {row.other.name}
                     </span>
                     {row.change ? (
                       <span
-                        className={`chip h-[16px] shrink-0 px-1 text-[7.5px] ${changeChipClass(row.change)}`}
+                        className={`chip h-[19px] shrink-0 px-1.5 text-[10.5px] ${changeChipClass(row.change)}`}
                       >
                         {changeGlyph(row.change)}
                       </span>
@@ -635,31 +648,31 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
           </div>
 
           {detail.level === "L1" ? (
-            <div className="inner-panel border-[var(--border-strong)] p-2">
+            <div className="rounded-lg border border-[var(--border-strong)] bg-[var(--panel)] p-2.5">
               <div className="flex items-center gap-1.5">
                 <span className="panel-title">{t("graph.factsTitle")}</span>
-                <span className="chip h-[17px] px-1.5 text-[8px]">{factCount}</span>
+                <span className="chip h-[20px] px-1.5 text-[10.5px]">{factCount}</span>
                 {changedFactCount > 0 ? (
-                  <span className="chip chip-warning ml-auto h-[17px] px-1.5 text-[8px]">
+                  <span className="chip chip-warning ml-auto h-[20px] px-1.5 text-[10.5px]">
                     {t("common.changed", { count: changedFactCount })}
                   </span>
                 ) : null}
               </div>
-              <p className="mt-1 text-[9px] leading-relaxed text-[var(--faint)]">
+              <p className="mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
                 {t("graph.factsHint")}
               </p>
               {factCount === 0 ? (
-                <p className="mt-2 text-[9.5px] text-[var(--faint)]">{t("graph.noFacts")}</p>
+                <p className="mt-2 text-[11px] text-[var(--faint)]">{t("graph.noFacts")}</p>
               ) : (
-                <div className="mt-2 space-y-2">
+                <div className="mt-2.5 space-y-2.5">
                   {factGroups.map((group) => {
                     const items = facets.filter((facet) => facet.kind === group.kind);
                     if (items.length === 0) return null;
                     return (
                       <div key={group.kind}>
-                        <div className="mb-1 flex items-center gap-1.5 text-[8.5px] font-semibold tracking-wide text-[var(--faint)] uppercase">
+                        <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-[var(--faint)] uppercase">
                           {t(group.title)}
-                          <span className="chip h-[16px] px-1 text-[7.5px]">{items.length}</span>
+                          <span className="chip h-[19px] px-1.5 text-[10.5px]">{items.length}</span>
                         </div>
                         <div className="space-y-1">
                           {items.map((facet) => {
@@ -669,13 +682,13 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
                               <button
                                 type="button"
                                 key={facet.id}
-                                className={`w-full cursor-pointer rounded-md border px-2 py-1.5 text-left transition-colors hover:border-cyan-300/30 hover:bg-[var(--control)] ${
+                                className={`w-full cursor-pointer rounded-md border px-2.5 py-2 text-left transition-colors hover:border-[var(--accent)]/40 hover:bg-[var(--control)] ${
                                   factChange === "added"
-                                    ? "border-emerald-400/30 bg-emerald-400/[0.05]"
+                                    ? "border-[var(--success)]/35 bg-[var(--success)]/[0.06]"
                                     : factChange === "removed"
-                                      ? "border-rose-400/30 bg-rose-400/[0.05]"
+                                      ? "border-[var(--danger)]/35 bg-[var(--danger)]/[0.06]"
                                       : factChange === "modified"
-                                        ? "border-amber-300/30 bg-amber-300/[0.05]"
+                                        ? "border-[var(--warning)]/35 bg-[var(--warning)]/[0.06]"
                                         : "border-[var(--border)] bg-[var(--panel-soft)]"
                                 }`}
                                 onClick={() => {
@@ -689,19 +702,19 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
                                 }
                               >
                                 <div className="flex items-center gap-1.5">
-                                  <span className="font-mono-ui min-w-0 flex-1 truncate text-[9.5px] text-[var(--muted)]">
+                                  <span className="font-mono-ui min-w-0 flex-1 truncate text-[11.5px] text-[var(--text)]">
                                     {facet.name}
                                   </span>
                                   {factChange ? (
                                     <span
-                                      className={`chip h-[16px] px-1 text-[7.5px] ${changeChipClass(factChange)}`}
+                                      className={`chip h-[19px] px-1.5 text-[10.5px] ${changeChipClass(factChange)}`}
                                     >
                                       {changeGlyph(factChange)} {changeLabel(factChange)}
                                     </span>
                                   ) : null}
                                 </div>
                                 {factIntent ? (
-                                  <div className="mt-1 text-[8.5px] leading-relaxed text-[var(--faint)]">
+                                  <div className="mt-1 text-[11px] leading-relaxed text-[var(--muted)]">
                                     {factIntent.nodeIntent.statement}
                                   </div>
                                 ) : null}
@@ -715,16 +728,16 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
                 </div>
               )}
               {exports.length > 0 ? (
-                <div className="mt-2">
-                  <div className="mb-1 text-[8.5px] font-semibold tracking-wide text-[var(--faint)] uppercase">
+                <div className="mt-2.5">
+                  <div className="mb-1.5 text-[11px] font-semibold tracking-wide text-[var(--faint)] uppercase">
                     {t("graph.otherFacts")}
                   </div>
-                  <div className="flex flex-wrap gap-1">
+                  <div className="flex flex-wrap gap-1.5">
                     {exports.slice(0, 12).map((name) => (
                       <button
                         type="button"
                         key={name}
-                        className="chip h-[18px] cursor-pointer px-1.5 text-[8px] transition-colors hover:border-cyan-300/40 hover:text-[var(--text)]"
+                        className="chip h-[22px] cursor-pointer px-2 text-[11px] transition-colors hover:border-[var(--accent)]/45 hover:text-[var(--text)]"
                         onClick={() => {
                           const line =
                             facets.find((facet) => facet.name === name)?.metadata.line ??
@@ -751,25 +764,25 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
             <>
               {childModules.length > 0 ? (
                 <div>
-                  <div className="panel-title mb-1">
+                  <div className="panel-title mb-1.5">
                     {t("graph.modules", { count: childModules.length })}
                   </div>
                   <div className="space-y-1">
                     {childModules.map((unit) => (
                       <button
                         key={unit.id}
-                        className="inner-panel flex w-full items-center gap-2 p-2 text-left transition-colors hover:bg-[var(--control)]"
+                        className="flex w-full items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--panel)] p-2 text-left transition-colors hover:bg-[var(--control)]"
                         onClick={() => reveal(unit.id)}
                       >
-                        <span className="chip h-[18px] px-1.5 text-[8px]">
+                        <span className="chip h-[20px] px-1.5 text-[10.5px]">
                           {kindLabel(unit.kind)}
                         </span>
-                        <span className="min-w-0 flex-1 truncate text-[10px] text-[var(--muted)]">
+                        <span className="min-w-0 flex-1 truncate text-[11.5px] text-[var(--text)]">
                           {unit.name}
                         </span>
                         {diff?.colors[unit.id] ? (
                           <span
-                            className={`chip h-[17px] px-1 text-[7.5px] ${changeChipClass(diff.colors[unit.id])}`}
+                            className={`chip h-[20px] px-1.5 text-[10.5px] ${changeChipClass(diff.colors[unit.id])}`}
                           >
                             {changeGlyph(diff.colors[unit.id])}
                           </span>
@@ -781,7 +794,7 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
               ) : null}
               {childUnits.length > 0 ? (
                 <div>
-                  <div className="panel-title mb-1">
+                  <div className="panel-title mb-1.5">
                     {t("graph.l1Units", { count: childUnits.length })}
                   </div>
                   <div className="space-y-1">
@@ -790,19 +803,19 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
                       return (
                         <button
                           key={unit.id}
-                          className="inner-panel flex w-full items-center gap-2 p-2 text-left transition-colors hover:bg-[var(--control)]"
+                          className="flex w-full items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--panel)] p-2 text-left transition-colors hover:bg-[var(--control)]"
                           onClick={() => reveal(unit.id)}
                         >
-                          <span className="chip h-[18px] px-1.5 text-[8px]">{unit.level}</span>
-                          <span className="min-w-0 flex-1 truncate text-[10px] text-[var(--muted)]">
+                          <span className="chip h-[20px] px-1.5 text-[10.5px]">{unit.level}</span>
+                          <span className="min-w-0 flex-1 truncate text-[11.5px] text-[var(--text)]">
                             {unit.name}
                           </span>
-                          <span className="shrink-0 text-[8px] text-[var(--faint)]">
+                          <span className="shrink-0 text-[11px] text-[var(--faint)]">
                             {t("graph.noFactsForUnit", { count: unitFacts.length })}
                           </span>
                           {diff?.colors[unit.id] ? (
                             <span
-                              className={`chip h-[17px] px-1 text-[7.5px] ${changeChipClass(diff.colors[unit.id])}`}
+                              className={`chip h-[20px] px-1.5 text-[10.5px] ${changeChipClass(diff.colors[unit.id])}`}
                             >
                               {changeGlyph(diff.colors[unit.id])}
                             </span>
@@ -817,13 +830,13 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
           ) : null}
 
           {fields.length > 0 ? (
-            <div className="inner-panel border-amber-400/20 p-2">
-              <div className="panel-title mb-1 text-[var(--warning)]">
+            <div className="rounded-lg border border-[var(--warning)]/30 bg-[var(--warning)]/[0.06] p-2.5">
+              <div className="panel-title mb-1.5 text-[var(--warning)]">
                 {t("graph.changedFields")}
               </div>
-              <div className="flex flex-wrap gap-1">
+              <div className="flex flex-wrap gap-1.5">
                 {fields.map((field) => (
-                  <span key={field} className="chip chip-warning h-[19px] text-[8px]">
+                  <span key={field} className="chip chip-warning h-[21px] text-[11px]">
                     {field}
                   </span>
                 ))}
@@ -831,9 +844,9 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
             </div>
           ) : null}
           {detail.metadata && Object.keys(detail.metadata).length > 0 ? (
-            <details className="text-[10px] text-[var(--faint)]">
+            <details className="text-[11px] text-[var(--faint)]">
               <summary className="cursor-pointer select-none">{t("graph.metadata")}</summary>
-              <pre className="font-mono-ui mt-1 max-h-32 overflow-auto whitespace-pre-wrap rounded-md border border-[var(--border)] bg-[var(--code-bg)] p-2 text-[9px]">
+              <pre className="font-mono-ui mt-1.5 max-h-32 overflow-auto whitespace-pre-wrap rounded-md border border-[var(--border)] bg-[var(--code-bg)] p-2 text-[11px]">
                 {JSON.stringify(detail.metadata, null, 2)}
               </pre>
             </details>
@@ -852,28 +865,28 @@ function EmptyGraph() {
   const setDemoGraph = useJin((state) => state.setDemoGraph);
   return (
     <div className="absolute inset-0 z-10 flex items-center justify-center p-6">
-      <div className="glass max-w-[410px] rounded-2xl p-6 text-center">
-        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-[var(--border)] bg-[var(--accent-soft)] text-[var(--accent)]">
+      <div className="inner-panel max-w-[420px] rounded-xl p-6 text-center">
+        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--accent-soft)] text-[var(--accent)]">
           <Layers3 size={22} />
         </div>
-        <h3 className="mt-4 text-[15px] font-bold">
+        <h3 className="mt-4 text-[15px] font-semibold tracking-tight">
           {project ? t("graph.emptyNoNodes") : t("graph.emptyOpen")}
         </h3>
-        <p className="mt-2 text-[11.5px] leading-relaxed text-[var(--muted)]">
+        <p className="mt-2 text-[12.5px] leading-relaxed text-[var(--muted)]">
           {project ? t("graph.emptyScanHint") : t("graph.emptyOpenHint")}
         </p>
         {project ? (
           <button
-            className="btn btn-primary mt-4"
+            className="btn btn-primary mt-5"
             disabled={Boolean(busy)}
             onClick={() => void useJin.getState().scan()}
           >
-            <Crosshair size={13} />
+            <Crosshair size={14} />
             {scan?.phase === "scanning" ? t("graph.scanning") : t("graph.scan")}
           </button>
         ) : (
-          <button className="btn mt-4" onClick={() => setDemoGraph(true)}>
-            <Sparkles size={13} />
+          <button className="btn mt-5" onClick={() => setDemoGraph(true)}>
+            <Sparkles size={14} />
             {t("graph.openDemo")}
           </button>
         )}
@@ -1123,17 +1136,17 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
       >
         {versionReplayLoading && !compact ? (
           <div className="absolute inset-0 z-20 flex items-center justify-center">
-            <div className="glass flex items-center gap-2.5 rounded-xl px-4 py-3 text-[10.5px] text-[var(--muted)]">
+            <div className="glass-strong flex items-center gap-2.5 rounded-xl px-4 py-3 text-[12px] text-[var(--muted)]">
               <Loader2 size={14} className="spin text-[var(--accent)]" />
               {selectedVersionId ? t("graph.replayLoading") : t("graph.replayLoadingHistory")}
             </div>
           </div>
         ) : versionReplayError && !compact ? (
           <div className="absolute inset-0 z-20 flex items-center justify-center p-6">
-            <div className="glass max-w-[420px] rounded-xl p-4 text-center">
+            <div className="glass-strong max-w-[420px] rounded-xl p-5 text-center">
               <GitCompareArrows size={18} className="mx-auto text-[var(--danger)]" />
-              <div className="mt-2 text-[11px] font-bold">{t("graph.versionUnavailable")}</div>
-              <p className="mt-1 text-[10px] leading-relaxed text-[var(--muted)]">
+              <div className="mt-2 text-[13px] font-semibold">{t("graph.versionUnavailable")}</div>
+              <p className="mt-1.5 text-[12px] leading-relaxed text-[var(--muted)]">
                 {versionReplayError}
               </p>
             </div>
@@ -1164,12 +1177,7 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
             onPaneClick={() => setSelectedNode(null)}
             proOptions={{ hideAttribution: true }}
           >
-            <Background
-              variant={BackgroundVariant.Dots}
-              gap={22}
-              size={1}
-              color="var(--border-strong)"
-            />
+            <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="var(--border)" />
             {!compact && !selected && model.nodes.length > 18 ? (
               <MiniMap
                 pannable
@@ -1191,82 +1199,37 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
         )}
 
         <div className="absolute top-3 left-3 z-20 flex flex-wrap items-center gap-2">
-          <div className="glass flex items-center gap-1 rounded-lg p-1">
-            <button
-              className={`btn h-7 gap-1.5 border-0 px-2 text-[10px] ${
-                expandedCount === allL0Ids.length && allL0Ids.length > 0
-                  ? "bg-[var(--control-hover)]"
-                  : ""
-              }`}
-              onClick={() => applyExpandAll(allL0Ids)}
-              title={t("graph.expandAllTitle")}
-            >
-              <ChevronsUp size={12} />
-              {compact ? null : t("graph.expandAll")}
-            </button>
-            <button
-              className={`btn h-7 gap-1.5 border-0 px-2 text-[10px] ${
-                expandedCount === 0 ? "bg-[var(--control-hover)]" : ""
-              }`}
-              onClick={applyCollapseAll}
-              title={t("graph.collapseAllTitle")}
-            >
-              <ChevronsDown size={12} />
-              {compact ? null : t("graph.collapseAll")}
-            </button>
-            <span className="mx-0.5 h-4 w-px bg-[var(--border)]" />
-            <button
-              className="icon-btn h-7 w-7"
-              onClick={() => fitCanvas(220)}
-              title={t("graph.fit")}
-            >
-              <Crosshair size={12} />
-            </button>
-            <span className="mx-0.5 h-4 w-px bg-[var(--border)]" />
-            <button
-              className={`icon-btn h-7 w-7 ${focusNodeId ? "text-[var(--accent)]" : ""}`}
-              onClick={() => {
-                if (!selected) return;
-                toggleFocus(selected.id);
-              }}
-              disabled={!selected}
-              title={focusNodeId ? t("graph.exitFocus") : t("graph.focusSelected")}
-              aria-label={focusNodeId ? t("graph.exitFocus") : t("graph.focusSelected")}
-            >
-              <Crosshair size={12} />
-            </button>
-          </div>
-          <span className="chip gap-1">
-            <LockKeyhole size={9} /> {t("graph.readOnlyView")}
+          <span className="chip gap-1.5">
+            <LockKeyhole size={11} /> {t("graph.readOnlyView")}
           </span>
           {demo ? (
             <span className="chip chip-accent">
-              <Sparkles size={10} />
+              <Sparkles size={11} />
               {t("graph.demoDiff")}
             </span>
           ) : model.mode === "replay" ? (
             <button
-              className="chip chip-accent gap-1"
+              className="chip chip-accent gap-1.5"
               onClick={() => void selectVersion(null)}
               title={t("graph.closeReplay")}
               aria-label={t("graph.closeReplay")}
             >
-              <GitCompareArrows size={10} />
+              <GitCompareArrows size={11} />
               {t("graph.replayDiff", {
                 ordinal: ordinalLabel(versionReplay?.ordinal ?? null),
               })}
-              <X size={9} />
+              <X size={10} />
             </button>
           ) : model.mode === "proposal" ? (
             <span className="chip chip-warning">
-              <GitBranch size={10} />
+              <GitBranch size={11} />
               {t("graph.proposalDiff", {
                 ordinal: ordinalLabel(nextOrdinal(app?.snapshot)),
               })}
             </span>
           ) : (
             <span className="chip">
-              <Layers3 size={10} />
+              <Layers3 size={11} />
               {t(Object.keys(appliedExpanded).length > 0 ? "graph.revealed" : "graph.overview", {
                 count: model.nodeCount,
               })}
@@ -1278,9 +1241,9 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
               onClick={() => setFocusNode(null)}
               title={t("graph.exitFocus")}
             >
-              <Crosshair size={10} />
+              <Crosshair size={11} />
               <span className="truncate">{t("graph.focusedOn", { name: focusName })}</span>
-              <X size={9} />
+              <X size={10} />
             </button>
           ) : null}
           {!compact && replayIntent ? (
@@ -1288,23 +1251,71 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
           ) : null}
         </div>
 
-        {reviewing && !(selected && !compact) ? (
-          <div className="glass graph-legend absolute top-3 right-3 z-20">
-            <span className="flex items-center gap-1.5">
-              <span className="legend-swatch bg-emerald-400" /> {t("graph.legendAdded")}
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="legend-swatch bg-rose-400" /> {t("graph.legendRemoved")}
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="legend-swatch bg-amber-300" /> {t("graph.legendModified")}
-            </span>
+        <div className="absolute bottom-4 left-4 z-20 flex items-center gap-2.5">
+          <div className="glass-strong flex items-center gap-1 rounded-full px-2 py-1">
+            <button
+              className={`btn h-7 gap-1.5 rounded-full border-0 px-2.5 text-[11.5px] ${
+                expandedCount === allL0Ids.length && allL0Ids.length > 0
+                  ? "bg-[var(--control-hover)] text-[var(--text)]"
+                  : "bg-transparent text-[var(--muted)]"
+              }`}
+              onClick={() => applyExpandAll(allL0Ids)}
+              title={t("graph.expandAllTitle")}
+            >
+              <ChevronsUp size={13} />
+              {compact ? null : t("graph.expandAll")}
+            </button>
+            <button
+              className={`btn h-7 gap-1.5 rounded-full border-0 px-2.5 text-[11.5px] ${
+                expandedCount === 0
+                  ? "bg-[var(--control-hover)] text-[var(--text)]"
+                  : "bg-transparent text-[var(--muted)]"
+              }`}
+              onClick={applyCollapseAll}
+              title={t("graph.collapseAllTitle")}
+            >
+              <ChevronsDown size={13} />
+              {compact ? null : t("graph.collapseAll")}
+            </button>
+            <span className="mx-0.5 h-4 w-px bg-[var(--border)]" />
+            <button
+              className="icon-btn h-7 w-7 rounded-full"
+              onClick={() => fitCanvas(220)}
+              title={t("graph.fit")}
+            >
+              <Crosshair size={13} />
+            </button>
+            <button
+              className={`icon-btn h-7 w-7 rounded-full ${focusNodeId ? "text-[var(--accent)]" : ""}`}
+              onClick={() => {
+                if (!selected) return;
+                toggleFocus(selected.id);
+              }}
+              disabled={!selected}
+              title={focusNodeId ? t("graph.exitFocus") : t("graph.focusSelected")}
+              aria-label={focusNodeId ? t("graph.exitFocus") : t("graph.focusSelected")}
+            >
+              <Layers3 size={13} />
+            </button>
           </div>
-        ) : null}
+          {!compact && !reviewing && Object.keys(appliedExpanded).length === 0 ? (
+            <div className="hidden rounded-full border border-[var(--border)] bg-[var(--panel-strong)] px-3 py-1.5 text-[11px] text-[var(--muted)] xl:block">
+              {t("graph.clickHint")}
+            </div>
+          ) : null}
+        </div>
 
-        {!compact && !reviewing && Object.keys(appliedExpanded).length === 0 ? (
-          <div className="glass absolute bottom-3 left-1/2 z-20 -translate-x-1/2 rounded-lg px-2.5 py-1.5 text-[9px] text-[var(--faint)]">
-            {t("graph.clickHint")}
+        {reviewing && !(selected && !compact) ? (
+          <div className="graph-legend absolute top-3 right-3 z-20">
+            <span className="flex items-center gap-1.5">
+              <span className="legend-swatch bg-[var(--success)]" /> {t("graph.legendAdded")}
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="legend-swatch bg-[var(--danger)]" /> {t("graph.legendRemoved")}
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="legend-swatch bg-[var(--warning)]" /> {t("graph.legendModified")}
+            </span>
           </div>
         ) : null}
       </div>

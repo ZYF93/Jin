@@ -30,11 +30,7 @@ function compareRecords(a: WalRecord, b: WalRecord): number {
   return a.hlc < b.hlc ? -1 : 1;
 }
 
-function pushRecord<T>(
-  map: Map<string, T[]>,
-  key: string,
-  record: T,
-): void {
+function pushRecord<T>(map: Map<string, T[]>, key: string, record: T): void {
   const list = map.get(key);
   if (list) list.push(record);
   else map.set(key, [record]);
@@ -65,9 +61,7 @@ function findDecision(
   if (records.length === 0) return null;
   const sorted = [...records].sort(compareRecords);
   if (sorted.length > 1) {
-    warnings.push(
-      `Version ${versionId}: ${sorted.length} decisions found; using the earliest`,
-    );
+    warnings.push(`Version ${versionId}: ${sorted.length} decisions found; using the earliest`);
   }
   return sorted[0]?.payload ?? null;
 }
@@ -161,9 +155,7 @@ export function foldWal(records: readonly WalRecord[]): FoldResult {
     version.ops = (ops.get(versionId) ?? []).map((record) => record.id);
     version.touches = (touches.get(versionId) ?? []).map((record) => record.id);
     version.decisions = (decisions.get(versionId) ?? []).map((record) => record.id);
-    version.implementations = (implementations.get(versionId) ?? []).map(
-      (record) => record.id,
-    );
+    version.implementations = (implementations.get(versionId) ?? []).map((record) => record.id);
     version.diffHash = diffHashForVersion(
       intent,
       ops.get(versionId) ?? [],
@@ -200,16 +192,12 @@ export function foldWal(records: readonly WalRecord[]): FoldResult {
       version.status = decision.decision === "rejected" ? "rejected" : "approved";
     }
     if (decision?.decision === "approved") {
-      const implementation = latestImplementation(
-        implementations.get(versionId) ?? [],
-      );
+      const implementation = latestImplementation(implementations.get(versionId) ?? []);
       if (implementation) {
         version.status = isVerified(implementation) ? "verified" : "implemented";
       }
     } else if (!decision && (implementations.get(versionId) ?? []).length > 0) {
-      warnings.push(
-        `Version ${versionId}: implementation exists without an approval`,
-      );
+      warnings.push(`Version ${versionId}: implementation exists without an approval`);
     }
   }
 
@@ -233,7 +221,8 @@ export function foldWal(records: readonly WalRecord[]): FoldResult {
     const versionOps = ops.get(versionId) ?? [];
     const versionTouches = touches.get(versionId) ?? [];
     const decision = chosenDecisions.get(versionId) ?? null;
-    const computedDiffHash = version.diffHash ?? diffHashForVersion(intent, versionOps, versionTouches);
+    const computedDiffHash =
+      version.diffHash ?? diffHashForVersion(intent, versionOps, versionTouches);
 
     if (decision?.diffHash && decision.diffHash !== computedDiffHash) {
       version.status = "conflicted";

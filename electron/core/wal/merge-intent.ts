@@ -1,9 +1,4 @@
-import type {
-  ArchEdge,
-  ArchNode,
-  ArchOp,
-  ArchSnapshot,
-} from "../../../shared/ledger/types";
+import type { ArchEdge, ArchNode, ArchOp, ArchSnapshot } from "../../../shared/ledger/types";
 import { hashValue } from "../hash/canonical";
 import { applyOp, hashEdgeForWrite, hashNodeForWrite } from "../arch/snapshot";
 
@@ -37,10 +32,7 @@ function same(left: unknown, right: unknown): boolean {
   return hashValue(left) === hashValue(right);
 }
 
-function draftNode(node: ArchNode): Omit<
-  ArchNode,
-  "introducedIn" | "updatedIn" | "lastTouchedIn"
-> {
+function draftNode(node: ArchNode): Omit<ArchNode, "introducedIn" | "updatedIn" | "lastTouchedIn"> {
   return {
     id: node.id,
     level: node.level,
@@ -95,10 +87,7 @@ function mergeMetadata(
  * a branch actually changed relative to its own base are carried over, so
  * applying one branch's target never silently reverts the other branch.
  */
-export function planMerge(
-  live: ArchSnapshot,
-  sources: readonly MergeSource[],
-): MergePlan {
+export function planMerge(live: ArchSnapshot, sources: readonly MergeSource[]): MergePlan {
   const working = {
     ...live,
     nodes: { ...live.nodes },
@@ -130,7 +119,9 @@ export function planMerge(
         if (!current) {
           advance({ op: "node.add", node: draftNode(target) });
         } else if (!same(hashNodeForWrite(current), hashNodeForWrite(target))) {
-          notes.push(`Node ${target.name || id}: both branches added it differently; kept the current node.`);
+          notes.push(
+            `Node ${target.name || id}: both branches added it differently; kept the current node.`,
+          );
         }
         continue;
       }

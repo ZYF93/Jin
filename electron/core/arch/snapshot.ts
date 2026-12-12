@@ -86,10 +86,7 @@ export function hashEdgeForWrite(edge: ArchEdge): string {
   return hashValue(semanticEdge(edge));
 }
 
-function sortByHlcThenId(
-  a: WalRecord,
-  b: WalRecord,
-): number {
+function sortByHlcThenId(a: WalRecord, b: WalRecord): number {
   if (a.hlc === b.hlc) return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   return a.hlc < b.hlc ? -1 : 1;
 }
@@ -131,9 +128,7 @@ export function diffHashForVersion(
   ops: readonly WalRecord[],
   touches: readonly WalRecord[],
 ): string {
-  const orderedOps = [...ops]
-    .sort(sortByHlcThenId)
-    .map((record) => record.payload as ArchOp);
+  const orderedOps = [...ops].sort(sortByHlcThenId).map((record) => record.payload as ArchOp);
   const orderedTouches = [...touches]
     .sort(sortByHlcThenId)
     .map((record) => record.payload as Touch);
@@ -198,9 +193,7 @@ export function applyOp(
         op.id,
       );
     }
-    const metadata = op.patch.metadata
-      ? { ...node.metadata, ...op.patch.metadata }
-      : node.metadata;
+    const metadata = op.patch.metadata ? { ...node.metadata, ...op.patch.metadata } : node.metadata;
     snapshot.nodes[op.id] = {
       ...node,
       ...op.patch,
@@ -273,18 +266,11 @@ export function applyOp(
   }
 
   const exhaustive: never = op;
-  return conflict(
-    "unknown-op",
-    `Unknown architecture op: ${JSON.stringify(exhaustive)}`,
-    recordId,
-  );
+  return conflict("unknown-op", `Unknown architecture op: ${JSON.stringify(exhaustive)}`, recordId);
 }
 
 /** Add an intent to history and link its node intents to the current nodes. */
-export function applyIntent(
-  snapshot: ArchSnapshot,
-  intent: Intent,
-): WalConflict[] {
+export function applyIntent(snapshot: ArchSnapshot, intent: Intent): WalConflict[] {
   snapshot.intents[intent.id] = intent;
   const conflicts: WalConflict[] = [];
   for (const nodeIntent of intent.nodeIntents) {
@@ -306,10 +292,7 @@ export function applyIntent(
 }
 
 /** Apply a code-only change marker to a node/facet and propagate it to its L1 parent. */
-export function applyTouch(
-  snapshot: ArchSnapshot,
-  touch: Touch,
-): WalConflict | null {
+export function applyTouch(snapshot: ArchSnapshot, touch: Touch): WalConflict | null {
   const targetId = touch.facetId ?? touch.nodeId;
   const target = snapshot.nodes[targetId];
   if (!target) {

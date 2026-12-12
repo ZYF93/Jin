@@ -5,9 +5,7 @@ describe("isProviderConfigured", () => {
   it("rejects missing, empty, and explicitly disabled providers", () => {
     expect(isProviderConfigured(null)).toBe(false);
     expect(isProviderConfigured(undefined)).toBe(false);
-    expect(
-      isProviderConfigured({ kind: "none", baseUrl: "", model: "" }),
-    ).toBe(false);
+    expect(isProviderConfigured({ kind: "none", baseUrl: "", model: "" })).toBe(false);
     expect(
       isProviderConfigured({
         kind: "none",

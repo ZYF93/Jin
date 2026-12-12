@@ -111,11 +111,7 @@ function validateIntent(payload: unknown, versionId: string): string[] {
   if (!isNonEmptyString(payload.goal)) issues.push("intent.goal is required");
   if (!Array.isArray(payload.tasks)) issues.push("intent.tasks must be an array");
   if (!Array.isArray(payload.nodeIntents)) issues.push("intent.nodeIntents must be an array");
-  if (
-    payload.mode !== undefined &&
-    payload.mode !== "architecture" &&
-    payload.mode !== "code"
-  ) {
+  if (payload.mode !== undefined && payload.mode !== "architecture" && payload.mode !== "code") {
     issues.push("intent.mode must be architecture or code");
   }
   if (payload.resolves !== undefined) {
@@ -139,8 +135,10 @@ function validateOp(payload: unknown): string[] {
     if (!NODE_LEVELS.has(String(node.level))) issues.push("node.add node.level is invalid");
     if (!NODE_KINDS.has(String(node.kind))) issues.push("node.add node.kind is invalid");
     if (!isNonEmptyString(node.name)) issues.push("node.add node.name is required");
-    if (node.parentId !== null && !isUlid(node.parentId)) issues.push("node.add node.parentId must be a ULID or null");
-    if (node.intentId !== null && !isUlid(node.intentId)) issues.push("node.add node.intentId must be a ULID or null");
+    if (node.parentId !== null && !isUlid(node.parentId))
+      issues.push("node.add node.parentId must be a ULID or null");
+    if (node.intentId !== null && !isUlid(node.intentId))
+      issues.push("node.add node.intentId must be a ULID or null");
     if (node.status !== "active" && node.status !== "planned" && node.status !== "deprecated") {
       issues.push("node.add node.status is invalid");
     }
@@ -176,7 +174,8 @@ function validateTouch(payload: unknown, versionId: string): string[] {
   if (!isUlid(payload.id)) issues.push("touch.id must be a ULID");
   if (!isUlid(payload.intentId)) issues.push("touch.intentId must be a ULID");
   if (!isUlid(payload.nodeId)) issues.push("touch.nodeId must be a ULID");
-  if (payload.facetId !== null && !isUlid(payload.facetId)) issues.push("touch.facetId must be a ULID or null");
+  if (payload.facetId !== null && !isUlid(payload.facetId))
+    issues.push("touch.facetId must be a ULID or null");
   if (!isNonEmptyString(payload.reason)) issues.push("touch.reason is required");
   if (!Array.isArray(payload.codeRefs)) issues.push("touch.codeRefs must be an array");
   if (!Array.isArray(payload.tests)) issues.push("touch.tests must be an array");
@@ -186,7 +185,8 @@ function validateTouch(payload: unknown, versionId: string): string[] {
 function validateDecision(payload: unknown, versionId: string): string[] {
   if (!isObject(payload)) return ["decision payload must be an object"];
   const issues: string[] = [];
-  if (payload.versionId !== versionId) issues.push("decision.versionId must match record.versionId");
+  if (payload.versionId !== versionId)
+    issues.push("decision.versionId must match record.versionId");
   if (!isUlid(payload.id)) issues.push("decision.id must be a ULID");
   if (payload.decision !== "approved" && payload.decision !== "rejected") {
     issues.push("decision.decision must be approved or rejected");
@@ -203,12 +203,14 @@ function validateDecision(payload: unknown, versionId: string): string[] {
 function validateImplementation(payload: unknown, versionId: string): string[] {
   if (!isObject(payload)) return ["implementation payload must be an object"];
   const issues: string[] = [];
-  if (payload.versionId !== versionId) issues.push("implementation.versionId must match record.versionId");
+  if (payload.versionId !== versionId)
+    issues.push("implementation.versionId must match record.versionId");
   if (!isUlid(payload.id)) issues.push("implementation.id must be a ULID");
   if (!isNonEmptyString(payload.gitCommit)) issues.push("implementation.gitCommit is required");
   if (!Array.isArray(payload.files)) issues.push("implementation.files must be an array");
   if (!Array.isArray(payload.checks)) issues.push("implementation.checks must be an array");
-  if (!Array.isArray(payload.conformance)) issues.push("implementation.conformance must be an array");
+  if (!Array.isArray(payload.conformance))
+    issues.push("implementation.conformance must be an array");
   return issues;
 }
 
@@ -248,7 +250,8 @@ export function validateRecord(value: unknown): string[] {
   if (value.t === "intent") issues.push(...validateIntent(value.payload, String(value.versionId)));
   if (value.t === "op") issues.push(...validateOp(value.payload));
   if (value.t === "touch") issues.push(...validateTouch(value.payload, String(value.versionId)));
-  if (value.t === "decision") issues.push(...validateDecision(value.payload, String(value.versionId)));
+  if (value.t === "decision")
+    issues.push(...validateDecision(value.payload, String(value.versionId)));
   if (value.t === "implementation") {
     issues.push(...validateImplementation(value.payload, String(value.versionId)));
   }

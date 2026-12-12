@@ -87,9 +87,7 @@ export function extractZip(
     const commentLength = u16(buffer, cursor + 32);
     const externalAttributes = u32(buffer, cursor + 38);
     const localOffset = u32(buffer, cursor + 42);
-    const rawName = buffer
-      .slice(cursor + 46, cursor + 46 + nameLength)
-      .toString("utf8");
+    const rawName = buffer.slice(cursor + 46, cursor + 46 + nameLength).toString("utf8");
     cursor += 46 + nameLength + extraLength + commentLength;
 
     const name = safeName(rawName);
@@ -139,7 +137,7 @@ export function extractZip(
     writeFileSync(absolute, data, { mode: unixMode || 0o644 });
     if (unixMode) {
       try {
-        chmodSync(absolute, (unixMode & 0o777) || 0o644);
+        chmodSync(absolute, unixMode & 0o777 || 0o644);
       } catch {
         // Windows and some filesystems ignore chmod.
       }

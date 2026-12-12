@@ -46,33 +46,33 @@ function ApprovalFlow({ architectureOnly }: { architectureOnly: boolean }) {
 
   return (
     <ol
-      className={`grid shrink-0 gap-1 border-b border-[var(--border)] px-4 py-2.5 ${
+      className={`grid shrink-0 gap-2 border-b border-[var(--border)] bg-[var(--panel)] px-5 py-3 ${
         architectureOnly ? "grid-cols-3" : "grid-cols-4"
       }`}
       aria-label={t("approvalFlow.title")}
     >
       {steps.map((step, index) => (
-        <li key={step.label} className="flex min-w-0 items-center gap-1.5">
+        <li key={step.label} className="flex min-w-0 items-center gap-2">
           <span
-            className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-[8px] ${
+            className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-[11px] font-medium ${
               step.state === "done"
-                ? "border-emerald-400/30 bg-emerald-400/10 text-[var(--success)]"
+                ? "border-[var(--success)]/40 bg-[var(--success)]/10 text-[var(--success)]"
                 : step.state === "current"
-                  ? "border-amber-300/35 bg-amber-300/10 text-[var(--warning)]"
+                  ? "border-[var(--accent)]/50 bg-[var(--accent-soft)] text-[var(--accent)]"
                   : "border-[var(--border)] text-[var(--faint)]"
             }`}
           >
-            {step.state === "done" ? <CheckCircle2 size={11} /> : index + 1}
+            {step.state === "done" ? <CheckCircle2 size={12} /> : index + 1}
           </span>
           <span
-            className={`min-w-0 truncate text-[8px] ${
-              step.state === "current" ? "font-semibold text-[var(--text)]" : "text-[var(--faint)]"
+            className={`min-w-0 truncate text-[11.5px] ${
+              step.state === "current" ? "font-semibold text-[var(--text)]" : "text-[var(--muted)]"
             }`}
           >
             {step.label}
           </span>
           {index < steps.length - 1 ? (
-            <span className="ml-auto h-px min-w-1 flex-1 bg-[var(--border)]" />
+            <span className="ml-auto h-px min-w-2 flex-1 bg-[var(--border)]" />
           ) : null}
         </li>
       ))}
@@ -100,14 +100,14 @@ function NodeIntentCard({
       (change.after.parentId === l1.l1Id || change.before?.parentId === l1.l1Id),
   );
   return (
-    <div className="inner-panel p-2">
-      <div className="flex items-center gap-1.5">
-        <span className="font-mono-ui truncate text-[9.5px] font-semibold text-[var(--accent)]">
+    <div className="inner-panel p-2.5">
+      <div className="flex items-center gap-2">
+        <span className="font-mono-ui truncate text-[12px] font-semibold text-[var(--accent)]">
           {l1Node?.name ?? l1.l1Id}
         </span>
         {l1Change?.change ? (
           <span
-            className={`chip h-[16px] px-1 text-[7.5px] ${
+            className={`chip h-[20px] px-1.5 text-[10.5px] ${
               l1Change.change === "added"
                 ? "text-[var(--success)]"
                 : l1Change.change === "removed"
@@ -119,31 +119,31 @@ function NodeIntentCard({
           </span>
         ) : null}
         {l1Node ? (
-          <span className="ml-auto text-[7.5px] text-[var(--faint)]">
+          <span className="ml-auto font-mono-ui text-[10.5px] text-[var(--faint)]">
             {l1Node.level} · {l1Node.kind}
             {l1Node.file ? ` · ${l1Node.file}` : ""}
           </span>
         ) : null}
       </div>
       {l1Node?.responsibility ? (
-        <div className="mt-1 text-[8.5px] leading-relaxed text-[var(--faint)]">
+        <div className="mt-1 text-[11px] leading-relaxed text-[var(--muted)]">
           {l1Node.responsibility}
         </div>
       ) : null}
       {l1.nodeIntents.map((nodeIntent) => (
-        <div key={nodeIntent.facetId ?? "node"} className="mt-1.5 text-[9px]">
-          <span className="text-[8px] font-semibold text-[var(--muted)]">
+        <div key={nodeIntent.facetId ?? "node"} className="mt-2 text-[11.5px]">
+          <span className="text-[11px] font-semibold text-[var(--muted)]">
             {t("review.nodeIntentStatement")}
           </span>
-          <div className="mt-0.5 leading-relaxed text-[var(--muted)]">{nodeIntent.statement}</div>
+          <div className="mt-0.5 leading-relaxed text-[var(--text)]">{nodeIntent.statement}</div>
         </div>
       ))}
       {facetChanges.length > 0 ? (
-        <div className="mt-1.5">
-          <div className="text-[8px] font-semibold uppercase tracking-wide text-[var(--faint)]">
+        <div className="mt-2">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--faint)]">
             {t("review.facetIntents")} ({facetChanges.length})
           </div>
-          <div className="mt-1 space-y-1">
+          <div className="mt-1.5 space-y-1">
             {facetChanges.map((change) => {
               const facet = change.after ?? change.before;
               if (!facet) return null;
@@ -153,14 +153,14 @@ function NodeIntentCard({
               return (
                 <div
                   key={change.id}
-                  className="rounded-md border border-[var(--border)] bg-[var(--panel)]/60 px-1.5 py-1"
+                  className="rounded-md border border-[var(--border)] bg-[var(--panel)] px-2 py-1.5"
                 >
                   <div className="flex items-center gap-1.5">
-                    <span className="font-mono-ui text-[8.5px] font-semibold text-[var(--text)]">
+                    <span className="font-mono-ui text-[11.5px] font-semibold text-[var(--text)]">
                       {facet.name}
                     </span>
                     <span
-                      className={`chip h-[14px] px-1 text-[7px] ${
+                      className={`chip h-[19px] px-1.5 text-[10.5px] ${
                         change.change === "added"
                           ? "text-[var(--success)]"
                           : change.change === "removed"
@@ -170,15 +170,15 @@ function NodeIntentCard({
                     >
                       {t(`review.nodeChange.${change.change}` as MessageKey)}
                     </span>
-                    <span className="ml-auto text-[7.5px] text-[var(--faint)]">{facet.kind}</span>
+                    <span className="ml-auto text-[10.5px] text-[var(--faint)]">{facet.kind}</span>
                   </div>
                   {intentForFacet?.statement ? (
-                    <div className="mt-0.5 text-[8.5px] leading-relaxed text-[var(--muted)]">
+                    <div className="mt-1 text-[11px] leading-relaxed text-[var(--muted)]">
                       {intentForFacet.statement}
                     </div>
                   ) : null}
                   {change.fields.length > 0 ? (
-                    <div className="mt-0.5 text-[7.5px] text-[var(--faint)]">
+                    <div className="mt-0.5 font-mono-ui text-[10.5px] text-[var(--faint)]">
                       {change.fields.join(", ")}
                     </div>
                   ) : null}
@@ -188,7 +188,7 @@ function NodeIntentCard({
           </div>
         </div>
       ) : l1.nodeIntents.length === 0 ? (
-        <div className="mt-1.5 text-[8px] text-[var(--faint)]">{t("review.noFacetChanges")}</div>
+        <div className="mt-1.5 text-[11px] text-[var(--faint)]">{t("review.noFacetChanges")}</div>
       ) : null}
     </div>
   );
@@ -212,8 +212,10 @@ function ReviewDetails({ proposal }: { proposal: ProposalView }) {
   return (
     <div className="space-y-4 p-4">
       {stale ? (
-        <div className="rounded-lg border border-rose-400/25 bg-rose-400/[0.06] p-2.5 text-[9.5px] leading-relaxed text-[var(--muted)]">
-          <strong className="text-[var(--danger)]">{t("review.staleBannerStrong")}</strong>{" "}
+        <div className="rounded-lg border border-[var(--danger)]/30 bg-[var(--danger)]/[0.06] p-3 text-[11.5px] leading-relaxed text-[var(--muted)]">
+          <strong className="font-semibold text-[var(--danger)]">
+            {t("review.staleBannerStrong")}
+          </strong>{" "}
           {t("review.staleBanner")}
         </div>
       ) : null}
@@ -221,71 +223,65 @@ function ReviewDetails({ proposal }: { proposal: ProposalView }) {
       <section>
         <div className="flex items-center gap-2">
           <span className="chip chip-warning">
-            <GitPullRequest size={9} /> {stale ? t("review.stale") : t("review.inReview")}
+            <GitPullRequest size={11} /> {stale ? t("review.stale") : t("review.inReview")}
           </span>
-          <span className="font-mono-ui text-[9px] text-[var(--faint)]">
+          <span className="font-mono-ui text-[11px] text-[var(--muted)]">
             {ordinalLabel(nextOrdinal(proposal.baseSnapshot))}
           </span>
-          <span className="ml-auto text-[8.5px] text-[var(--faint)]">
+          <span className="ml-auto font-mono-ui text-[11px] text-[var(--faint)]">
             {formatRelative(proposal.createdAt)}
           </span>
         </div>
-        <h3 className="mt-2.5 text-[16px] leading-tight font-bold tracking-tight">
+        <h3 className="mt-2.5 text-[16px] leading-tight font-semibold tracking-tight">
           {intent.title}
         </h3>
-        <p className="mt-2 text-[10.5px] leading-relaxed text-[var(--muted)]">{intent.goal}</p>
+        <p className="mt-2 text-[12.5px] leading-relaxed text-[var(--muted)]">{intent.goal}</p>
       </section>
 
-      <div className="grid grid-cols-3 gap-1.5">
-        <div className="inner-panel px-2 py-1.5 text-center">
-          <div className="font-mono-ui text-[15px] font-bold text-[var(--success)]">
+      <div className="grid grid-cols-3 gap-2">
+        <div className="inner-panel px-2 py-2 text-center">
+          <div className="font-mono-ui text-[16px] font-semibold text-[var(--success)]">
             +{proposal.diff.summary.added}
           </div>
-          <div className="text-[8px] tracking-wide text-[var(--faint)] uppercase">
-            {t("review.added")}
-          </div>
+          <div className="mt-0.5 text-[11px] text-[var(--muted)]">{t("review.added")}</div>
         </div>
-        <div className="inner-panel px-2 py-1.5 text-center">
-          <div className="font-mono-ui text-[15px] font-bold text-[var(--danger)]">
+        <div className="inner-panel px-2 py-2 text-center">
+          <div className="font-mono-ui text-[16px] font-semibold text-[var(--danger)]">
             −{proposal.diff.summary.removed}
           </div>
-          <div className="text-[8px] tracking-wide text-[var(--faint)] uppercase">
-            {t("review.removed")}
-          </div>
+          <div className="mt-0.5 text-[11px] text-[var(--muted)]">{t("review.removed")}</div>
         </div>
-        <div className="inner-panel px-2 py-1.5 text-center">
-          <div className="font-mono-ui text-[15px] font-bold text-[var(--warning)]">
+        <div className="inner-panel px-2 py-2 text-center">
+          <div className="font-mono-ui text-[16px] font-semibold text-[var(--warning)]">
             ~{proposal.diff.summary.modified}
           </div>
-          <div className="text-[8px] tracking-wide text-[var(--faint)] uppercase">
-            {t("review.modified")}
-          </div>
+          <div className="mt-0.5 text-[11px] text-[var(--muted)]">{t("review.modified")}</div>
         </div>
       </div>
 
       <section>
         <div className="panel-title mb-2">{t("review.tasks")}</div>
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           {intent.tasks.map((task) => (
-            <div key={task.id} className="inner-panel flex items-start gap-2 p-2">
-              <span className="mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full border border-[var(--border)] text-[7px] text-[var(--faint)]">
+            <div key={task.id} className="inner-panel flex items-start gap-2.5 p-2.5">
+              <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border border-[var(--border-strong)] text-[10px] text-[var(--accent)]">
                 {task.status === "done" ? "✓" : ""}
               </span>
               <div className="min-w-0">
-                <div className="text-[10px] font-semibold leading-snug">{task.title}</div>
+                <div className="text-[12px] font-medium leading-snug">{task.title}</div>
                 {task.files?.length ? (
-                  <div className="mt-1 text-[8px] leading-relaxed text-[var(--muted)]">
+                  <div className="font-mono-ui mt-1 text-[11px] leading-relaxed text-[var(--muted)]">
                     {t("common.files")}: {task.files.join(", ")}
                   </div>
                 ) : null}
                 {task.acceptance.length > 0 ? (
-                  <div className="mt-1 space-y-0.5">
+                  <div className="mt-1.5 space-y-1">
                     {task.acceptance.map((item) => (
                       <div
                         key={item}
-                        className="flex items-start gap-1 text-[8.5px] leading-relaxed text-[var(--faint)]"
+                        className="flex items-start gap-1.5 text-[11px] leading-relaxed text-[var(--muted)]"
                       >
-                        <span className="mt-1 h-0.5 w-0.5 shrink-0 rounded-full bg-[var(--faint)]" />
+                        <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-[var(--faint)]" />
                         <span>{item}</span>
                       </div>
                     ))}
@@ -305,17 +301,17 @@ function ReviewDetails({ proposal }: { proposal: ProposalView }) {
           </span>
         </div>
         {nodes.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-[var(--border)] px-3 py-2.5 text-[9px] leading-relaxed text-[var(--faint)]">
+          <div className="rounded-lg border border-dashed border-[var(--border)] px-3 py-3 text-[11.5px] leading-relaxed text-[var(--faint)]">
             {t("review.structuralOnly")}
           </div>
         ) : groupedL1.length > 0 ? (
-          <div className="space-y-1.5">
+          <div className="space-y-2">
             {groupedL1.map((l1) => (
               <NodeIntentCard key={l1.l1Id} l1={l1} proposal={proposal} t={t} />
             ))}
           </div>
         ) : (
-          <div className="space-y-1.5">
+          <div className="space-y-2">
             {nodes.map((nodeIntent) => (
               <NodeIntentCard
                 key={`${nodeIntent.nodeId}:${nodeIntent.facetId ?? ""}`}
@@ -331,23 +327,23 @@ function ReviewDetails({ proposal }: { proposal: ProposalView }) {
       <section>
         <div className="mb-2 flex items-center gap-2">
           <span className="panel-title">{t("review.risks")}</span>
-          <span className="chip h-[18px] px-1.5 text-[8px]">{proposal.risks.length}</span>
+          <span className="chip h-[20px] px-1.5 text-[11px]">{proposal.risks.length}</span>
         </div>
         {proposal.risks.length === 0 ? (
-          <div className="flex items-center gap-1.5 text-[9px] text-[var(--success)]">
-            <CheckCircle2 size={11} /> {t("review.noRisks")}
+          <div className="flex items-center gap-2 text-[11.5px] text-[var(--success)]">
+            <CheckCircle2 size={13} /> {t("review.noRisks")}
           </div>
         ) : (
-          <div className="space-y-1.5">
+          <div className="space-y-2">
             {proposal.risks.map((risk) => {
               const copy = riskText(risk, proposal.diff, t);
               return (
-                <div key={risk.id} className="inner-panel p-2">
-                  <div className="flex items-start gap-1.5">
+                <div key={risk.id} className="inner-panel p-2.5">
+                  <div className="flex items-start gap-2">
                     <RiskIcon level={risk.level} />
                     <div className="min-w-0">
-                      <div className="text-[10px] font-semibold leading-snug">{copy.title}</div>
-                      <div className="mt-0.5 text-[9px] leading-relaxed text-[var(--faint)]">
+                      <div className="text-[12px] font-medium leading-snug">{copy.title}</div>
+                      <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--muted)]">
                         {copy.detail}
                       </div>
                     </div>
@@ -366,21 +362,21 @@ function ReviewDetails({ proposal }: { proposal: ProposalView }) {
               count: proposal.reusePlan.candidates.length,
             })}
           </div>
-          <p className="text-[9px] leading-relaxed text-[var(--faint)]">
+          <p className="text-[11.5px] leading-relaxed text-[var(--muted)]">
             {localizeReuseSummary(proposal.reusePlan.summary, t)}
           </p>
-          <div className="mt-2 space-y-1">
+          <div className="mt-2 space-y-1.5">
             {proposal.reusePlan.candidates.slice(0, 6).map((candidate) => (
               <div
                 key={`${candidate.path}:${candidate.symbol}`}
-                className="inner-panel flex items-start gap-2 p-2"
+                className="inner-panel flex items-start gap-2 p-2.5"
               >
-                <Layers3 size={11} className="mt-0.5 shrink-0 text-[var(--violet)]" />
+                <Layers3 size={13} className="mt-0.5 shrink-0 text-[var(--accent)]" />
                 <div className="min-w-0">
-                  <div className="font-mono-ui truncate text-[9px] text-[var(--muted)]">
+                  <div className="font-mono-ui truncate text-[11.5px] text-[var(--text)]">
                     {candidate.path}
                   </div>
-                  <div className="mt-0.5 text-[8.5px] leading-relaxed text-[var(--faint)]">
+                  <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--muted)]">
                     {localizeReuseReason(candidate.reason, t)}
                   </div>
                 </div>
@@ -390,7 +386,7 @@ function ReviewDetails({ proposal }: { proposal: ProposalView }) {
         </section>
       ) : null}
 
-      <div className="rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] p-2 text-[8.5px] leading-relaxed text-[var(--faint)]">
+      <div className="rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] p-2.5 font-mono-ui text-[11px] leading-relaxed text-[var(--faint)]">
         {t("review.binds", { hash: proposal.diffHash.slice(0, 12) })}
       </div>
     </div>
@@ -446,8 +442,8 @@ export function ReviewDialog() {
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2 border-t border-[var(--border)] bg-[var(--panel-soft)] px-4 py-3">
-            <div className="hidden text-[8.5px] leading-relaxed text-[var(--faint)] lg:block">
+          <div className="flex shrink-0 items-center gap-2.5 border-t border-[var(--border)] bg-[var(--panel)] px-5 py-3">
+            <div className="hidden text-[11px] leading-relaxed text-[var(--faint)] lg:block">
               {proposal.architectureOnly
                 ? t("review.architectureOnly")
                 : t("review.startsImplementation")}
@@ -455,22 +451,22 @@ export function ReviewDialog() {
               {t("review.rejectedHistory")}
             </div>
             <input
-              className="field ml-auto h-8 w-[210px] text-[10px]"
+              className="field ml-auto h-9 w-[220px] text-[12px]"
               placeholder={t("review.notePlaceholder")}
               value={note}
               onChange={(event) => setNote(event.target.value)}
               disabled={Boolean(busy)}
             />
             <button
-              className="btn h-8"
+              className="btn h-9"
               disabled={Boolean(busy)}
               onClick={() => void rejectProposal(note.trim() || undefined)}
             >
-              <X size={12} />
+              <X size={13} />
               {t("common.reject")}
             </button>
             <button
-              className="btn btn-primary h-8 px-4"
+              className="btn btn-primary h-9 px-4"
               disabled={!canApprove || Boolean(busy)}
               onClick={() => void approveProposal(note.trim() || undefined)}
               title={
@@ -481,7 +477,7 @@ export function ReviewDialog() {
                     : t("review.approveHint")
               }
             >
-              {busy === t("busy.approving") ? <Spinner size={12} /> : <ShieldCheck size={13} />}
+              {busy === t("busy.approving") ? <Spinner size={13} /> : <ShieldCheck size={14} />}
               {proposal.architectureOnly
                 ? t("review.approveArchitecture")
                 : t("review.approveImplement")}

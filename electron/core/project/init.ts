@@ -27,10 +27,7 @@ const JIN_GITIGNORE = "cache/\n*.tmp\n";
  * Initialize `.jin/` idempotently. `force` refreshes config but never truncates
  * the WAL or deletes the cache: history is the one thing init must not destroy.
  */
-export function initProject(
-  root: string,
-  options: InitProjectOptions = {},
-): InitProjectResult {
+export function initProject(root: string, options: InitProjectOptions = {}): InitProjectResult {
   const dir = jinDir(root);
   const created = !existsSync(dir);
   mkdirSync(dir, { recursive: true });
@@ -44,9 +41,7 @@ export function initProject(
   ensureWalFile(walPath(root));
 
   const shouldWriteConfig = options.force || !existsSync(configPath(root));
-  const config = shouldWriteConfig
-    ? defaultConfig(root, options)
-    : readConfig(root);
+  const config = shouldWriteConfig ? defaultConfig(root, options) : readConfig(root);
   if (shouldWriteConfig) writeConfig(root, config);
 
   return {

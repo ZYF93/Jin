@@ -43,26 +43,26 @@ function ChangeRow({
 }) {
   const t = useT();
   return (
-    <div className="group flex items-center gap-1.5 rounded-md px-1.5 py-1 hover:bg-[var(--control)]">
+    <div className="group flex items-center gap-2 rounded-md px-2 py-1.5 hover:bg-[var(--control)]">
       <span
-        className={`font-mono-ui w-[14px] shrink-0 text-center text-[8px] font-bold ${statusTone(change.status)}`}
+        className={`font-mono-ui w-[14px] shrink-0 text-center text-[11px] font-bold ${statusTone(change.status)}`}
       >
         {change.status === "?" ? "U" : change.status}
       </span>
       <span
-        className="min-w-0 flex-1 truncate font-mono-ui text-[9px] text-[var(--muted)]"
+        className="min-w-0 flex-1 truncate font-mono-ui text-[11.5px] text-[var(--muted)]"
         title={change.path}
       >
         {change.path}
       </span>
       <button
-        className="icon-btn h-5 w-5 shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
+        className="icon-btn h-6 w-6 shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
         onClick={() => onAction(change.path)}
         disabled={busy}
         title={actionLabel}
         aria-label={`${actionLabel}: ${change.path}`}
       >
-        {actionLabel === t("git.unstage") ? <RotateCcw size={9} /> : <Check size={9} />}
+        {actionLabel === t("git.unstage") ? <RotateCcw size={11} /> : <Check size={11} />}
       </button>
     </div>
   );
@@ -87,14 +87,14 @@ function ChangeGroup({
 }) {
   if (changes.length === 0) return null;
   return (
-    <div className="mb-2">
-      <div className="mb-1 flex items-center gap-1.5 px-1">
-        <span className="text-[8.5px] font-semibold tracking-wide text-[var(--faint)] uppercase">
+    <div className="mb-2.5">
+      <div className="mb-1 flex items-center gap-1.5 px-1.5">
+        <span className="text-[11px] font-semibold tracking-wide text-[var(--faint)] uppercase">
           {title}
         </span>
-        <span className="font-mono-ui text-[8px] text-[var(--faint)]">{changes.length}</span>
+        <span className="font-mono-ui text-[11px] text-[var(--faint)]">{changes.length}</span>
         <button
-          className="ml-auto text-[8px] text-[var(--muted)] hover:text-[var(--text)]"
+          className="ml-auto text-[11px] text-[var(--muted)] hover:text-[var(--text)]"
           onClick={onAll}
           disabled={busy}
         >
@@ -126,34 +126,36 @@ function CommitHistory() {
 
   if (detailHash) {
     return (
-      <div className="space-y-2">
+      <div className="space-y-2.5">
         <button
-          className="flex items-center gap-1 text-[8.5px] text-[var(--muted)] hover:text-[var(--text)]"
+          className="flex items-center gap-1 text-[11.5px] text-[var(--muted)] hover:text-[var(--text)]"
           onClick={() => void selectCommit(null)}
         >
-          <ChevronLeft size={10} /> {t("git.history")}
+          <ChevronLeft size={12} /> {t("git.history")}
         </button>
         {detailLoading || !detail ? (
-          <div className="flex items-center justify-center gap-2 py-6 text-[9px] text-[var(--faint)]">
-            <Spinner size={11} /> {t("git.loading")}
+          <div className="flex items-center justify-center gap-2 py-6 text-[11.5px] text-[var(--faint)]">
+            <Spinner size={13} /> {t("git.loading")}
           </div>
         ) : (
           <>
-            <div className="inner-panel p-2.5">
-              <div className="font-mono-ui text-[9px] text-[var(--accent)]">{detail.shortHash}</div>
-              <div className="mt-1 text-[10px] font-semibold break-words">{detail.subject}</div>
+            <div className="inner-panel p-3">
+              <div className="font-mono-ui text-[11px] text-[var(--accent)]">
+                {detail.shortHash}
+              </div>
+              <div className="mt-1 text-[12.5px] font-semibold break-words">{detail.subject}</div>
               {detail.body ? (
-                <p className="mt-1 text-[8.5px] whitespace-pre-wrap text-[var(--muted)]">
+                <p className="mt-1.5 text-[11.5px] whitespace-pre-wrap text-[var(--muted)]">
                   {detail.body}
                 </p>
               ) : null}
-              <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[8px] text-[var(--faint)]">
+              <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-[var(--faint)]">
                 <span>{detail.author}</span>
                 <span>{formatRelative(detail.date)}</span>
                 <span>{t("git.filesChanged", { count: detail.files.length })}</span>
               </div>
             </div>
-            <pre className="max-h-[360px] overflow-auto rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] p-2 font-mono-ui text-[8px] leading-relaxed whitespace-pre text-[var(--muted)]">
+            <pre className="max-h-[360px] overflow-auto rounded-lg border border-[var(--border)] bg-[var(--code-bg)] p-2.5 font-mono-ui text-[11px] leading-relaxed whitespace-pre text-[var(--muted)]">
               {detail.patch || t("git.detailEmpty")}
             </pre>
           </>
@@ -164,37 +166,37 @@ function CommitHistory() {
 
   if (commits.length === 0) {
     return (
-      <div className="px-2 py-6 text-center text-[9px] text-[var(--faint)]">
+      <div className="px-2 py-6 text-center text-[11.5px] text-[var(--faint)]">
         {t("git.noHistory")}
       </div>
     );
   }
 
   return (
-    <div className="space-y-0.5">
-      <div className="mb-1 px-1 text-[8px] text-[var(--faint)]">{t("git.historyHint")}</div>
+    <div className="space-y-1">
+      <div className="mb-1.5 px-1 text-[11px] text-[var(--faint)]">{t("git.historyHint")}</div>
       {commits.map((commit) => (
         <button
           key={commit.hash}
-          className="flex w-full items-start gap-1.5 rounded-md px-1.5 py-1.5 text-left hover:bg-[var(--control)]"
+          className="flex w-full items-start gap-2 rounded-lg px-2 py-2 text-left hover:bg-[var(--control)]"
           onClick={() => void selectCommit(commit.hash)}
         >
-          <GitCommitHorizontal size={10} className="mt-0.5 shrink-0 text-[var(--violet)]" />
+          <GitCommitHorizontal size={12} className="mt-0.5 shrink-0 text-[var(--accent)]" />
           <span className="min-w-0 flex-1">
-            <span className="block truncate text-[9.5px] font-medium text-[var(--text)]">
+            <span className="block truncate text-[12px] font-medium text-[var(--text)]">
               {commit.subject}
             </span>
-            <span className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[7.5px] text-[var(--faint)]">
+            <span className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--faint)]">
               <span className="font-mono-ui">{commit.shortHash}</span>
               <span>{formatRelative(commit.date)}</span>
               {commit.refs.slice(0, 2).map((ref) => (
-                <span key={ref} className="chip h-[14px] px-1 text-[7px]">
+                <span key={ref} className="chip h-[18px] px-1.5 text-[10.5px]">
                   {ref}
                 </span>
               ))}
             </span>
           </span>
-          <ChevronRight size={9} className="mt-1 shrink-0 text-[var(--faint)]" />
+          <ChevronRight size={12} className="mt-1 shrink-0 text-[var(--faint)]" />
         </button>
       ))}
     </div>
@@ -218,8 +220,8 @@ function BranchSection({
 }) {
   if (branches.length === 0) return null;
   return (
-    <div className="mb-1.5">
-      <div className="px-1 py-0.5 text-[8px] font-semibold tracking-wide text-[var(--faint)] uppercase">
+    <div className="mb-2">
+      <div className="px-1.5 py-1 text-[11px] font-semibold tracking-wide text-[var(--faint)] uppercase">
         {title}
       </div>
       {branches.map((branch) => {
@@ -227,7 +229,7 @@ function BranchSection({
         return (
           <button
             key={branch.name}
-            className={`flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left ${
+            className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left ${
               active
                 ? "bg-[var(--accent-soft)] text-[var(--text)]"
                 : "text-[var(--muted)] hover:bg-[var(--control)]"
@@ -237,11 +239,13 @@ function BranchSection({
             title={branch.name}
           >
             <GitBranch
-              size={9}
+              size={11}
               className={active ? "text-[var(--accent)]" : "text-[var(--faint)]"}
             />
-            <span className="min-w-0 flex-1 truncate font-mono-ui text-[9px]">{branch.name}</span>
-            {active ? <Check size={9} className="text-[var(--accent)]" /> : null}
+            <span className="min-w-0 flex-1 truncate font-mono-ui text-[11.5px]">
+              {branch.name}
+            </span>
+            {active ? <Check size={11} className="text-[var(--accent)]" /> : null}
           </button>
         );
       })}
@@ -354,14 +358,14 @@ export function GitPanel() {
           icon={<CircleAlert size={16} />}
         />
         <div className="max-h-[220px] overflow-y-auto px-5 py-3">
-          <div className="mb-2 text-[10px] text-[var(--muted)]">
+          <div className="mb-2 text-[12px] text-[var(--muted)]">
             {t("git.dirtySwitchFiles", { count: changedPaths.length })}
           </div>
           <ul className="space-y-1">
             {changedPaths.map((change) => (
               <li
                 key={change.path}
-                className="truncate font-mono-ui text-[9px] text-[var(--text)]"
+                className="truncate font-mono-ui text-[11.5px] text-[var(--text)]"
                 title={change.path}
               >
                 {change.path}
@@ -370,22 +374,18 @@ export function GitPanel() {
           </ul>
         </div>
         <div className="flex flex-wrap justify-end gap-2 border-t border-[var(--border)] px-5 py-3">
-          <button
-            className="btn h-8 text-[10px]"
-            onClick={() => setPendingBranch(null)}
-            disabled={busy}
-          >
+          <button className="btn h-8" onClick={() => setPendingBranch(null)} disabled={busy}>
             {t("common.cancel")}
           </button>
           <button
-            className="btn h-8 text-[10px]"
+            className="btn h-8"
             onClick={() => void switchWithDirtyAction("stash")}
             disabled={busy}
           >
             {t("git.stashAndSwitch")}
           </button>
           <button
-            className="btn btn-primary h-8 text-[10px]"
+            className="btn btn-primary h-8"
             onClick={() => void switchWithDirtyAction("carry")}
             disabled={busy}
           >
@@ -394,22 +394,22 @@ export function GitPanel() {
         </div>
       </Modal>
       <div className="relative shrink-0">
-        <div className="flex items-center gap-1.5 border-b border-[var(--border)] px-2 py-1.5">
+        <div className="flex items-center gap-1.5 border-b border-[var(--border)] px-3 py-2">
           <button
-            className="flex min-w-0 flex-1 items-center gap-1 text-left"
+            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
             onClick={toggleBranches}
             disabled={!status?.isRepo}
             title={t("git.switchBranch")}
             aria-label={t("git.switchBranch")}
             aria-expanded={branchesOpen}
           >
-            <GitBranch size={10} className="shrink-0 text-[var(--violet)]" />
-            <span className="min-w-0 flex-1 truncate font-mono-ui text-[9px] text-[var(--text)]">
+            <GitBranch size={12} className="shrink-0 text-[var(--accent)]" />
+            <span className="min-w-0 flex-1 truncate font-mono-ui text-[11.5px] font-medium text-[var(--text)]">
               {status?.branch ?? (status?.detached ? t("git.detached") : t("git.title"))}
             </span>
             {status?.isRepo ? (
               <ChevronDown
-                size={9}
+                size={11}
                 className={`shrink-0 text-[var(--faint)] transition-transform ${
                   branchesOpen ? "rotate-180" : ""
                 }`}
@@ -417,15 +417,17 @@ export function GitPanel() {
             ) : null}
           </button>
           {status?.upstream ? (
-            <span className="chip h-[15px] max-w-[95px] truncate px-1 text-[7px]">
+            <span className="chip h-[20px] max-w-[95px] truncate px-1.5 text-[10.5px]">
               {status.upstream}
             </span>
           ) : null}
           {status && status.ahead > 0 ? (
-            <span className="chip chip-accent h-[15px] px-1 text-[7px]">↑{status.ahead}</span>
+            <span className="chip chip-accent h-[20px] px-1.5 text-[10.5px]">↑{status.ahead}</span>
           ) : null}
           {status && status.behind > 0 ? (
-            <span className="chip chip-warning h-[15px] px-1 text-[7px]">↓{status.behind}</span>
+            <span className="chip chip-warning h-[20px] px-1.5 text-[10.5px]">
+              ↓{status.behind}
+            </span>
           ) : null}
           <button
             className="icon-btn h-6 w-6 shrink-0"
@@ -434,28 +436,28 @@ export function GitPanel() {
             title={t("git.refresh")}
             aria-label={t("git.refresh")}
           >
-            <RefreshCw size={10} className={loading ? "animate-spin" : ""} />
+            <RefreshCw size={11} className={loading ? "animate-spin" : ""} />
           </button>
         </div>
 
         {branchesOpen && status?.isRepo ? (
-          <div className="absolute inset-x-1 top-[calc(100%+4px)] z-40 rounded-xl border border-[var(--border-strong)] bg-[var(--panel)] p-2 shadow-2xl">
+          <div className="glass-strong absolute inset-x-1.5 top-[calc(100%+4px)] z-40 rounded-xl p-2.5">
             <div className="flex items-center gap-1.5 px-1">
-              <span className="text-[8.5px] font-semibold tracking-wide text-[var(--faint)] uppercase">
+              <span className="text-[11px] font-semibold tracking-wide text-[var(--faint)] uppercase">
                 {t("git.branches")}
               </span>
-              {branchesLoading ? <Spinner size={9} /> : null}
+              {branchesLoading ? <Spinner size={10} /> : null}
               <button
-                className="icon-btn ml-auto h-5 w-5"
+                className="icon-btn ml-auto h-6 w-6"
                 onClick={() => void loadGitBranches()}
                 disabled={branchesLoading}
                 title={t("git.refresh")}
                 aria-label={t("git.refresh")}
               >
-                <RefreshCw size={9} />
+                <RefreshCw size={10} />
               </button>
             </div>
-            <div className="mt-1 max-h-[220px] overflow-y-auto">
+            <div className="mt-1.5 max-h-[220px] overflow-y-auto">
               <BranchSection
                 title={t("git.localBranches")}
                 branches={branches?.local ?? []}
@@ -475,7 +477,7 @@ export function GitPanel() {
               {!branchesLoading &&
               (branches?.local.length ?? 0) === 0 &&
               (branches?.remote.length ?? 0) === 0 ? (
-                <div className="px-1 py-2 text-[8.5px] text-[var(--faint)]">
+                <div className="px-1 py-2 text-[11px] text-[var(--faint)]">
                   {t("git.noBranches")}
                 </div>
               ) : null}
@@ -484,7 +486,7 @@ export function GitPanel() {
               <div className="label">{t("git.newBranch")}</div>
               <div className="flex gap-1.5">
                 <input
-                  className="field h-7 min-w-0 flex-1 font-mono-ui text-[9px]"
+                  className="field h-8 min-w-0 flex-1 font-mono-ui text-[11.5px]"
                   value={newBranch}
                   onChange={(event) => setNewBranch(event.target.value)}
                   onKeyDown={(event) => {
@@ -496,38 +498,40 @@ export function GitPanel() {
                   placeholder={t("git.newBranchPlaceholder")}
                 />
                 <button
-                  className="btn btn-primary h-7 shrink-0 text-[8.5px]"
+                  className="btn btn-primary h-8 shrink-0 text-[11px]"
                   onClick={() => void createBranch()}
                   disabled={!branchValid || busy}
                 >
-                  <Plus size={9} />
+                  <Plus size={11} />
                   {t("git.createBranch")}
                 </button>
               </div>
               {newBranch.trim() && !branchValid ? (
-                <div className="mt-1 text-[8px] text-[var(--danger)]">{t("git.branchInvalid")}</div>
+                <div className="mt-1 text-[11px] text-[var(--danger)]">
+                  {t("git.branchInvalid")}
+                </div>
               ) : null}
             </div>
           </div>
         ) : null}
       </div>
 
-      <div className="flex shrink-0 items-center gap-1 border-b border-[var(--border)] px-1.5 py-1">
+      <div className="flex shrink-0 items-center gap-1 border-b border-[var(--border)] px-2">
         <button
           className={`tab ${mode === "changes" ? "active" : ""}`}
           onClick={() => setMode("changes")}
         >
-          <GitCommitHorizontal size={11} />
+          <GitCommitHorizontal size={12} />
           {t("git.changes")}
           {staged > 0 ? (
-            <span className="font-mono-ui text-[8px] text-[var(--faint)]">{staged}</span>
+            <span className="font-mono-ui text-[11px] text-[var(--faint)]">{staged}</span>
           ) : null}
         </button>
         <button
           className={`tab ${mode === "history" ? "active" : ""}`}
           onClick={() => setMode("history")}
         >
-          <History size={11} />
+          <History size={12} />
           {t("git.history")}
         </button>
         <div className="ml-auto flex items-center gap-0.5">
@@ -538,7 +542,7 @@ export function GitPanel() {
             title={t("git.fetch")}
             aria-label={t("git.fetch")}
           >
-            <RefreshCw size={10} className={action === t("git.fetch") ? "animate-spin" : ""} />
+            <RefreshCw size={11} className={action === t("git.fetch") ? "animate-spin" : ""} />
           </button>
           <button
             className="icon-btn h-6 w-6"
@@ -547,7 +551,7 @@ export function GitPanel() {
             title={t("git.pull")}
             aria-label={t("git.pull")}
           >
-            <ArrowDownToLine size={10} />
+            <ArrowDownToLine size={11} />
           </button>
           <button
             className="icon-btn h-6 w-6"
@@ -556,36 +560,36 @@ export function GitPanel() {
             title={t("git.push")}
             aria-label={t("git.push")}
           >
-            <ArrowUpFromLine size={10} />
+            <ArrowUpFromLine size={11} />
           </button>
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-2">
+      <div className="min-h-0 flex-1 overflow-y-auto p-2.5">
         {error ? (
-          <div className="mb-2 flex items-start gap-1.5 rounded-lg border border-rose-400/20 bg-rose-400/[0.05] px-2 py-1.5 text-[8.5px] text-[var(--muted)]">
-            <CircleAlert size={10} className="mt-0.5 shrink-0 text-[var(--danger)]" />
+          <div className="mb-2 flex items-start gap-2 rounded-lg border border-[var(--danger)]/25 bg-[var(--danger)]/[0.06] px-2.5 py-2 text-[11.5px] text-[var(--muted)]">
+            <CircleAlert size={12} className="mt-0.5 shrink-0 text-[var(--danger)]" />
             <span className="min-w-0 flex-1 break-words">{error}</span>
           </div>
         ) : null}
 
         {loading && !status ? (
-          <div className="flex items-center justify-center gap-2 py-8 text-[9px] text-[var(--faint)]">
-            <Spinner size={12} /> {t("git.loading")}
+          <div className="flex items-center justify-center gap-2 py-8 text-[11.5px] text-[var(--faint)]">
+            <Spinner size={13} /> {t("git.loading")}
           </div>
         ) : !status ? (
-          <div className="px-2 py-8 text-center text-[9px] text-[var(--faint)]">
+          <div className="px-2 py-8 text-center text-[11.5px] text-[var(--faint)]">
             {app?.project ? t("git.loading") : t("chat.placeholder.none")}
           </div>
         ) : !status.isRepo ? (
-          <div className="rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] px-3 py-3 text-center">
-            <CircleAlert size={15} className="mx-auto text-[var(--warning)]" />
-            <div className="mt-1.5 text-[10px] font-semibold">{t("git.notRepo")}</div>
-            <div className="mt-1 text-[8.5px] leading-relaxed text-[var(--faint)]">
+          <div className="inner-panel px-3 py-4 text-center">
+            <CircleAlert size={16} className="mx-auto text-[var(--warning)]" />
+            <div className="mt-2 text-[12px] font-semibold">{t("git.notRepo")}</div>
+            <div className="mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
               {t("git.notRepoHint")}
             </div>
             {status.message ? (
-              <div className="mt-1.5 font-mono-ui text-[7.5px] break-words text-[var(--faint)]">
+              <div className="mt-1.5 font-mono-ui text-[11px] break-words text-[var(--faint)]">
                 {status.message}
               </div>
             ) : null}
@@ -595,17 +599,17 @@ export function GitPanel() {
         ) : (
           <>
             {status.conflicted.length > 0 ? (
-              <div className="mb-2 flex items-center gap-1.5 rounded-lg border border-rose-400/25 bg-rose-400/[0.06] px-2 py-1.5 text-[8.5px] text-[var(--danger)]">
-                <CircleAlert size={10} />
+              <div className="mb-2 flex items-center gap-1.5 rounded-lg border border-[var(--danger)]/30 bg-[var(--danger)]/[0.06] px-2.5 py-2 text-[11.5px] text-[var(--danger)]">
+                <CircleAlert size={12} />
                 {t("git.conflicted")}: {status.conflicted.length}
               </div>
             ) : null}
 
             {status.clean ? (
-              <div className="rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] px-3 py-4 text-center">
-                <Check size={15} className="mx-auto text-[var(--success)]" />
-                <div className="mt-1.5 text-[10px] font-semibold">{t("git.clean")}</div>
-                <div className="mt-1 text-[8.5px] text-[var(--faint)]">{t("git.cleanHint")}</div>
+              <div className="inner-panel px-3 py-4 text-center">
+                <Check size={16} className="mx-auto text-[var(--success)]" />
+                <div className="mt-2 text-[12px] font-semibold">{t("git.clean")}</div>
+                <div className="mt-1 text-[11px] text-[var(--faint)]">{t("git.cleanHint")}</div>
               </div>
             ) : (
               <>
@@ -648,29 +652,29 @@ export function GitPanel() {
               </>
             )}
 
-            <div className="mt-2 border-t border-[var(--border)] pt-2">
+            <div className="mt-3 border-t border-[var(--border)] pt-3">
               <div className="label">{t("git.commitMessage")}</div>
               <textarea
-                className="field min-h-[62px] resize-none text-[9.5px]"
+                className="field min-h-[68px] resize-none text-[12px]"
                 value={message}
                 onChange={(event) => setMessage(event.target.value)}
                 placeholder={t("git.commitPlaceholder")}
               />
-              <div className="mt-1.5 flex items-center gap-1.5">
-                <span className="min-w-0 flex-1 truncate text-[8px] text-[var(--faint)]">
+              <div className="mt-2 flex items-center gap-2">
+                <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--faint)]">
                   {status.upstream
                     ? t("git.upstream", { name: status.upstream })
                     : t("git.noUpstream")}
                 </span>
                 <button
-                  className="btn btn-primary h-7 text-[9px]"
+                  className="btn btn-primary h-8 text-[11.5px]"
                   onClick={() => void commit()}
                   disabled={busy || staged === 0 || !message.trim()}
                 >
                   {action === t("git.commit") ? (
-                    <Spinner size={9} />
+                    <Spinner size={11} />
                   ) : (
-                    <GitCommitHorizontal size={9} />
+                    <GitCommitHorizontal size={12} />
                   )}
                   {t("git.commit")}
                 </button>
@@ -681,8 +685,8 @@ export function GitPanel() {
       </div>
 
       {busy ? (
-        <div className="flex shrink-0 items-center gap-1.5 border-t border-[var(--border)] px-2 py-1 text-[8px] text-[var(--faint)]">
-          <Spinner size={9} /> {t("git.working")} {action}
+        <div className="flex shrink-0 items-center gap-1.5 border-t border-[var(--border)] px-3 py-1.5 text-[11px] text-[var(--faint)]">
+          <Spinner size={10} /> {t("git.working")} {action}
         </div>
       ) : null}
     </div>

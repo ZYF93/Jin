@@ -96,31 +96,19 @@ describe("Marketplace metadata", () => {
     expect(platformKey("linux", "x64")).toBe("linux-x64");
     expect(
       pickVersion(
-        [
-          { version: "universal" },
-          { version: "linux", targetPlatform: "linux-x64" },
-        ],
+        [{ version: "universal" }, { version: "linux", targetPlatform: "linux-x64" }],
         "linux-x64",
       )?.version,
     ).toBe("linux");
+    expect(pickVersion([{ version: "universal" }], "darwin-arm64")?.version).toBe("universal");
     expect(
-      pickVersion([{ version: "universal" }], "darwin-arm64")?.version,
-    ).toBe("universal");
-    expect(
-      pickVersion(
-        [{ version: "other", targetPlatform: "win32-x64" }],
-        "linux-x64",
-      )?.version,
+      pickVersion([{ version: "other", targetPlatform: "win32-x64" }], "linux-x64")?.version,
     ).toBe("other");
     expect(pickVersion([], "linux-x64")).toBeNull();
   });
 
   it("maps gallery rows to the renderer shape", () => {
-    const extension = marketplaceExtension(
-      galleryExtension(),
-      undefined,
-      "linux-x64",
-    );
+    const extension = marketplaceExtension(galleryExtension(), undefined, "linux-x64");
 
     expect(extension).toEqual(
       expect.objectContaining({
@@ -141,11 +129,7 @@ describe("Marketplace metadata", () => {
   });
 
   it("marks installed extensions and reports their registered entry", () => {
-    const extension = marketplaceExtension(
-      galleryExtension(),
-      installedRecord(),
-      "linux-x64",
-    );
+    const extension = marketplaceExtension(galleryExtension(), installedRecord(), "linux-x64");
 
     expect(extension?.installed).toBe(true);
     expect(extension?.installedVersion).toBe("1.0.0");
@@ -184,9 +168,7 @@ describe("detectStandaloneServer", () => {
     mkdirSync(join(root, "dist"), { recursive: true });
     writeFileSync(join(root, "dist", "server.js"), "// bundle", "utf8");
 
-    expect(
-      detectStandaloneServer(root, {}, "ms-pyright.pyright"),
-    ).toEqual({
+    expect(detectStandaloneServer(root, {}, "ms-pyright.pyright")).toEqual({
       entry: "dist/server.js",
       kind: "node",
       args: ["--stdio"],
@@ -197,9 +179,9 @@ describe("detectStandaloneServer", () => {
 
   it("refuses license-gated servers without downloading the VSIX", async () => {
     const marketplace = new LspMarketplace(tempRoot());
-    await expect(
-      marketplace.install("ms-python.vscode-pylance"),
-    ).rejects.toBeInstanceOf(LicenseGatedServerError);
+    await expect(marketplace.install("ms-python.vscode-pylance")).rejects.toBeInstanceOf(
+      LicenseGatedServerError,
+    );
   });
 
   it("finds a server binary from contributed languages", () => {
@@ -237,9 +219,7 @@ describe("detectStandaloneServer", () => {
         {
           main: "./dist/extension.js",
           contributes: {
-            languages: [
-              { id: "python", aliases: ["Python"], extensions: [".py"] },
-            ],
+            languages: [{ id: "python", aliases: ["Python"], extensions: [".py"] }],
           },
         },
         "publisher.ordinary-extension",

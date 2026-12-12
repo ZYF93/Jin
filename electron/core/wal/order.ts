@@ -75,9 +75,7 @@ export function orderRecords(input: readonly WalRecord[]): OrderedRecords {
         const child = byId.get(childId);
         if (child) {
           queue.push(child);
-          queue.sort(
-            (a, b) => safeCompareHlc(a.hlc, b.hlc) || (a.id < b.id ? -1 : 1),
-          );
+          queue.sort((a, b) => safeCompareHlc(a.hlc, b.hlc) || (a.id < b.id ? -1 : 1));
         }
       }
     }

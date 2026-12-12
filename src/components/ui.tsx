@@ -15,46 +15,90 @@ export function BrandMark({ size = 28 }: { size?: number }) {
       role="img"
       className="shrink-0"
     >
-      <rect width="64" height="64" rx="15" fill="var(--panel-solid)" />
+      <rect width="64" height="64" rx="14" fill="var(--panel-strong)" />
       <rect
         x="0.75"
         y="0.75"
         width="62.5"
         height="62.5"
-        rx="14.25"
+        rx="13.25"
         stroke="var(--border-strong)"
         strokeWidth="1.5"
       />
       <path
         d="M32 7L54 20V44L32 57L10 44V20L32 7Z"
-        stroke="#6BCFE0"
+        stroke="#34A398"
         strokeWidth="2.4"
         strokeLinejoin="round"
-        opacity=".68"
+        opacity=".82"
       />
       <path
         d="M32 30V16M28 35L17 42M36 35L47 42"
-        stroke="#83E5F4"
+        stroke="#34A398"
         strokeWidth="2.2"
         strokeLinecap="round"
       />
       <path
         d="M32 24L39 28V36L32 40L25 36V28L32 24Z"
-        fill="#17283D"
-        stroke="#D8F7FB"
+        fill="var(--panel)"
+        stroke="var(--text)"
         strokeWidth="1.2"
         strokeLinejoin="round"
       />
-      <circle cx="32" cy="32" r="3.1" fill="#FFD878" />
-      <circle cx="32" cy="15" r="2.3" fill="var(--panel-solid)" stroke="#9CEBF4" strokeWidth="1.2" />
-      <circle cx="16" cy="43" r="2.3" fill="var(--panel-solid)" stroke="#9CEBF4" strokeWidth="1.2" />
-      <circle cx="48" cy="43" r="2.3" fill="var(--panel-solid)" stroke="#C1B0FF" strokeWidth="1.2" />
+      <circle cx="32" cy="32" r="3.1" fill="#D99B38" />
+      <circle
+        cx="32"
+        cy="15"
+        r="2.3"
+        fill="var(--panel-strong)"
+        stroke="#34A398"
+        strokeWidth="1.3"
+      />
+      <circle
+        cx="16"
+        cy="43"
+        r="2.3"
+        fill="var(--panel-strong)"
+        stroke="#34A398"
+        strokeWidth="1.3"
+      />
+      <circle
+        cx="48"
+        cy="43"
+        r="2.3"
+        fill="var(--panel-strong)"
+        stroke="#ECEEF2"
+        strokeWidth="1.3"
+      />
     </svg>
   );
 }
 
 export function Spinner({ size = 14, className }: { size?: number; className?: string }) {
   return <Loader2 size={size} className={clsx("spin", className)} />;
+}
+
+export function ToggleSwitch({
+  checked,
+  onToggle,
+  label,
+}: {
+  checked: boolean;
+  onToggle: (value: boolean) => void;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      className="toggle-switch"
+      onClick={() => onToggle(!checked)}
+    >
+      <span className="toggle-knob" />
+    </button>
+  );
 }
 
 export function StatusDot({
@@ -100,12 +144,7 @@ export function Modal({
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div
-        className={clsx("modal", className)}
-        role="dialog"
-        aria-modal="true"
-        aria-label={label}
-      >
+      <div className={clsx("modal", className)} role="dialog" aria-modal="true" aria-label={label}>
         {children}
       </div>
     </div>
@@ -127,16 +166,16 @@ export function ModalHeader({
 }) {
   const t = useT();
   return (
-    <div className="flex items-start gap-3 border-b border-[var(--border)] px-5 py-4">
+    <div className="flex items-start gap-3 border-b border-[var(--border)] bg-[var(--panel)] px-5 py-4">
       {icon ? (
         <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--accent-soft)] text-[var(--accent)]">
           {icon}
         </div>
       ) : null}
       <div className="min-w-0 flex-1">
-        <h2 className="text-[14px] font-bold tracking-tight">{title}</h2>
+        <h2 className="text-[15px] font-semibold tracking-tight">{title}</h2>
         {subtitle ? (
-          <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--muted)]">{subtitle}</p>
+          <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--muted)]">{subtitle}</p>
         ) : null}
       </div>
       {children}
@@ -147,13 +186,7 @@ export function ModalHeader({
   );
 }
 
-export function SectionLabel({
-  children,
-  className,
-}: {
-  children: ReactNode;
-  className?: string;
-}) {
+export function SectionLabel({ children, className }: { children: ReactNode; className?: string }) {
   return <div className={clsx("panel-title", className)}>{children}</div>;
 }
 
@@ -166,13 +199,7 @@ export function ToastStack() {
       {toasts.map((toast) => (
         <div key={toast.id} className={clsx("toast", toast.kind)}>
           <StatusDot
-            tone={
-              toast.kind === "error"
-                ? "danger"
-                : toast.kind === "success"
-                  ? "success"
-                  : "live"
-            }
+            tone={toast.kind === "error" ? "danger" : toast.kind === "success" ? "success" : "live"}
           />
           <div className="flex-1">{toast.message}</div>
           <button
@@ -191,11 +218,11 @@ export function ToastStack() {
 export function LoadingScreen({ message }: { message: string }) {
   return (
     <div className="flex h-full items-center justify-center">
-      <div className="glass flex items-center gap-3 rounded-2xl px-5 py-4">
-        <BrandMark size={28} />
+      <div className="inner-panel flex items-center gap-3.5 rounded-xl px-5 py-4">
+        <BrandMark size={30} />
         <div>
-          <div className="text-[12px] font-bold">Jin</div>
-          <div className="text-[10px] text-[var(--muted)]">{message}</div>
+          <div className="text-[13px] font-semibold tracking-tight">Jin</div>
+          <div className="text-[12px] text-[var(--muted)]">{message}</div>
         </div>
         <Spinner className="ml-2 text-[var(--accent)]" />
       </div>

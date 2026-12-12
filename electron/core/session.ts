@@ -719,7 +719,7 @@ export class ProjectSession {
         const conflictText =
           open.length > 0
             ? this.t("session.pulledConflicts", { count: open.length })
-            : this.t("session.pulledReplay");
+            : this.t("session.pulledNoConflicts");
         this.addMessage(
           "system",
           "scan",

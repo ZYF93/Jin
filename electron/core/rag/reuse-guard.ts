@@ -14,10 +14,7 @@ export interface ReuseGuardInput {
 function exportPatterns(path: string): RegExp[] {
   const lower = path.toLowerCase();
   if (lower.endsWith(".py")) {
-    return [
-      /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/gm,
-      /^\s*class\s+([A-Za-z_]\w*)/gm,
-    ];
+    return [/^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/gm, /^\s*class\s+([A-Za-z_]\w*)/gm];
   }
   if (lower.endsWith(".go")) {
     return [

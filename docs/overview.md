@@ -1,6 +1,6 @@
 # Overview: strengths, limits, and how Jin differs
 
-Jin is a desktop coding agent whose defining choice is **architecture-first**: before any code is written, it produces a reviewable *architecture change proposal* and waits for approval. This document states what that buys you, where it does not, and how that compares to Codex, OpenCode, and Claude Code.
+Jin is a desktop coding agent whose defining choice is **architecture-first**: before any code is written, it produces a reviewable _architecture change proposal_ and waits for approval. This document states what that buys you, where it does not, and how that compares to Codex, OpenCode, and Claude Code.
 
 ## The core workflow
 
@@ -18,7 +18,7 @@ auto test / typecheck / lint → failures are fed back for one self-repair pass
 architecture conformance check + a versioned WAL entry (with a Git checkpoint)
 ```
 
-Everything after the gate is bounded and verifiable; everything before it is *intent*, which is what you actually need to review.
+Everything after the gate is bounded and verifiable; everything before it is _intent_, which is what you actually need to review.
 
 ## What architecture-first buys you
 
@@ -32,28 +32,28 @@ Everything after the gate is bounded and verifiable; everything before it is *in
 
 Beyond the gate itself, Jin ships a full agent toolset comparable to Codex/OpenCode/Claude Code:
 
-| Capability | What it does |
-| --- | --- |
-| **AGENTS.md rules** | Project + global rule files injected into scan, planning, and every worker ([details](agents-md.md)) |
-| **Built-in tools** | grep, glob, todo list, view image, run checks — all wrapped by configurable hooks |
-| **MCP servers** | Connect Model Context Protocol servers; their tools appear alongside the built-ins |
-| **Web access** | Fetch pages and search the web for documentation lookups (SSRF-guarded) |
-| **Image input** | Paste or attach screenshots; vision models receive them in planning and implementation |
-| **Context compaction** | CJK-aware token accounting; auto mode trims locally first, LLM summary only as a fallback |
-| **Model protocols** | OpenAI Chat + Responses, Anthropic Messages, Gemini, Ollama — with images and tool calls mapped per protocol |
-| **LLM visibility** | Streaming thinking/tool-call status, expandable agent activity, JSONL logs in Settings |
-| **Undo** | Versioned WAL entries with Git checkpoints; per-message undo refills the composer |
+| Capability             | What it does                                                                                                 |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------ |
+| **AGENTS.md rules**    | Project + global rule files injected into scan, planning, and every worker ([details](agents-md.md))         |
+| **Built-in tools**     | grep, glob, todo list, view image, run checks — all wrapped by configurable hooks                            |
+| **MCP servers**        | Connect Model Context Protocol servers; their tools appear alongside the built-ins                           |
+| **Web access**         | Fetch pages and search the web for documentation lookups (SSRF-guarded)                                      |
+| **Image input**        | Paste or attach screenshots; vision models receive them in planning and implementation                       |
+| **Context compaction** | CJK-aware token accounting; auto mode trims locally first, LLM summary only as a fallback                    |
+| **Model protocols**    | OpenAI Chat + Responses, Anthropic Messages, Gemini, Ollama — with images and tool calls mapped per protocol |
+| **LLM visibility**     | Streaming thinking/tool-call status, expandable agent activity, JSONL logs in Settings                       |
+| **Undo**               | Versioned WAL entries with Git checkpoints; per-message undo refills the composer                            |
 
 ## How it compares
 
-| | Core idea | Strong at | Where Jin differs |
-| --- | --- | --- | --- |
-| **Codex** | Sandboxed execution + approval policy | Security sandboxing, network policy, stable patch application | Codex gates *tool execution*; Jin gates *intent* first, then constrains edits to the approved scope |
-| **OpenCode** | Broad providers, full toolset, session management | Feature breadth: glob/grep/todo/webfetch/diagnostics, share/undo/compact | OpenCode gives the model more tools; Jin gives it *fewer, narrower* inputs and an intent gate up front |
-| **Claude Code** | Strong model + hooks/subagents | Long-context agentic work, extensibility | Same "write first" model; Jin adds the architecture gate and a built-in verify+repair loop |
-| **Jin** | **Architecture gate first** | Reviewable change, bounded edits, self-repair, versioned undo | Acceptance moved up to the intent layer |
+|                 | Core idea                                         | Strong at                                                                | Where Jin differs                                                                                      |
+| --------------- | ------------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| **Codex**       | Sandboxed execution + approval policy             | Security sandboxing, network policy, stable patch application            | Codex gates _tool execution_; Jin gates _intent_ first, then constrains edits to the approved scope    |
+| **OpenCode**    | Broad providers, full toolset, session management | Feature breadth: glob/grep/todo/webfetch/diagnostics, share/undo/compact | OpenCode gives the model more tools; Jin gives it _fewer, narrower_ inputs and an intent gate up front |
+| **Claude Code** | Strong model + hooks/subagents                    | Long-context agentic work, extensibility                                 | Same "write first" model; Jin adds the architecture gate and a built-in verify+repair loop             |
+| **Jin**         | **Architecture gate first**                       | Reviewable change, bounded edits, self-repair, versioned undo            | Acceptance moved up to the intent layer                                                                |
 
-The short version: Codex/OpenCode/Claude Code answer *"can it do the work?"*; Jin answers *"can I trust it on real production code?"* by moving acceptance before the work.
+The short version: Codex/OpenCode/Claude Code answer _"can it do the work?"_; Jin answers _"can I trust it on real production code?"_ by moving acceptance before the work.
 
 ## Where Jin does not fit
 

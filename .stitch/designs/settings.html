@@ -1,0 +1,550 @@
+<!doctype html>
+
+<html class="dark" lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta content="width=device-width, initial-scale=1.0" name="viewport" />
+    <title>Jin — Settings &amp; Provider Configuration</title>
+    <link href="https://fonts.googleapis.com" rel="preconnect" />
+    <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap"
+      rel="stylesheet"
+    />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap"
+      rel="stylesheet"
+    />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap"
+      rel="stylesheet"
+    />
+    <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+    <script id="tailwind-config">
+      tailwind.config = {
+        darkMode: "class",
+        theme: {
+          extend: {
+            colors: {
+              surface: "#121316",
+              "on-tertiary": "#452b00",
+              "surface-variant": "#343538",
+              "on-primary-fixed": "#00201d",
+              "tertiary-fixed": "#ffddb2",
+              "surface-dim": "#121316",
+              "on-surface-variant": "#bcc9c6",
+              "inverse-on-surface": "#303034",
+              "on-surface": "#e3e2e6",
+              primary: "#70d8cb",
+              "surface-tint": "#70d8cb",
+              "on-secondary": "#003823",
+              "on-secondary-container": "#00311e",
+              "surface-container-high": "#292a2d",
+              "error-container": "#93000a",
+              "primary-container": "#34a398",
+              "on-background": "#e3e2e6",
+              tertiary: "#fdba54",
+              "secondary-container": "#22a471",
+              "on-primary-fixed-variant": "#00504a",
+              "tertiary-container": "#c38826",
+              "inverse-surface": "#e3e2e6",
+              "surface-container": "#1f1f23",
+              "tertiary-fixed-dim": "#fdba54",
+              error: "#ffb4ab",
+              "surface-bright": "#38393c",
+              "on-tertiary-container": "#3f2700",
+              "secondary-fixed": "#83f9bf",
+              "on-primary-container": "#00322e",
+              background: "#121316",
+              "on-tertiary-fixed-variant": "#624000",
+              "on-primary": "#003733",
+              "on-error": "#690005",
+              "on-tertiary-fixed": "#291800",
+              "on-secondary-fixed-variant": "#005235",
+              "secondary-fixed-dim": "#66dca4",
+              outline: "#879391",
+              "on-secondary-fixed": "#002113",
+              "primary-fixed": "#8df4e8",
+              "on-error-container": "#ffdad6",
+              "surface-container-highest": "#343538",
+              "primary-fixed-dim": "#70d8cb",
+              "outline-variant": "#3d4947",
+              "inverse-primary": "#006a62",
+              secondary: "#66dca4",
+              "surface-container-low": "#1b1b1f",
+              "surface-container-lowest": "#0d0e11",
+            },
+            borderRadius: {
+              DEFAULT: "0.25rem",
+              lg: "0.5rem",
+              xl: "0.75rem",
+              full: "9999px",
+            },
+            spacing: {},
+            fontFamily: {
+              headline: ["Geist"],
+              display: ["Geist"],
+              body: ["Geist"],
+              label: ["JetBrains Mono"],
+            },
+            fontSize: {},
+          },
+        },
+      };
+    </script>
+    <style>
+      .material-symbols-outlined {
+        font-variation-settings:
+          "FILL" 0,
+          "wght" 400,
+          "GRAD" 0,
+          "opsz" 20;
+      }
+    </style>
+  </head>
+  <body
+    class="bg-surface-container-lowest text-on-surface font-body antialiased h-screen w-screen overflow-hidden select-none"
+  >
+    <!-- Background Jin Architecture Workbench (Dimmed Context) -->
+    <div class="h-full w-full flex flex-col">
+      <!-- TopNavBar -->
+      <header
+        class="bg-surface-container-low dark:bg-surface-container-low text-on-surface dark:text-on-surface border-b border-outline-variant dark:border-outline-variant flex items-center justify-between px-3 w-full h-11 shrink-0"
+      >
+        <div class="flex items-center gap-3">
+          <span
+            class="text-sm font-headline font-semibold tracking-tight text-on-surface dark:text-on-surface"
+            >Jin</span
+          >
+          <span class="text-outline-variant">/</span>
+          <span class="font-label text-xs text-on-surface-variant">jin-workbench</span>
+          <span
+            class="font-label text-xs px-2 py-0.5 rounded bg-surface-container text-on-surface-variant border border-outline-variant"
+            >main</span
+          >
+        </div>
+        <div class="flex items-center gap-2">
+          <button
+            class="px-2.5 py-1 rounded text-xs font-medium bg-tertiary-container/20 text-tertiary border border-tertiary/30 flex items-center gap-1.5"
+            type="button"
+          >
+            <span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+            Pending Approval
+          </button>
+          <button
+            aria-label="terminal"
+            class="p-1.5 rounded text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150"
+            type="button"
+          >
+            <span class="material-symbols-outlined text-[18px] block">terminal</span>
+          </button>
+          <button
+            aria-label="notifications"
+            class="p-1.5 rounded text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150"
+            type="button"
+          >
+            <span class="material-symbols-outlined text-[18px] block">notifications</span>
+          </button>
+          <button
+            aria-label="settings"
+            class="p-1.5 rounded text-primary dark:text-primary bg-surface-container-high transition-colors duration-150"
+            type="button"
+          >
+            <span class="material-symbols-outlined text-[18px] block">settings</span>
+          </button>
+        </div>
+      </header>
+      <!-- Workbench Body -->
+      <div class="flex flex-1 overflow-hidden">
+        <!-- SideNavBar -->
+        <aside
+          class="bg-surface-container-low dark:bg-surface-container-low border-r border-outline-variant dark:border-outline-variant flex flex-col items-center justify-between py-2 w-11 h-full shrink-0"
+        >
+          <nav class="flex flex-col items-center gap-1 w-full">
+            <button
+              class="w-full py-2.5 flex items-center justify-center text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150"
+              title="Intents"
+              type="button"
+            >
+              <span class="material-symbols-outlined text-[20px]">account_tree</span>
+            </button>
+            <button
+              class="w-full py-2.5 flex items-center justify-center text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150"
+              title="Files"
+              type="button"
+            >
+              <span class="material-symbols-outlined text-[20px]">folder_open</span>
+            </button>
+            <button
+              class="w-full py-2.5 flex items-center justify-center text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150"
+              title="Git"
+              type="button"
+            >
+              <span class="material-symbols-outlined text-[20px]">commit</span>
+            </button>
+            <button
+              class="w-full py-2.5 flex items-center justify-center text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150"
+              title="Tools &amp; MCP"
+              type="button"
+            >
+              <span class="material-symbols-outlined text-[20px]">build</span>
+            </button>
+          </nav>
+          <div class="flex flex-col items-center w-full">
+            <button
+              class="w-full py-2.5 flex items-center justify-center text-primary dark:text-primary border-l-2 border-primary dark:border-primary hover:bg-surface-container-high dark:hover:bg-surface-container-high transition-colors duration-150"
+              title="Settings"
+              type="button"
+            >
+              <span class="material-symbols-outlined text-[20px]">settings</span>
+            </button>
+          </div>
+        </aside>
+        <!-- Background Architecture Canvas (Subtle structural nodes) -->
+        <main class="flex-1 bg-surface-container-lowest p-8 grid grid-cols-3 gap-6 opacity-40">
+          <div class="bg-surface-container-low border border-outline-variant rounded-xl p-4 h-44">
+            <div class="text-xs font-label text-on-surface-variant mb-2">L0 / Core Engine</div>
+            <div class="text-sm font-medium text-on-surface">Intent Graph Planner</div>
+          </div>
+          <div class="bg-surface-container-low border border-outline-variant rounded-xl p-4 h-44">
+            <div class="text-xs font-label text-on-surface-variant mb-2">L1 / Provider</div>
+            <div class="text-sm font-medium text-on-surface">Anthropic Adapter</div>
+          </div>
+          <div class="bg-surface-container-low border border-outline-variant rounded-xl p-4 h-44">
+            <div class="text-xs font-label text-on-surface-variant mb-2">L1 / Execution</div>
+            <div class="text-sm font-medium text-on-surface">MCP Tool Sandbox</div>
+          </div>
+        </main>
+      </div>
+    </div>
+    <!-- Dimmed Backdrop & Centered Modal Dialog -->
+    <div
+      class="fixed inset-0 bg-surface-container-lowest/75 backdrop-blur-[2px] flex items-center justify-center p-6 z-40"
+    >
+      <div
+        aria-labelledby="settings-modal-title"
+        aria-modal="true"
+        class="w-[920px] max-w-full max-h-[820px] bg-surface-container-low border border-outline-variant rounded-xl flex flex-col overflow-hidden"
+        role="dialog"
+      >
+        <!-- Modal Header -->
+        <div
+          class="px-6 py-4 border-b border-outline-variant flex items-start justify-between shrink-0"
+        >
+          <div>
+            <h1
+              class="text-base font-headline font-semibold tracking-tight text-on-surface"
+              id="settings-modal-title"
+            >
+              Settings
+            </h1>
+            <p class="text-xs text-on-surface-variant mt-0.5">
+              Workspace preferences, LLM providers, AGENTS.md rules, and MCP tools
+            </p>
+          </div>
+          <button
+            aria-label="Close settings"
+            class="p-1.5 rounded-lg text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors duration-150"
+            type="button"
+          >
+            <span class="material-symbols-outlined text-[20px] block">close</span>
+          </button>
+        </div>
+        <!-- Two-Column Modal Body -->
+        <div class="flex flex-1 min-h-0 overflow-hidden">
+          <!-- Left Sidebar Navigation (210px width) -->
+          <aside
+            class="w-[210px] shrink-0 border-r border-outline-variant bg-surface-container-lowest/40 p-3 flex flex-col justify-between"
+          >
+            <nav class="space-y-1" id="settings-nav">
+              <button
+                class="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 text-left"
+                data-tab="general"
+                type="button"
+              >
+                <span class="material-symbols-outlined text-[18px]">tune</span>
+                <span>General</span>
+              </button>
+              <button
+                class="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs bg-primary-container/15 text-primary border-l-2 border-primary font-medium transition-colors duration-150 text-left"
+                data-tab="provider"
+                type="button"
+              >
+                <span class="material-symbols-outlined text-[18px]">dns</span>
+                <span>Provider</span>
+              </button>
+              <button
+                class="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 text-left"
+                data-tab="team"
+                type="button"
+              >
+                <span class="material-symbols-outlined text-[18px]">group</span>
+                <span>Team &amp; AGENTS.md</span>
+              </button>
+              <button
+                class="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 text-left"
+                data-tab="tools"
+                type="button"
+              >
+                <span class="material-symbols-outlined text-[18px]">build</span>
+                <span>Tools &amp; MCP</span>
+              </button>
+            </nav>
+            <div class="border-t border-outline-variant pt-3 mt-3 px-2">
+              <div class="flex items-center gap-2">
+                <span class="w-2 h-2 rounded-full bg-secondary shrink-0"></span>
+                <span class="font-label text-[11px] text-on-surface-variant truncate"
+                  >claude-sonnet-4 · Connected</span
+                >
+              </div>
+            </div>
+          </aside>
+          <!-- Right Settings Form Area (Scrollable) -->
+          <div class="flex-1 overflow-y-auto p-6 space-y-6">
+            <!-- Provider Protocol Section -->
+            <section class="space-y-2.5">
+              <label class="block text-xs font-medium text-on-surface">Provider Protocol</label>
+              <div
+                aria-label="Provider Protocol"
+                class="inline-flex p-1 rounded-lg bg-surface-container-lowest border border-outline-variant gap-1"
+                role="radiogroup"
+              >
+                <button
+                  class="protocol-btn px-3 py-1.5 rounded-md text-xs text-on-surface-variant hover:text-on-surface transition-colors duration-150"
+                  data-protocol="OpenAI"
+                  type="button"
+                >
+                  OpenAI
+                </button>
+                <button
+                  class="protocol-btn px-3 py-1.5 rounded-md text-xs text-on-surface-variant hover:text-on-surface transition-colors duration-150"
+                  data-protocol="Responses"
+                  type="button"
+                >
+                  Responses
+                </button>
+                <button
+                  class="protocol-btn px-3 py-1.5 rounded-md text-xs bg-surface-container-high text-on-surface border border-outline-variant font-medium transition-colors duration-150"
+                  data-protocol="Anthropic"
+                  type="button"
+                >
+                  Anthropic
+                </button>
+                <button
+                  class="protocol-btn px-3 py-1.5 rounded-md text-xs text-on-surface-variant hover:text-on-surface transition-colors duration-150"
+                  data-protocol="Gemini"
+                  type="button"
+                >
+                  Gemini
+                </button>
+                <button
+                  class="protocol-btn px-3 py-1.5 rounded-md text-xs text-on-surface-variant hover:text-on-surface transition-colors duration-150"
+                  data-protocol="Ollama"
+                  type="button"
+                >
+                  Ollama
+                </button>
+              </div>
+            </section>
+            <!-- Endpoint & Authentication -->
+            <section class="grid grid-cols-2 gap-4">
+              <div class="space-y-1.5">
+                <label class="block text-xs font-medium text-on-surface" for="api-base-url"
+                  >API Base URL</label
+                >
+                <input
+                  class="w-full px-3 py-2 rounded-lg bg-surface-container-lowest border border-outline-variant text-xs font-label text-on-surface focus:outline-none focus:border-primary-container transition-colors duration-150"
+                  id="api-base-url"
+                  type="url"
+                  value="https://api.anthropic.com/v1"
+                />
+              </div>
+              <div class="space-y-1.5">
+                <div class="flex items-center justify-between">
+                  <label class="block text-xs font-medium text-on-surface" for="api-key"
+                    >API Key</label
+                  >
+                  <span
+                    class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium bg-secondary-container/15 text-secondary"
+                  >
+                    <span class="material-symbols-outlined text-[13px]">lock</span>
+                    Stored securely
+                  </span>
+                </div>
+                <input
+                  class="w-full px-3 py-2 rounded-lg bg-surface-container-lowest border border-outline-variant text-xs font-label text-on-surface focus:outline-none focus:border-primary-container transition-colors duration-150"
+                  id="api-key"
+                  type="password"
+                  value="sk-ant-api03-••••••••••••••••••••"
+                />
+              </div>
+            </section>
+            <!-- Model Selection & Discovery -->
+            <section class="space-y-3">
+              <div class="space-y-1.5">
+                <label class="block text-xs font-medium text-on-surface" for="model-select"
+                  >Model</label
+                >
+                <div class="flex items-center gap-2.5">
+                  <div class="relative flex-1">
+                    <select
+                      class="w-full appearance-none px-3 py-2 pr-8 rounded-lg bg-surface-container-lowest border border-outline-variant text-xs font-label text-on-surface focus:outline-none focus:border-primary-container transition-colors duration-150"
+                      id="model-select"
+                    >
+                      <option selected="" value="claude-sonnet-4">claude-sonnet-4</option>
+                      <option value="claude-opus-4">claude-opus-4</option>
+                      <option value="claude-haiku-3.5">claude-haiku-3.5</option>
+                    </select>
+                    <span
+                      class="material-symbols-outlined text-[18px] text-on-surface-variant pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2"
+                      >expand_more</span
+                    >
+                  </div>
+                  <button
+                    class="px-3 py-2 rounded-lg bg-surface-container-high border border-outline-variant text-xs font-medium text-on-surface hover:bg-surface-bright transition-colors duration-150 flex items-center gap-1.5 shrink-0"
+                    type="button"
+                  >
+                    <span class="material-symbols-outlined text-[16px]">refresh</span>
+                    Refresh Models
+                  </button>
+                </div>
+              </div>
+              <!-- 3-Column Parameter Strip -->
+              <div class="grid grid-cols-3 gap-3">
+                <div
+                  class="px-3 py-2.5 rounded-lg bg-surface-container border border-outline-variant"
+                >
+                  <div class="text-[11px] text-on-surface-variant">Context Window</div>
+                  <div class="font-label text-xs font-medium text-on-surface mt-0.5">200,000</div>
+                </div>
+                <div
+                  class="px-3 py-2.5 rounded-lg bg-surface-container border border-outline-variant"
+                >
+                  <div class="text-[11px] text-on-surface-variant">Compaction Threshold</div>
+                  <div class="font-label text-xs font-medium text-on-surface mt-0.5">80%</div>
+                </div>
+                <div
+                  class="px-3 py-2.5 rounded-lg bg-surface-container border border-outline-variant"
+                >
+                  <div class="text-[11px] text-on-surface-variant">Reasoning Effort</div>
+                  <div class="font-label text-xs font-medium text-on-surface mt-0.5">Auto</div>
+                </div>
+              </div>
+            </section>
+            <!-- Agent Execution Controls -->
+            <section class="space-y-3 pt-2 border-t border-outline-variant">
+              <div class="text-xs font-medium text-on-surface">Agent Execution Controls</div>
+              <div class="flex items-center justify-between gap-4 py-2">
+                <div>
+                  <div class="text-[13px] font-medium text-on-surface">
+                    Semantic Architecture Scan
+                  </div>
+                  <div class="text-xs text-on-surface-variant mt-0.5">
+                    Refine L0/L1 intents and symbol facets after structural scan
+                  </div>
+                </div>
+                <button
+                  aria-checked="true"
+                  class="toggle-switch relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full bg-primary-container transition-colors duration-150 focus:outline-none"
+                  role="switch"
+                  type="button"
+                >
+                  <span
+                    class="translate-x-4 pointer-events-none inline-block h-4 w-4 transform rounded-full bg-on-primary-container transition duration-150 ease-in-out mt-0.5 ml-0.5"
+                  ></span>
+                </button>
+              </div>
+              <div class="flex items-center justify-between gap-4 py-2">
+                <div>
+                  <div class="text-[13px] font-medium text-on-surface">RTK Output Compression</div>
+                  <div class="text-xs text-on-surface-variant mt-0.5">
+                    Compact verbose tool logs before feeding context back to planner
+                  </div>
+                </div>
+                <button
+                  aria-checked="true"
+                  class="toggle-switch relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full bg-primary-container transition-colors duration-150 focus:outline-none"
+                  role="switch"
+                  type="button"
+                >
+                  <span
+                    class="translate-x-4 pointer-events-none inline-block h-4 w-4 transform rounded-full bg-on-primary-container transition duration-150 ease-in-out mt-0.5 ml-0.5"
+                  ></span>
+                </button>
+              </div>
+            </section>
+            <!-- Request & Telemetry Logs -->
+            <section class="pt-2 border-t border-outline-variant flex items-center justify-between">
+              <div class="text-xs text-on-surface-variant">
+                Inspect raw provider payloads and token telemetry
+              </div>
+              <button
+                class="px-3 py-1.5 rounded-lg bg-surface-container-high border border-outline-variant text-xs font-medium text-on-surface hover:bg-surface-bright transition-colors duration-150 flex items-center gap-1.5"
+                type="button"
+              >
+                <span class="material-symbols-outlined text-[16px]">description</span>
+                Open JSONL Request Logs
+              </button>
+            </section>
+          </div>
+        </div>
+        <!-- Modal Footer -->
+        <div
+          class="px-6 py-3.5 border-t border-outline-variant bg-surface-container-lowest/40 flex items-center justify-between shrink-0"
+        >
+          <span class="text-xs text-on-surface-variant"
+            >Changes saved per workspace and global profile</span
+          >
+          <div class="flex items-center gap-2.5">
+            <button
+              class="px-3.5 py-1.5 rounded-lg text-xs font-medium text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors duration-150"
+              type="button"
+            >
+              Cancel
+            </button>
+            <button
+              class="px-4 py-1.5 rounded-lg text-xs font-medium bg-primary-container text-on-primary-container hover:opacity-90 transition-opacity duration-150"
+              type="button"
+            >
+              Save Settings
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <script>
+      // Segmented protocol selector interaction
+      document.querySelectorAll(".protocol-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll(".protocol-btn").forEach((b) => {
+            b.className =
+              "protocol-btn px-3 py-1.5 rounded-md text-xs text-on-surface-variant hover:text-on-surface transition-colors duration-150";
+          });
+          btn.className =
+            "protocol-btn px-3 py-1.5 rounded-md text-xs bg-surface-container-high text-on-surface border border-outline-variant font-medium transition-colors duration-150";
+        });
+      });
+
+      // Toggle switches interaction
+      document.querySelectorAll(".toggle-switch").forEach((toggle) => {
+        toggle.addEventListener("click", () => {
+          const isChecked = toggle.getAttribute("aria-checked") === "true";
+          const knob = toggle.querySelector("span");
+          if (isChecked) {
+            toggle.setAttribute("aria-checked", "false");
+            toggle.classList.remove("bg-primary-container");
+            toggle.classList.add("bg-surface-container-highest");
+            knob.classList.remove("translate-x-4", "bg-on-primary-container");
+            knob.classList.add("translate-x-0", "bg-on-surface-variant");
+          } else {
+            toggle.setAttribute("aria-checked", "true");
+            toggle.classList.remove("bg-surface-container-highest");
+            toggle.classList.add("bg-primary-container");
+            knob.classList.remove("translate-x-0", "bg-on-surface-variant");
+            knob.classList.add("translate-x-4", "bg-on-primary-container");
+          }
+        });
+      });
+    </script>
+  </body>
+</html>

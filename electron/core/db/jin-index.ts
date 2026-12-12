@@ -9,12 +9,7 @@ import type {
 import { foldWal } from "../wal/fold";
 import { loadWal } from "../wal/io";
 import { cachePath, walPath } from "../project/config";
-import {
-  materializeSnapshot,
-  openSqlite,
-  readIndexMeta,
-  type IndexMeta,
-} from "./schema";
+import { materializeSnapshot, openSqlite, readIndexMeta, type IndexMeta } from "./schema";
 
 const FATAL_CODES: ReadonlySet<WalConflictCode> = new Set<WalConflictCode>([
   "duplicate-id",
@@ -81,10 +76,7 @@ export class JinIndex {
     }
     const last = loaded.records[loaded.records.length - 1]?.id ?? null;
     const meta = this.meta();
-    if (
-      meta.recordCount === loaded.records.length &&
-      meta.lastRecordId === last
-    ) {
+    if (meta.recordCount === loaded.records.length && meta.lastRecordId === last) {
       return null;
     }
     return this.rebuild(loaded.records);

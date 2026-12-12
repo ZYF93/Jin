@@ -1,5 +1,11 @@
 import type { ArchDiff } from "../../shared/arch/diff";
-import type { ArchEdge, ArchNode, ArchSnapshot, Intent, VersionState } from "../../shared/ledger/types";
+import type {
+  ArchEdge,
+  ArchNode,
+  ArchSnapshot,
+  Intent,
+  VersionState,
+} from "../../shared/ledger/types";
 import type { GraphReplay } from "./graph";
 
 const STAMP = "2026-11-04T09:30:00.000Z";
@@ -36,12 +42,7 @@ function node(
   };
 }
 
-function edge(
-  id: string,
-  from: string,
-  to: string,
-  kind: ArchEdge["kind"],
-): ArchEdge {
+function edge(id: string, from: string, to: string, kind: ArchEdge["kind"]): ArchEdge {
   return { id, from, to, kind, metadata: {}, introducedIn: "demo-v1" };
 }
 
@@ -283,18 +284,8 @@ const reviewRender = node(
 );
 
 const baseEdges: Record<string, ArchEdge> = {
-  "demo:edge:grid-catalog": edge(
-    "demo:edge:grid-catalog",
-    productGrid.id,
-    useCatalog.id,
-    "uses",
-  ),
-  "demo:edge:grid-button": edge(
-    "demo:edge:grid-button",
-    productGrid.id,
-    button.id,
-    "renders",
-  ),
+  "demo:edge:grid-catalog": edge("demo:edge:grid-catalog", productGrid.id, useCatalog.id, "uses"),
+  "demo:edge:grid-button": edge("demo:edge:grid-button", productGrid.id, button.id, "renders"),
   "demo:edge:form-service": edge(
     "demo:edge:form-service",
     checkoutForm.id,
@@ -321,12 +312,7 @@ const baseEdges: Record<string, ArchEdge> = {
   ),
 };
 
-const reviewEdge = edge(
-  "demo:edge:reviews-button",
-  reviewList.id,
-  button.id,
-  "renders",
-);
+const reviewEdge = edge("demo:edge:reviews-button", reviewList.id, button.id, "renders");
 
 const baseNodes = [
   system,
@@ -347,10 +333,7 @@ const baseNodes = [
   cartTotal,
 ];
 
-function snapshot(
-  nodes: ArchNode[],
-  edges: Record<string, ArchEdge>,
-): ArchSnapshot {
+function snapshot(nodes: ArchNode[], edges: Record<string, ArchEdge>): ArchSnapshot {
   const demoIntentV1: Intent = {
     id: "intent:demo-v1",
     versionId: "demo-v1",

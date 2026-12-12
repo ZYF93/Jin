@@ -4,13 +4,13 @@ Jin 通过五种协议调用语言模型，全部在 **设置 → Provider** 里
 
 ## 支持的协议
 
-| 类型 | 端点 | 认证 | 说明 |
-| --- | --- | --- | --- |
-| **OpenAI 兼容** | `<base>/chat/completions` | `Authorization: Bearer` | 默认；适配多数 OpenAI 兼容网关与 Ollama |
-| **OpenAI Responses** | `<base>/responses` | `Authorization: Bearer` | 更新的 Responses API；推理强度映射到 `reasoning.effort` |
-| **Anthropic** | `<base>/v1/messages` | `x-api-key` + `anthropic-version` | base URL 可以带也可以不带末尾 `/v1` |
-| **Google Gemini** | `<base>/v1beta/models/<模型>:generateContent` | `x-goog-api-key` | 思考强度映射到 `thinkingConfig.thinkingBudget` |
-| **Ollama** | `<base>/chat/completions` | 无（或本地） | 本地 OpenAI 兼容服务 |
+| 类型                 | 端点                                          | 认证                              | 说明                                                    |
+| -------------------- | --------------------------------------------- | --------------------------------- | ------------------------------------------------------- |
+| **OpenAI 兼容**      | `<base>/chat/completions`                     | `Authorization: Bearer`           | 默认；适配多数 OpenAI 兼容网关与 Ollama                 |
+| **OpenAI Responses** | `<base>/responses`                            | `Authorization: Bearer`           | 更新的 Responses API；推理强度映射到 `reasoning.effort` |
+| **Anthropic**        | `<base>/v1/messages`                          | `x-api-key` + `anthropic-version` | base URL 可以带也可以不带末尾 `/v1`                     |
+| **Google Gemini**    | `<base>/v1beta/models/<模型>:generateContent` | `x-goog-api-key`                  | 思考强度映射到 `thinkingConfig.thinkingBudget`          |
+| **Ollama**           | `<base>/chat/completions`                     | 无（或本地）                      | 本地 OpenAI 兼容服务                                    |
 
 **实现引擎（Eko）** 说 OpenAI 协议，Jin 会自动把 Anthropic 和 Gemini 路由到它们各自的 OpenAI 兼容层，因此每种协议在规划与实现阶段都能用。
 

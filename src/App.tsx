@@ -44,25 +44,25 @@ function DemoWorkspace() {
         <div className="min-w-0">
           <div className="flex items-center gap-2 text-[12px] font-bold">
             {t("demo.title")}
-            <span className="chip chip-accent h-[18px] px-1.5 text-[8px]">
-              <Sparkles size={9} />
+            <span className="chip chip-accent px-1.5 text-[10px]">
+              <Sparkles size={10} />
               {t("graph.demoDiff")}
             </span>
           </div>
-          <div className="font-mono-ui truncate text-[9px] text-[var(--faint)]">
+          <div className="font-mono-ui truncate text-[11px] text-[var(--faint)]">
             {t("demo.subtitle")}
           </div>
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-2">
           <button
-            className="btn h-8 text-[10px]"
+            className="btn h-8 text-[11px]"
             disabled={Boolean(busy)}
             onClick={() => void openProject()}
           >
             <FolderOpen size={12} />
             {t("demo.openProject")}
           </button>
-          <button className="btn btn-primary h-8 text-[10px]" onClick={() => setDemoGraph(false)}>
+          <button className="btn btn-primary h-8 text-[11px]" onClick={() => setDemoGraph(false)}>
             <X size={12} />
             {t("demo.exit")}
           </button>
@@ -85,7 +85,7 @@ function StartupError({ message }: { message: string }) {
           <span className="text-[13px] font-bold">{t("startup.failed")}</span>
         </div>
         <p className="mt-2 text-[11px] leading-relaxed text-[var(--muted)]">{message}</p>
-        <p className="mt-2 text-[10px] leading-relaxed text-[var(--faint)]">{t("startup.hint")}</p>
+        <p className="mt-2 text-[11px] leading-relaxed text-[var(--faint)]">{t("startup.hint")}</p>
         <button className="btn mt-4" onClick={() => window.location.reload()}>
           <RotateCcw size={13} />
           {t("startup.reload")}
@@ -141,10 +141,10 @@ export default function App() {
         <LoadingScreen message={t("startup.openingLedger")} />
       ) : startupError ? (
         <StartupError message={startupError} />
-      ) : !app ? (
-        <LoadingScreen message={t("startup.readingState")} />
       ) : demoGraph ? (
         <DemoWorkspace />
+      ) : !app ? (
+        <LoadingScreen message={t("startup.readingState")} />
       ) : app.project ? (
         <Workspace />
       ) : (

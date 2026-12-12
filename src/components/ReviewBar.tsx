@@ -1,10 +1,4 @@
-import {
-  ArrowRight,
-  GitPullRequest,
-  ShieldAlert,
-  ShieldCheck,
-  X,
-} from "lucide-react";
+import { ArrowRight, ShieldCheck, X } from "lucide-react";
 import { useT } from "../lib/i18n";
 import { isReviewing, nextOrdinal, ordinalLabel } from "../lib/utils";
 import { useJin } from "../state/useJin";
@@ -20,40 +14,39 @@ export function ReviewBar() {
   if (!proposal || !isReviewing(proposal)) return null;
   const stale = proposal.status === "stale";
   const { added, removed, modified } = proposal.diff.summary;
+  const ordinal = ordinalLabel(nextOrdinal(snapshot));
 
   return (
     <div
-      className={`flex shrink-0 items-center gap-3 border-b px-3 py-2 ${
+      className={`flex shrink-0 items-center gap-3 border-b px-4 py-2.5 ${
         stale
-          ? "border-rose-400/20 bg-rose-400/[0.045]"
-          : "border-amber-300/15 bg-amber-300/[0.035]"
+          ? "border-[var(--danger)]/25 bg-[var(--danger)]/[0.06]"
+          : "border-[var(--warning)]/25 bg-[var(--warning)]/[0.05]"
       }`}
     >
-      <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--panel-soft)]">
-        {stale ? (
-          <ShieldAlert size={14} className="text-[var(--danger)]" />
-        ) : (
-          <GitPullRequest size={14} className="text-[var(--warning)]" />
-        )}
-      </div>
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2">
-          <span className="text-[11px] font-bold">
-            {stale ? t("reviewbar.staleTitle") : t("reviewbar.oneApproval")}
-          </span>
-          <span className="font-mono-ui text-[9px] text-[var(--faint)]">
-            {ordinalLabel(nextOrdinal(snapshot))}
-          </span>
-          <span className="hidden max-w-[420px] truncate text-[10px] text-[var(--muted)] md:inline">
-            {proposal.intent.title}
-          </span>
+        <div className="flex items-center gap-2.5">
+          <span
+            className={`h-2 w-2 shrink-0 rounded-full ${stale ? "bg-[var(--danger)]" : "bg-[var(--warning)]"}`}
+            aria-hidden="true"
+          />
+          <p className="min-w-0 truncate text-[12.5px] font-medium">
+            {stale
+              ? t("reviewbar.staleTitle")
+              : t("reviewbar.pendingText", {
+                  ordinal,
+                  added,
+                  updated: modified,
+                  removed,
+                })}
+          </p>
         </div>
-        <div className="mt-0.5 flex items-center gap-2 text-[8.5px] text-[var(--faint)]">
+        <div className="mt-1 flex items-center gap-2 font-mono-ui text-[11px] text-[var(--faint)]">
           <span className="text-[var(--success)]">+{added}</span>
           <span className="text-[var(--danger)]">−{removed}</span>
           <span className="text-[var(--warning)]">~{modified}</span>
           <span>·</span>
-          <span>
+          <span className="font-sans">
             {t("reviewbar.risks", {
               count: proposal.risks.length,
               display: proposal.risks.length,
@@ -62,7 +55,7 @@ export function ReviewBar() {
           {proposal.reusePlan ? (
             <>
               <span>·</span>
-              <span>
+              <span className="font-sans">
                 {t("reviewbar.reuse", {
                   count: proposal.reusePlan.candidates.length,
                   display: proposal.reusePlan.candidates.length,
@@ -73,27 +66,29 @@ export function ReviewBar() {
           {stale ? (
             <>
               <span>·</span>
-              <span className="text-[var(--danger)]">{t("reviewbar.staleNote")}</span>
+              <span className="font-sans text-[var(--danger)]">{t("reviewbar.staleNote")}</span>
             </>
           ) : null}
         </div>
       </div>
-      <button
-        className="btn h-7 px-2 text-[9px]"
-        disabled={Boolean(busy)}
-        onClick={() => void rejectProposal()}
-      >
-        <X size={11} />
-        {t("common.reject")}
-      </button>
-      <button
-        className="btn btn-primary h-7 px-2.5 text-[9px]"
-        onClick={() => setReviewOpen(true)}
-      >
-        <ShieldCheck size={11} />
-        {t("common.review")}
-        <ArrowRight size={11} />
-      </button>
+      <div className="flex shrink-0 items-center gap-2">
+        <button
+          className="btn h-8 px-3 text-[11.5px]"
+          disabled={Boolean(busy)}
+          onClick={() => void rejectProposal()}
+        >
+          <X size={12} />
+          {t("common.reject")}
+        </button>
+        <button
+          className="btn btn-primary h-8 px-3 text-[11.5px]"
+          onClick={() => setReviewOpen(true)}
+        >
+          <ShieldCheck size={12} />
+          {proposal.architectureOnly || stale ? t("common.approve") : t("review.approveImplement")}
+          <ArrowRight size={12} />
+        </button>
+      </div>
     </div>
   );
 }

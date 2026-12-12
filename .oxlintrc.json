@@ -1,11 +1,6 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": [
-    "oxc",
-    "typescript",
-    "unicorn",
-    "react"
-  ],
+  "plugins": ["oxc", "typescript", "unicorn", "react"],
   "categories": {
     "correctness": "warn"
   },
@@ -127,9 +122,7 @@
   },
   "overrides": [
     {
-      "files": [
-        null
-      ],
+      "files": [null],
       "rules": {
         "constructor-super": "off",
         "getter-return": "off",

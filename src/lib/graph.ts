@@ -14,6 +14,13 @@ export type ArchGraphNodeData = {
   /** Direct facet changes rolled up into an L1 card. */
   factChanges: { added: number; removed: number; modified: number };
   intentTitle: string | null;
+  /**
+   * The node's own approved intent statement (L0/L1), so the intent is a
+   * first-class part of the card rather than only living in the inspector.
+   */
+  intentStatement: string | null;
+  /** Facet intents beneath an L1 unit, shown when the L1 region is expanded. */
+  facetIntents: Array<{ facetId: string; name: string; statement: string }>;
   selected: boolean;
   expanded: boolean;
   expandable: boolean;
@@ -56,12 +63,12 @@ const LEAF_WIDTH: Record<"L0" | "L1", number> = {
 };
 
 const LEAF_HEIGHT: Record<"L0" | "L1", number> = {
-  L0: 84,
-  L1: 78,
+  L0: 124,
+  L1: 116,
 };
 
 /** L0 nodes with children are blocks: a solid header plus a dashed region. */
-const REGION_HEADER = 64;
+const REGION_HEADER = 88;
 const REGION_MIN_WIDTH = 258;
 const REGION_PAD_X = 16;
 const REGION_PAD_TOP = 10;
@@ -472,6 +479,23 @@ export function buildArchitectureGraph(
     const intent = node.intentId
       ? (target.intents[node.intentId] ?? base.intents[node.intentId])
       : undefined;
+    // The node's own approved intent statement, so the card carries the intent
+    // directly instead of hiding it behind the inspector.
+    const selfIntent = intent?.nodeIntents.find(
+      (item) => item.nodeId === node.id && item.facetId === undefined,
+    );
+    const intentStatement = selfIntent?.statement?.trim() || null;
+    // Facet intents beneath an L1 unit (methods/fields/properties).
+    const facetIntents: Array<{ facetId: string; name: string; statement: string }> =
+      node.level === "L1"
+        ? (intent?.nodeIntents ?? [])
+            .filter((item) => item.nodeId === node.id && item.facetId !== undefined)
+            .map((item) => ({
+              facetId: item.facetId as string,
+              name: target.nodes[item.facetId as string]?.name ?? item.facetId,
+              statement: item.statement,
+            }))
+        : [];
     const box = boxes.get(node.id);
     const parentId = parentById.get(node.id) ?? null;
     const factCount = node.level === "L1" ? (facts.get(node.id) ?? 0) : 0;
@@ -510,6 +534,8 @@ export function buildArchitectureGraph(
           modified: 0,
         },
         intentTitle: intent?.title ?? null,
+        intentStatement,
+        facetIntents,
         selected: selectedNodeId === node.id,
         expanded: Boolean(expandedL0[node.id]),
         expandable:

@@ -17,6 +17,17 @@ function project(config: Record<string, unknown>): string {
   return root;
 }
 
+function emptyUserRoot(): string {
+  const root = mkdtempSync(join(tmpdir(), "jin-mcp-user-"));
+  roots.push(root);
+  return root;
+}
+
+/** McpManager merges a user-level config; isolate tests from the host's real one. */
+function isolatedManager(root: string, userRoot = emptyUserRoot()): McpManager {
+  return new McpManager(root, userRoot);
+}
+
 afterEach(async () => {
   for (const server of servers.splice(0)) {
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -28,6 +39,7 @@ describe("McpManager", () => {
   it("lists and invokes a stdio tool with an audit trail", async () => {
     const root = mkdtempSync(join(tmpdir(), "jin-mcp-"));
     roots.push(root);
+    const userRoot = emptyUserRoot();
     mkdirSync(join(root, ".jin"), { recursive: true });
     writeFileSync(
       join(root, "mock-mcp.cjs"),
@@ -63,7 +75,7 @@ rl.on("line", (line) => {
       "utf8",
     );
 
-    const manager = new McpManager(root);
+    const manager = isolatedManager(root, userRoot);
     const listed = await manager.refresh();
     expect(listed).toEqual([
       expect.objectContaining({ name: "mock", status: "ready", tools: ["echo"] }),
@@ -114,7 +126,7 @@ rl.on("line", (line) => {
       },
     });
 
-    const manager = new McpManager(root);
+    const manager = isolatedManager(root);
     const listed = await manager.refresh();
     expect(listed[0]).toEqual(
       expect.objectContaining({ name: "remote", transport: "http", tools: ["remote_echo"] }),

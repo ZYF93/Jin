@@ -1,11 +1,4 @@
-const BLOCKED_ROOTS = new Set([
-  ".git",
-  ".jin",
-  "node_modules",
-  "dist",
-  "dist-electron",
-  "release",
-]);
+const BLOCKED_ROOTS = new Set([".git", ".jin", "node_modules", "dist", "dist-electron", "release"]);
 
 /**
  * Normalize a project-relative path and reject anything that could escape the

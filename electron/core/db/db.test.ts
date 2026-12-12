@@ -2,17 +2,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
-import type {
-  Actor,
-  ArchNodeDraft,
-  Intent,
-  WalRecord,
-} from "../../../shared/ledger/types";
-import {
-  diffHashForVersion,
-  emptySnapshot,
-  hashSnapshot,
-} from "../arch/snapshot";
+import type { Actor, ArchNodeDraft, Intent, WalRecord } from "../../../shared/ledger/types";
+import { diffHashForVersion, emptySnapshot, hashSnapshot } from "../arch/snapshot";
 import { ulid } from "../ids/ulid";
 import { walPath } from "../project/config";
 import { initProject } from "../project/init";
@@ -142,9 +133,9 @@ describe("JinIndex", () => {
         const folded = index.rebuildFromWal();
         expect(folded.snapshot.nodes[first.nodeId]?.name).toBe("ChatPanel");
 
-        const count = index.db
-          .prepare("SELECT COUNT(*) AS count FROM nodes")
-          .get() as unknown as { count: number };
+        const count = index.db.prepare("SELECT COUNT(*) AS count FROM nodes").get() as unknown as {
+          count: number;
+        };
         expect(count.count).toBe(1);
 
         const fts = index.db
@@ -216,6 +207,32 @@ describe("app database", () => {
       expect(getSetting(app, "missing")).toBeNull();
     } finally {
       closeAppDatabase(app);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("self-heals a closed handle by reopening from the stored path", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-app-db-"));
+    const app = openAppDatabase(join(root, "jin.db"));
+    setSetting(app, "theme", "dark");
+    try {
+      // Simulate the quit path closing the handle while a holder (e.g. the
+      // SettingsStore) still references the same AppDatabase object.
+      closeAppDatabase(app);
+      expect(() => app.db.prepare("SELECT 1").get()).toThrow();
+
+      // The next guarded operation must transparently reopen and keep working.
+      expect(getSetting(app, "theme")).toBe("dark");
+      setSetting(app, "theme", "light");
+      expect(getSetting(app, "theme")).toBe("light");
+      // The reopened handle is written back onto the shared object.
+      expect(app.db.prepare("SELECT 1").get()).toBeTruthy();
+    } finally {
+      try {
+        app.db.close();
+      } catch {
+        /* already closed */
+      }
       rmSync(root, { recursive: true, force: true });
     }
   });

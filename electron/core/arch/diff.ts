@@ -21,12 +21,7 @@ const NODE_FIELDS: ReadonlyArray<keyof ArchNode> = [
   "metadata",
 ];
 
-const EDGE_FIELDS: ReadonlyArray<keyof ArchEdge> = [
-  "from",
-  "to",
-  "kind",
-  "metadata",
-];
+const EDGE_FIELDS: ReadonlyArray<keyof ArchEdge> = ["from", "to", "kind", "metadata"];
 
 function changedFields<T extends Record<string, unknown>>(
   before: T,
@@ -38,10 +33,7 @@ function changedFields<T extends Record<string, unknown>>(
     .map(String);
 }
 
-function nodeChange(
-  before: ArchNode | null,
-  after: ArchNode | null,
-): NodeChange | null {
+function nodeChange(before: ArchNode | null, after: ArchNode | null): NodeChange | null {
   if (!before && !after) return null;
   if (!before && after) {
     return {
@@ -80,10 +72,7 @@ function nodeChange(
   };
 }
 
-function edgeChange(
-  before: ArchEdge | null,
-  after: ArchEdge | null,
-): EdgeChange | null {
+function edgeChange(before: ArchEdge | null, after: ArchEdge | null): EdgeChange | null {
   if (!before && !after) return null;
   if (!before && after) {
     return {
@@ -119,11 +108,7 @@ function edgeChange(
   };
 }
 
-function setColor(
-  colors: Map<string, ChangeKind>,
-  id: string,
-  change: ChangeKind,
-): void {
+function setColor(colors: Map<string, ChangeKind>, id: string, change: ChangeKind): void {
   const current = colors.get(id);
   if (!current) {
     colors.set(id, change);
@@ -152,18 +137,12 @@ function propagate(
  * `colors` additionally contains the ancestors and edge endpoints that should
  * be tinted in the architecture graph.
  */
-export function diffSnapshots(
-  before: ArchSnapshot,
-  after: ArchSnapshot,
-): ArchDiff {
+export function diffSnapshots(before: ArchSnapshot, after: ArchSnapshot): ArchDiff {
   const nodes: Record<string, NodeChange> = {};
   const edges: Record<string, EdgeChange> = {};
   const colors = new Map<string, ChangeKind>();
 
-  const nodeIds = new Set([
-    ...Object.keys(before.nodes),
-    ...Object.keys(after.nodes),
-  ]);
+  const nodeIds = new Set([...Object.keys(before.nodes), ...Object.keys(after.nodes)]);
   for (const id of nodeIds) {
     const change = nodeChange(before.nodes[id] ?? null, after.nodes[id] ?? null);
     if (!change) continue;
@@ -171,10 +150,7 @@ export function diffSnapshots(
     setColor(colors, id, change.change);
   }
 
-  const edgeIds = new Set([
-    ...Object.keys(before.edges),
-    ...Object.keys(after.edges),
-  ]);
+  const edgeIds = new Set([...Object.keys(before.edges), ...Object.keys(after.edges)]);
   for (const id of edgeIds) {
     const change = edgeChange(before.edges[id] ?? null, after.edges[id] ?? null);
     if (!change) continue;
@@ -226,10 +202,7 @@ export function diffSnapshots(
   };
 }
 
-function hasNode(
-  diff: ArchDiff,
-  predicate: (node: ArchNode) => boolean,
-): boolean {
+function hasNode(diff: ArchDiff, predicate: (node: ArchNode) => boolean): boolean {
   return Object.values(diff.nodes).some((change) => {
     if (change.change === "removed") return predicate(change.before as ArchNode);
     return predicate((change.after ?? change.before) as ArchNode);
@@ -255,16 +228,14 @@ export function riskHints(before: ArchSnapshot, _after: ArchSnapshot, diff: Arch
     });
   }
 
-  const systemChanged = hasNode(
-    diff,
-    (node) => node.level === "L0" && node.kind === "system",
-  );
+  const systemChanged = hasNode(diff, (node) => node.level === "L0" && node.kind === "system");
   if (systemChanged) {
     risks.push({
       id: "risk:system",
       level: "high",
       title: "System boundary changed",
-      detail: "The root system node is part of every dependency path. Review module ownership before approving.",
+      detail:
+        "The root system node is part of every dependency path. Review module ownership before approving.",
     });
   }
 
@@ -279,7 +250,8 @@ export function riskHints(before: ArchSnapshot, _after: ArchSnapshot, diff: Arch
       id: "risk:moves",
       level: "high",
       title: "An L1 owner changed",
-      detail: "A node is being moved to a different L0 module. This changes ownership, not just the file tree.",
+      detail:
+        "A node is being moved to a different L0 module. This changes ownership, not just the file tree.",
     });
   }
 

@@ -1,0 +1,984 @@
+<!doctype html>
+
+<html class="dark" lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta content="width=device-width, initial-scale=1.0" name="viewport" />
+    <title>Jin — Architecture-First Coding Workbench</title>
+    <link href="https://fonts.googleapis.com" rel="preconnect" />
+    <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap"
+      rel="stylesheet"
+    />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap"
+      rel="stylesheet"
+    />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap"
+      rel="stylesheet"
+    />
+    <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+    <script id="tailwind-config">
+      tailwind.config = {
+        darkMode: "class",
+        theme: {
+          extend: {
+            colors: {
+              "on-secondary-container": "#00311e",
+              "on-secondary-fixed-variant": "#005235",
+              "surface-bright": "#38393c",
+              secondary: "#66dca4",
+              "outline-variant": "#3d4947",
+              "secondary-fixed": "#83f9bf",
+              "surface-tint": "#70d8cb",
+              "inverse-surface": "#e3e2e6",
+              "tertiary-fixed-dim": "#fdba54",
+              "error-container": "#93000a",
+              "surface-dim": "#121316",
+              "primary-fixed": "#8df4e8",
+              "surface-container-low": "#1b1b1f",
+              "on-primary": "#003733",
+              "surface-container-lowest": "#0d0e11",
+              "on-primary-fixed-variant": "#00504a",
+              "secondary-container": "#22a471",
+              "on-primary-container": "#00322e",
+              "on-secondary-fixed": "#002113",
+              "surface-container": "#1f1f23",
+              surface: "#121316",
+              "inverse-primary": "#006a62",
+              "surface-variant": "#343538",
+              "tertiary-fixed": "#ffddb2",
+              "on-surface-variant": "#bcc9c6",
+              "inverse-on-surface": "#303034",
+              "on-primary-fixed": "#00201d",
+              error: "#ffb4ab",
+              "on-surface": "#e3e2e6",
+              "on-tertiary": "#452b00",
+              "primary-fixed-dim": "#70d8cb",
+              "on-tertiary-container": "#3f2700",
+              outline: "#879391",
+              "primary-container": "#34a398",
+              "surface-container-high": "#292a2d",
+              "surface-container-highest": "#343538",
+              primary: "#70d8cb",
+              "tertiary-container": "#c38826",
+              tertiary: "#fdba54",
+              background: "#121316",
+              "on-tertiary-fixed": "#291800",
+              "on-error": "#690005",
+              "on-tertiary-fixed-variant": "#624000",
+              "on-error-container": "#ffdad6",
+              "secondary-fixed-dim": "#66dca4",
+              "on-background": "#e3e2e6",
+              "on-secondary": "#003823",
+            },
+            borderRadius: {
+              DEFAULT: "0.25rem",
+              lg: "0.5rem",
+              xl: "0.75rem",
+              full: "9999px",
+            },
+            spacing: {},
+            fontFamily: {
+              headline: ["Geist"],
+              display: ["Geist"],
+              body: ["Geist"],
+              label: ["JetBrains Mono"],
+            },
+            fontSize: {},
+          },
+        },
+      };
+    </script>
+    <style>
+      .material-symbols-outlined {
+        font-variation-settings:
+          "FILL" 0,
+          "wght" 400,
+          "GRAD" 0,
+          "opsz" 20;
+        font-size: 18px;
+        line-height: 1;
+        user-select: none;
+      }
+      .dot-grid-canvas {
+        background-image: radial-gradient(rgba(135, 147, 145, 0.22) 1px, transparent 1px);
+        background-size: 20px 20px;
+      }
+      ::-webkit-scrollbar {
+        width: 6px;
+        height: 6px;
+      }
+      ::-webkit-scrollbar-track {
+        background: transparent;
+      }
+      ::-webkit-scrollbar-thumb {
+        background: #292a2d;
+        border-radius: 9999px;
+      }
+      ::-webkit-scrollbar-thumb:hover {
+        background: #3d4947;
+      }
+    </style>
+  </head>
+  <body
+    class="bg-background text-on-surface font-body antialiased h-screen w-screen overflow-hidden flex flex-col selection:bg-primary-container selection:text-on-primary-container"
+  >
+    <!-- 1. Top Navigation Bar (44px height) -->
+    <header
+      class="bg-surface-container-low dark:bg-surface-container-low font-body text-on-surface dark:text-on-surface docked full-width top h-11 flex items-center justify-between px-3 w-full shrink-0 z-30"
+    >
+      <!-- Left Cluster: Hexagonal Node Logo, Project Title "Jin", Git Branch Badge "main", Workspace Path -->
+      <div class="flex items-center gap-2.5 min-w-0">
+        <div class="flex items-center gap-2">
+          <svg
+            class="w-5 h-5 text-primary shrink-0"
+            fill="none"
+            stroke="currentColor"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="1.75"
+            viewbox="0 0 24 24"
+          >
+            <polygon points="12 2 20.66 7 20.66 17 12 22 3.34 17 3.34 7 12 2"></polygon>
+            <circle cx="12" cy="12" fill="currentColor" r="2.5"></circle>
+            <line x1="12" x2="12" y1="9.5" y2="2"></line>
+            <line x1="14.16" x2="20.66" y1="13.25" y2="17"></line>
+            <line x1="9.84" x2="3.34" y1="13.25" y2="17"></line>
+          </svg>
+          <span
+            class="text-sm font-headline font-semibold tracking-tight text-on-surface dark:text-on-surface"
+            >Jin</span
+          >
+        </div>
+        <span class="text-outline-variant text-xs">/</span>
+        <div
+          class="flex items-center gap-1.5 px-2 py-0.5 rounded bg-surface-container-high border border-outline-variant/60"
+        >
+          <span
+            class="material-symbols-outlined text-on-surface-variant"
+            data-icon="commit"
+            style="font-size: 14px"
+            >commit</span
+          >
+          <span class="font-label text-[11px] font-medium text-on-surface">main</span>
+        </div>
+        <span class="font-label text-[11px] text-outline truncate hidden sm:inline"
+          >~/workspace/jin-core</span
+        >
+      </div>
+      <!-- Center-Left Cluster: Compact Summary -->
+      <div
+        class="hidden lg:flex items-center gap-2 px-3 py-1 rounded bg-surface-container/70 border border-outline-variant/40"
+      >
+        <span class="font-label text-[11px] text-on-surface-variant tracking-tight"
+          >12 modules · 48 files · v14 WAL</span
+        >
+      </div>
+      <!-- Center-Right Cluster: Single Status Pill -->
+      <div class="flex items-center">
+        <button
+          class="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-tertiary/10 border border-tertiary/30 text-tertiary hover:bg-tertiary/15 transition-colors duration-150"
+          type="button"
+        >
+          <span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+          <span class="text-[11px] font-medium tracking-tight">Pending Approval: v15</span>
+        </button>
+      </div>
+      <!-- Right Cluster: Minimal Icon Buttons -->
+      <div class="flex items-center gap-1">
+        <button
+          class="p-1.5 rounded text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150"
+          title="Refresh"
+          type="button"
+        >
+          <span class="material-symbols-outlined" data-icon="refresh">refresh</span>
+        </button>
+        <button
+          class="p-1.5 rounded text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150"
+          title="Re-scan Architecture"
+          type="button"
+        >
+          <span class="material-symbols-outlined" data-icon="radar">radar</span>
+        </button>
+        <button
+          class="p-1.5 rounded text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150"
+          id="toggle-sidebar-btn"
+          title="Toggle Sidebar"
+          type="button"
+        >
+          <span class="material-symbols-outlined" data-icon="dock_to_left">dock_to_left</span>
+        </button>
+        <button
+          class="p-1.5 rounded text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150"
+          title="Settings"
+          type="button"
+        >
+          <span class="material-symbols-outlined" data-icon="settings">settings</span>
+        </button>
+      </div>
+    </header>
+    <!-- Main Workspace Area -->
+    <div class="flex-1 flex overflow-hidden border-t border-outline-variant/60">
+      <!-- 2a. Far-Left Activity Rail (44px wide) -->
+      <nav
+        aria-label="Activity Rail"
+        class="bg-surface-container-low dark:bg-surface-container-low font-body text-on-surface dark:text-on-surface border-r border-outline-variant dark:border-outline-variant flex flex-col items-center justify-between py-2 w-11 h-full shrink-0 z-20"
+      >
+        <div class="flex flex-col items-center gap-1 w-full">
+          <!-- Active: Intents -->
+          <button
+            class="w-full py-2.5 flex items-center justify-center text-primary dark:text-primary border-l-2 border-primary dark:border-primary bg-surface-container-high/40 transition-colors duration-150"
+            title="Intents"
+            type="button"
+          >
+            <span class="material-symbols-outlined" data-icon="account_tree">account_tree</span>
+          </button>
+          <!-- Files -->
+          <button
+            class="w-full py-2.5 flex items-center justify-center text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150"
+            title="Files"
+            type="button"
+          >
+            <span class="material-symbols-outlined" data-icon="folder_open">folder_open</span>
+          </button>
+          <!-- Git -->
+          <button
+            class="w-full py-2.5 flex items-center justify-center text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150"
+            title="Git"
+            type="button"
+          >
+            <span class="material-symbols-outlined" data-icon="commit">commit</span>
+          </button>
+          <div class="w-5 h-px bg-outline-variant/70 my-1.5"></div>
+          <!-- Tools & MCP -->
+          <button
+            class="w-full py-2.5 flex items-center justify-center text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150"
+            title="Tools &amp; MCP"
+            type="button"
+          >
+            <span class="material-symbols-outlined" data-icon="build">build</span>
+          </button>
+        </div>
+        <!-- Bottom-anchored Settings -->
+        <div class="flex flex-col items-center w-full">
+          <button
+            class="w-full py-2.5 flex items-center justify-center text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150"
+            title="Settings"
+            type="button"
+          >
+            <span class="material-symbols-outlined" data-icon="settings">settings</span>
+          </button>
+        </div>
+      </nav>
+      <!-- 2b. Adjacent 320px Sidebar: Intents & Proposal -->
+      <aside
+        class="w-80 bg-surface-container-low border-r border-outline-variant/80 flex flex-col shrink-0 overflow-hidden"
+        id="left-drawer"
+      >
+        <div
+          class="h-10 px-3.5 flex items-center justify-between border-b border-outline-variant/60 shrink-0"
+        >
+          <h2 class="text-xs font-headline font-semibold tracking-tight text-on-surface">
+            Intents &amp; Proposal
+          </h2>
+          <span class="font-label text-[11px] text-outline">WAL #15</span>
+        </div>
+        <div class="flex-1 overflow-y-auto p-3 space-y-4">
+          <!-- Proposal v15 Card -->
+          <div
+            class="rounded-lg bg-surface-container border border-outline-variant/80 p-3.5 space-y-3"
+          >
+            <div class="flex items-start justify-between gap-2">
+              <div class="space-y-1">
+                <div class="flex items-center gap-1.5">
+                  <span
+                    class="font-label text-[11px] font-medium px-1.5 py-0.5 rounded bg-tertiary/15 text-tertiary border border-tertiary/30"
+                    >v15</span
+                  >
+                  <span class="text-[11px] text-on-surface-variant">In Review</span>
+                </div>
+                <h3 class="text-[13px] font-semibold text-on-surface leading-snug">
+                  Add OAuth PKCE Session Guard
+                </h3>
+              </div>
+            </div>
+            <!-- Diff Summary -->
+            <div
+              class="flex items-center gap-3 font-label text-[11px] px-2.5 py-1.5 rounded bg-surface-container-lowest border border-outline-variant/50"
+            >
+              <span class="text-secondary">+2 added</span>
+              <span class="text-tertiary">~3 modified</span>
+              <span class="text-outline">-0 removed</span>
+            </div>
+            <!-- Expandable File Whitelist -->
+            <div class="space-y-1.5">
+              <button
+                class="w-full flex items-center justify-between text-[11px] font-medium text-on-surface-variant hover:text-on-surface transition-colors"
+                id="whitelist-toggle"
+                type="button"
+              >
+                <span>File Whitelist (3)</span>
+                <span
+                  class="material-symbols-outlined transition-transform duration-150"
+                  data-icon="expand_more"
+                  id="whitelist-chevron"
+                  style="font-size: 16px"
+                  >expand_more</span
+                >
+              </button>
+              <div class="space-y-1 pt-0.5" id="whitelist-items">
+                <div
+                  class="flex items-center justify-between px-2 py-1 rounded bg-surface-container-high/50 text-[11px] font-label text-on-surface"
+                >
+                  <span class="truncate">src/auth/pkce.ts</span>
+                  <span class="text-secondary shrink-0 ml-2">+</span>
+                </div>
+                <div
+                  class="flex items-center justify-between px-2 py-1 rounded bg-surface-container-high/50 text-[11px] font-label text-on-surface"
+                >
+                  <span class="truncate">src/auth/session.ts</span>
+                  <span class="text-tertiary shrink-0 ml-2">~</span>
+                </div>
+                <div
+                  class="flex items-center justify-between px-2 py-1 rounded bg-surface-container-high/50 text-[11px] font-label text-on-surface"
+                >
+                  <span class="truncate">src/gateway/login.ts</span>
+                  <span class="text-tertiary shrink-0 ml-2">~</span>
+                </div>
+              </div>
+            </div>
+            <!-- Low-risk Note -->
+            <div
+              class="flex items-start gap-2 px-2.5 py-2 rounded bg-secondary/10 border border-secondary/25"
+            >
+              <span
+                class="material-symbols-outlined text-secondary shrink-0 mt-0.5"
+                data-icon="verified_user"
+                style="font-size: 15px"
+                >verified_user</span
+              >
+              <p class="text-[11px] leading-relaxed text-on-surface-variant">
+                <span class="text-secondary font-medium">Low risk:</span> Additive PKCE verifier;
+                zero breaking schema changes.
+              </p>
+            </div>
+          </div>
+          <!-- Ledger History -->
+          <div class="space-y-2">
+            <div class="flex items-center justify-between px-0.5">
+              <h3 class="text-[11px] font-semibold uppercase tracking-wider text-outline">
+                Ledger History
+              </h3>
+              <span class="font-label text-[11px] text-outline">3 recent</span>
+            </div>
+            <div class="space-y-1.5">
+              <div
+                class="p-2.5 rounded-lg bg-surface-container/60 border border-outline-variant/60 hover:border-outline/70 transition-colors cursor-pointer"
+              >
+                <div class="flex items-center justify-between mb-1">
+                  <span class="font-label text-[11px] font-medium text-on-surface">v14</span>
+                  <span class="font-label text-[11px] text-outline">14m ago</span>
+                </div>
+                <p class="text-xs text-on-surface-variant leading-snug">
+                  Extract token-store interface from session
+                </p>
+              </div>
+              <div
+                class="p-2.5 rounded-lg bg-surface-container/60 border border-outline-variant/60 hover:border-outline/70 transition-colors cursor-pointer"
+              >
+                <div class="flex items-center justify-between mb-1">
+                  <span class="font-label text-[11px] font-medium text-on-surface">v13</span>
+                  <span class="font-label text-[11px] text-outline">2h ago</span>
+                </div>
+                <p class="text-xs text-on-surface-variant leading-snug">
+                  Add rate-limit guard to API Gateway
+                </p>
+              </div>
+              <div
+                class="p-2.5 rounded-lg bg-surface-container/60 border border-outline-variant/60 hover:border-outline/70 transition-colors cursor-pointer"
+              >
+                <div class="flex items-center justify-between mb-1">
+                  <span class="font-label text-[11px] font-medium text-on-surface">v12</span>
+                  <span class="font-label text-[11px] text-outline">Yesterday</span>
+                </div>
+                <p class="text-xs text-on-surface-variant leading-snug">
+                  Initialize Session Ledger WAL persistence
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
+      <!-- 3. Center Architecture Map Canvas -->
+      <main
+        class="flex-1 relative bg-surface-container-lowest dot-grid-canvas overflow-hidden flex flex-col"
+      >
+        <!-- Top ReviewBar Banner -->
+        <div
+          class="h-11 px-4 bg-surface-container-low/95 border-b border-outline-variant/80 flex items-center justify-between gap-4 shrink-0 z-20"
+        >
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span class="w-2 h-2 rounded-full bg-tertiary shrink-0"></span>
+            <p class="text-xs font-medium text-on-surface truncate">
+              Proposal v15 awaiting approval —
+              <span class="text-on-surface-variant font-normal"
+                >5 symbols affected across 2 modules</span
+              >
+            </p>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button
+              class="px-3 py-1.5 rounded-lg text-xs font-medium bg-surface-container-high text-on-surface border border-outline-variant hover:border-outline transition-colors duration-150"
+              type="button"
+            >
+              Reject
+            </button>
+            <button
+              class="px-3 py-1.5 rounded-lg text-xs font-medium bg-primary-container text-on-primary-container hover:bg-primary transition-colors duration-150"
+              type="button"
+            >
+              Review &amp; Approve
+            </button>
+          </div>
+        </div>
+        <!-- Interactive Node-Link Architecture Diagram -->
+        <div class="flex-1 relative overflow-hidden" id="canvas-viewport">
+          <!-- SVG Directional Edges -->
+          <svg
+            class="absolute inset-0 w-full h-full pointer-events-none z-0"
+            xmlns="http://www.w3.org/2000/svg"
+          >
+            <defs>
+              <marker
+                id="arrow-teal"
+                markerheight="6"
+                markerwidth="6"
+                orient="auto-start-reverse"
+                refx="8"
+                refy="5"
+                viewbox="0 0 10 10"
+              >
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#70d8cb"></path>
+              </marker>
+              <marker
+                id="arrow-muted"
+                markerheight="6"
+                markerwidth="6"
+                orient="auto-start-reverse"
+                refx="8"
+                refy="5"
+                viewbox="0 0 10 10"
+              >
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#879391"></path>
+              </marker>
+            </defs>
+            <path
+              d="M 344 130 C 420 130, 420 295, 480 295"
+              fill="none"
+              marker-end="url(#arrow-teal)"
+              stroke="#70d8cb"
+              stroke-dasharray="4 3"
+              stroke-width="1.5"
+            ></path>
+            <path
+              d="M 184 256 C 184 320, 160 350, 160 400"
+              fill="none"
+              marker-end="url(#arrow-muted)"
+              stroke="#879391"
+              stroke-width="1.5"
+            ></path>
+          </svg>
+          <!-- L0 Module 1: Auth Module (Expanded) -->
+          <div
+            class="absolute w-80 rounded-[10px] bg-surface-container/95 border border-primary/60 z-10 top-6 left-6"
+          >
+            <div
+              class="px-3.5 py-2.5 border-b border-outline-variant/70 flex items-center justify-between bg-surface-container-high/40 rounded-t-[10px]"
+            >
+              <div class="flex items-center gap-2">
+                <span
+                  class="material-symbols-outlined text-primary"
+                  data-icon="shield_lock"
+                  style="font-size: 16px"
+                  >shield_lock</span
+                >
+                <span class="text-xs font-semibold text-on-surface">Auth Module</span>
+              </div>
+              <span class="font-label text-[11px] text-primary">L0 · 3 files</span>
+            </div>
+            <div class="p-3 space-y-2">
+              <!-- L1 File: pkce.ts (+ Added) -->
+              <div
+                class="p-2.5 rounded-lg bg-surface-container-lowest border border-secondary/40 flex items-center justify-between"
+              >
+                <div class="flex items-center gap-2 min-w-0">
+                  <span
+                    class="material-symbols-outlined text-secondary"
+                    data-icon="description"
+                    style="font-size: 15px"
+                    >description</span
+                  >
+                  <span class="font-label text-xs text-on-surface truncate">pkce.ts</span>
+                </div>
+                <span
+                  class="font-label text-[11px] px-1.5 py-0.5 rounded bg-secondary/15 text-secondary shrink-0"
+                  >+ Added</span
+                >
+              </div>
+              <!-- L1 File: session.ts (~ Modified) -->
+              <div
+                class="p-2.5 rounded-lg bg-surface-container-lowest border border-tertiary/40 flex items-center justify-between"
+              >
+                <div class="flex items-center gap-2 min-w-0">
+                  <span
+                    class="material-symbols-outlined text-tertiary"
+                    data-icon="description"
+                    style="font-size: 15px"
+                    >description</span
+                  >
+                  <span class="font-label text-xs text-on-surface truncate">session.ts</span>
+                </div>
+                <span
+                  class="font-label text-[11px] px-1.5 py-0.5 rounded bg-tertiary/15 text-tertiary shrink-0"
+                  >~ Modified</span
+                >
+              </div>
+              <!-- L1 File: token-store.ts -->
+              <div
+                class="p-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant/70 flex items-center justify-between"
+              >
+                <div class="flex items-center gap-2 min-w-0">
+                  <span
+                    class="material-symbols-outlined text-on-surface-variant"
+                    data-icon="description"
+                    style="font-size: 15px"
+                    >description</span
+                  >
+                  <span class="font-label text-xs text-on-surface-variant truncate"
+                    >token-store.ts</span
+                  >
+                </div>
+                <span class="font-label text-[11px] text-outline shrink-0">unchanged</span>
+              </div>
+            </div>
+          </div>
+          <!-- L0 Module 2: API Gateway -->
+          <div
+            class="absolute w-64 rounded-[10px] bg-surface-container/95 border border-outline-variant z-10 top-64 right-6"
+          >
+            <div
+              class="px-3.5 py-2.5 border-b border-outline-variant/70 flex items-center justify-between bg-surface-container-high/40 rounded-t-[10px]"
+            >
+              <div class="flex items-center gap-2">
+                <span
+                  class="material-symbols-outlined text-on-surface-variant"
+                  data-icon="hub"
+                  style="font-size: 16px"
+                  >hub</span
+                >
+                <span class="text-xs font-semibold text-on-surface">API Gateway</span>
+              </div>
+              <span class="font-label text-[11px] text-outline">L0</span>
+            </div>
+            <div class="p-3">
+              <div
+                class="p-2.5 rounded-lg bg-surface-container-lowest border border-tertiary/40 flex items-center justify-between"
+              >
+                <div class="flex items-center gap-2 min-w-0">
+                  <span
+                    class="material-symbols-outlined text-tertiary"
+                    data-icon="description"
+                    style="font-size: 15px"
+                    >description</span
+                  >
+                  <span class="font-label text-xs text-on-surface truncate">login.ts</span>
+                </div>
+                <span
+                  class="font-label text-[11px] px-1.5 py-0.5 rounded bg-tertiary/15 text-tertiary shrink-0"
+                  >~ Modified</span
+                >
+              </div>
+            </div>
+          </div>
+          <!-- L0 Module 3: Session Ledger -->
+          <div
+            class="absolute w-64 rounded-[10px] bg-surface-container/95 border border-outline-variant z-10 bottom-28 left-8"
+          >
+            <div
+              class="px-3.5 py-2.5 border-b border-outline-variant/70 flex items-center justify-between bg-surface-container-high/40 rounded-t-[10px]"
+            >
+              <div class="flex items-center gap-2">
+                <span
+                  class="material-symbols-outlined text-on-surface-variant"
+                  data-icon="database"
+                  style="font-size: 16px"
+                  >database</span
+                >
+                <span class="text-xs font-semibold text-on-surface">Session Ledger</span>
+              </div>
+              <span class="font-label text-[11px] text-outline">L0</span>
+            </div>
+            <div
+              class="px-3.5 py-2.5 flex items-center justify-between text-[11px] text-on-surface-variant"
+            >
+              <span>WAL Persistence</span>
+              <span class="font-label text-secondary">Ready</span>
+            </div>
+          </div>
+          <!-- Centered Bottom Floating Pill Toolbar -->
+          <div
+            class="absolute bottom-4 flex items-center gap-1.5 px-2 py-1.5 rounded-full bg-surface-container border border-outline-variant z-20 left-4"
+          >
+            <!-- Segmented Depth Switch -->
+            <div
+              class="flex items-center bg-surface-container-lowest rounded-full p-0.5 border border-outline-variant/60"
+            >
+              <button
+                class="depth-btn px-2.5 py-1 rounded-full text-[11px] font-medium text-on-surface-variant hover:text-on-surface transition-colors"
+                type="button"
+              >
+                L0
+              </button>
+              <button
+                class="depth-btn px-2.5 py-1 rounded-full text-[11px] font-medium bg-surface-container-high text-primary transition-colors"
+                type="button"
+              >
+                L1
+              </button>
+              <button
+                class="depth-btn px-2.5 py-1 rounded-full text-[11px] font-medium text-on-surface-variant hover:text-on-surface transition-colors"
+                type="button"
+              >
+                Facets
+              </button>
+            </div>
+            <div class="w-px h-4 bg-outline-variant/70 mx-0.5"></div>
+            <!-- Diff Only Toggle -->
+            <button
+              class="px-2.5 py-1 rounded-full text-[11px] font-medium text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors"
+              id="diff-only-btn"
+              type="button"
+            >
+              Diff Only
+            </button>
+            <div class="w-px h-4 bg-outline-variant/70 mx-0.5"></div>
+            <!-- Fit View & Zoom Controls -->
+            <button
+              class="p-1 rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors"
+              title="Fit View"
+              type="button"
+            >
+              <span class="material-symbols-outlined" data-icon="fit_screen" style="font-size: 16px"
+                >fit_screen</span
+              >
+            </button>
+            <button
+              class="p-1 rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors"
+              id="zoom-out-btn"
+              title="Zoom Out"
+              type="button"
+            >
+              <span class="material-symbols-outlined" data-icon="remove" style="font-size: 16px"
+                >remove</span
+              >
+            </button>
+            <span
+              class="font-label text-[11px] text-on-surface-variant w-9 text-center"
+              id="zoom-label"
+              >100%</span
+            >
+            <button
+              class="p-1 rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors"
+              id="zoom-in-btn"
+              title="Zoom In"
+              type="button"
+            >
+              <span class="material-symbols-outlined" data-icon="add" style="font-size: 16px"
+                >add</span
+              >
+            </button>
+          </div>
+          <!-- Bottom-Right Compact Minimap -->
+          <div
+            class="absolute bottom-4 right-4 w-32 h-20 rounded-lg bg-surface-container/90 border border-outline-variant/80 p-2 z-20 hidden sm:block"
+          >
+            <div
+              class="relative w-full h-full bg-surface-container-lowest rounded border border-outline-variant/40 overflow-hidden"
+            >
+              <div
+                class="absolute top-1.5 left-1.5 w-8 h-6 rounded-sm bg-primary/30 border border-primary/70"
+              ></div>
+              <div
+                class="absolute top-2 right-2 w-6 h-4 rounded-sm bg-surface-container-high border border-outline-variant"
+              ></div>
+              <div
+                class="absolute bottom-1.5 right-3 w-6 h-3 rounded-sm bg-surface-container-high border border-outline-variant"
+              ></div>
+            </div>
+          </div>
+        </div>
+      </main>
+      <!-- 4. Right Agent Chat Panel (400px wide) -->
+      <aside
+        class="w-[400px] bg-surface-container-low border-l border-outline-variant/80 flex flex-col shrink-0 overflow-hidden"
+      >
+        <!-- Header -->
+        <div
+          class="h-10 px-3.5 flex items-center justify-between border-b border-outline-variant/60 shrink-0"
+        >
+          <div class="flex items-center gap-2">
+            <span
+              class="material-symbols-outlined text-primary"
+              data-icon="smart_toy"
+              style="font-size: 16px"
+              >smart_toy</span
+            >
+            <h2 class="text-xs font-headline font-semibold tracking-tight text-on-surface">
+              Agent
+            </h2>
+          </div>
+          <div class="flex items-center gap-1">
+            <button
+              class="p-1 rounded text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors"
+              title="New Thread"
+              type="button"
+            >
+              <span
+                class="material-symbols-outlined"
+                data-icon="add_comment"
+                style="font-size: 16px"
+                >add_comment</span
+              >
+            </button>
+            <button
+              class="p-1 rounded text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors"
+              title="Clear History"
+              type="button"
+            >
+              <span
+                class="material-symbols-outlined"
+                data-icon="delete_sweep"
+                style="font-size: 16px"
+                >delete_sweep</span
+              >
+            </button>
+          </div>
+        </div>
+        <!-- Scrollable Message Stream -->
+        <div class="flex-1 overflow-y-auto p-3.5 space-y-4">
+          <!-- User Prompt Card -->
+          <div class="rounded-lg bg-surface-container border border-outline-variant/70 p-3">
+            <div class="flex items-center justify-between mb-1.5">
+              <span class="text-[11px] font-medium text-on-surface-variant">You</span>
+              <span class="font-label text-[11px] text-outline">10:42</span>
+            </div>
+            <p class="text-[13px] leading-relaxed text-on-surface">
+              Add PKCE verification to our OAuth login flow and enforce token rotation on refresh.
+            </p>
+          </div>
+          <!-- Assistant Reply Card -->
+          <div class="space-y-2.5">
+            <div class="flex items-center justify-between px-0.5">
+              <span class="text-[11px] font-medium text-primary">Jin Agent</span>
+              <span class="font-label text-[11px] text-outline">claude-sonnet-4</span>
+            </div>
+            <!-- Collapsible Execution Trace Row -->
+            <div
+              class="rounded-lg bg-surface-container-lowest border border-outline-variant/70 overflow-hidden"
+            >
+              <button
+                class="w-full px-3 py-2 flex items-center justify-between text-[11px] text-on-surface-variant hover:text-on-surface hover:bg-surface-container/50 transition-colors"
+                id="trace-toggle"
+                type="button"
+              >
+                <div class="flex items-center gap-2">
+                  <span
+                    class="material-symbols-outlined text-secondary"
+                    data-icon="check_circle"
+                    style="font-size: 15px"
+                    >check_circle</span
+                  >
+                  <span class="font-medium">Scanned 48 files &amp; 3 symbol facets</span>
+                </div>
+                <span
+                  class="material-symbols-outlined transition-transform duration-150"
+                  data-icon="chevron_right"
+                  id="trace-chevron"
+                  style="font-size: 16px"
+                  >chevron_right</span
+                >
+              </button>
+              <div
+                class="hidden px-3 py-2 border-t border-outline-variant/50 font-label text-[11px] text-outline space-y-1"
+                id="trace-details"
+              >
+                <div>• Parsed Auth Module (pkce.ts, session.ts)</div>
+                <div>• Verified API Gateway login.ts contract</div>
+                <div>• Generated Proposal v15 (5 symbols)</div>
+              </div>
+            </div>
+            <!-- Structured Summary Prose -->
+            <div class="text-[13px] leading-relaxed text-on-surface space-y-2 px-0.5">
+              <p>
+                I have drafted <span class="font-label text-xs text-primary">Proposal v15</span> to
+                introduce S256 PKCE challenge verification and automatic refresh token rotation:
+              </p>
+              <ul class="space-y-1 text-on-surface-variant list-disc list-inside text-xs">
+                <li>
+                  Added <span class="font-label text-on-surface">src/auth/pkce.ts</span> for code
+                  verifier &amp; challenge helpers.
+                </li>
+                <li>
+                  Updated <span class="font-label text-on-surface">session.ts</span> to invalidate
+                  prior refresh tokens on use.
+                </li>
+                <li>
+                  Wired PKCE state validation into
+                  <span class="font-label text-on-surface">gateway/login.ts</span>.
+                </li>
+              </ul>
+            </div>
+            <!-- Inline Proposal Card -->
+            <div
+              class="rounded-lg bg-surface-container border border-outline-variant p-3 space-y-2.5"
+            >
+              <div class="flex items-center justify-between">
+                <div class="flex items-center gap-2">
+                  <span
+                    class="font-label text-[11px] px-1.5 py-0.5 rounded bg-tertiary/15 text-tertiary"
+                    >v15</span
+                  >
+                  <span class="text-xs font-semibold text-on-surface"
+                    >Add OAuth PKCE Session Guard</span
+                  >
+                </div>
+              </div>
+              <div class="font-label text-[11px] text-on-surface-variant">
+                +2 added · ~3 modified · 2 modules
+              </div>
+              <button
+                class="w-full py-1.5 px-3 rounded-lg text-xs font-medium bg-primary-container text-on-primary-container hover:bg-primary transition-colors duration-150"
+                type="button"
+              >
+                Open Review Gate
+              </button>
+            </div>
+          </div>
+        </div>
+        <!-- Bottom-Anchored Multi-Line Composer -->
+        <div class="p-3 border-t border-outline-variant/60 bg-surface-container-low shrink-0">
+          <div
+            class="rounded-lg bg-surface-container border border-outline-variant focus-within:border-primary transition-colors p-2.5 space-y-2"
+          >
+            <textarea
+              class="w-full bg-transparent border-0 p-0 text-[13px] text-on-surface placeholder:text-outline focus:ring-0 resize-none leading-relaxed"
+              placeholder="Describe an architectural change or ask Jin..."
+              rows="2"
+            ></textarea>
+            <div class="flex items-center justify-between pt-1">
+              <div class="flex items-center gap-1.5">
+                <button
+                  class="flex items-center gap-1 px-2 py-1 rounded bg-surface-container-high border border-outline-variant/70 text-[11px] font-label text-on-surface-variant hover:text-on-surface transition-colors"
+                  type="button"
+                >
+                  <span>claude-sonnet-4</span>
+                  <span
+                    class="material-symbols-outlined"
+                    data-icon="expand_more"
+                    style="font-size: 14px"
+                    >expand_more</span
+                  >
+                </button>
+                <button
+                  class="p-1.5 rounded text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors"
+                  title="Attach Image"
+                  type="button"
+                >
+                  <span class="material-symbols-outlined" data-icon="image" style="font-size: 16px"
+                    >image</span
+                  >
+                </button>
+              </div>
+              <button
+                class="px-3 py-1 rounded-lg text-xs font-medium bg-primary-container text-on-primary-container hover:bg-primary transition-colors duration-150"
+                type="button"
+              >
+                Send
+              </button>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </div>
+    <script>
+      // Toggle File Whitelist
+      const whitelistToggle = document.getElementById("whitelist-toggle");
+      const whitelistItems = document.getElementById("whitelist-items");
+      const whitelistChevron = document.getElementById("whitelist-chevron");
+      if (whitelistToggle && whitelistItems) {
+        whitelistToggle.addEventListener("click", () => {
+          whitelistItems.classList.toggle("hidden");
+          whitelistChevron.classList.toggle("-rotate-90");
+        });
+      }
+
+      // Toggle Execution Trace
+      const traceToggle = document.getElementById("trace-toggle");
+      const traceDetails = document.getElementById("trace-details");
+      const traceChevron = document.getElementById("trace-chevron");
+      if (traceToggle && traceDetails) {
+        traceToggle.addEventListener("click", () => {
+          traceDetails.classList.toggle("hidden");
+          traceChevron.classList.toggle("rotate-90");
+        });
+      }
+
+      // Toggle Left Drawer
+      const toggleSidebarBtn = document.getElementById("toggle-sidebar-btn");
+      const leftDrawer = document.getElementById("left-drawer");
+      if (toggleSidebarBtn && leftDrawer) {
+        toggleSidebarBtn.addEventListener("click", () => {
+          leftDrawer.classList.toggle("hidden");
+        });
+      }
+
+      // Depth Switch
+      const depthBtns = document.querySelectorAll(".depth-btn");
+      depthBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          depthBtns.forEach((b) => {
+            b.classList.remove("bg-surface-container-high", "text-primary");
+            b.classList.add("text-on-surface-variant");
+          });
+          btn.classList.add("bg-surface-container-high", "text-primary");
+          btn.classList.remove("text-on-surface-variant");
+        });
+      });
+
+      // Diff Only Toggle
+      const diffOnlyBtn = document.getElementById("diff-only-btn");
+      if (diffOnlyBtn) {
+        diffOnlyBtn.addEventListener("click", () => {
+          diffOnlyBtn.classList.toggle("bg-surface-container-high");
+          diffOnlyBtn.classList.toggle("text-primary");
+          diffOnlyBtn.classList.toggle("text-on-surface-variant");
+        });
+      }
+
+      // Zoom Controls
+      let zoom = 100;
+      const zoomLabel = document.getElementById("zoom-label");
+      document.getElementById("zoom-in-btn")?.addEventListener("click", () => {
+        zoom = Math.min(150, zoom + 10);
+        if (zoomLabel) zoomLabel.textContent = zoom + "%";
+      });
+      document.getElementById("zoom-out-btn")?.addEventListener("click", () => {
+        zoom = Math.max(60, zoom - 10);
+        if (zoomLabel) zoomLabel.textContent = zoom + "%";
+      });
+    </script>
+  </body>
+</html>

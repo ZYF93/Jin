@@ -4,7 +4,7 @@
 
 **Review the intent, not the diff.**
 
-Jin is an architecture-first coding agent for desktop. Other agents answer *"can it finish the job?"* — Jin answers *"can it be trusted with production code?"* Before a single line is written, Jin proposes the architecture change: which modules and symbols are touched, how big the impact is, and what "done" means. You approve that proposal — and only then does any code get written.
+Jin is an architecture-first coding agent for desktop. Other agents answer _"can it finish the job?"_ — Jin answers _"can it be trusted with production code?"_ Before a single line is written, Jin proposes the architecture change: which modules and symbols are touched, how big the impact is, and what "done" means. You approve that proposal — and only then does any code get written.
 
 [![Latest release](https://img.shields.io/github/v/release/ZYF93/Jin)](https://github.com/ZYF93/Jin/releases)
 [![Build and release](https://github.com/ZYF93/Jin/actions/workflows/release.yml/badge.svg)](https://github.com/ZYF93/Jin/actions/workflows/release.yml)
@@ -42,7 +42,7 @@ Jin flips the order. You review **intent and impact**, not an 800-line diff:
 - **Architecture you can see.** The scan produces an L0/L1 map plus method/field facets, refined by a semantic pass that follows your `AGENTS.md`. Review exact intents per module, file, and symbol before anything is written.
 - **AGENTS.md, honored everywhere.** Project-root and global rule files are injected into scanning, planning, and every implementation worker — style, conventions, and language rules (e.g. "always reply in Chinese") reach generated intents and code, down to the symbol level.
 - **Bounded edits.** Up to three disjoint tasks run as isolated sub-agents in separate workspaces. Concurrent edits to the same file are detected at integration instead of silently overwriting each other.
-- **Verify, repair, conform.** Four gates, in order: independent LLM review of every acceptance criterion → write-locked atomic landing → your project's own checks plus one repair round → architecture conformance against a fresh scan. Acceptance happens *before* code lands in your project.
+- **Verify, repair, conform.** Four gates, in order: independent LLM review of every acceptance criterion → write-locked atomic landing → your project's own checks plus one repair round → architecture conformance against a fresh scan. Acceptance happens _before_ code lands in your project.
 - **A ledger, not a black box.** Approved decisions live in `.jin/wal.jsonl` — a Git-friendly append-only log (ULID + hybrid logical clock + causal `parents` + canonical SHA-256), mergeable across branches with a Git merge driver. SQLite is only a disposable materialization; delete it and the WAL rebuilds it.
 - **Full LLM visibility.** Streaming thinking and tool-call status, expandable agent activity, and JSONL request/response logs you can open from Settings.
 - **One-click undo.** Every turn is a versioned WAL entry with a Git checkpoint; the working tree is restored without moving `HEAD`, and the composer is refilled with your original message.
@@ -52,18 +52,18 @@ Jin flips the order. You review **intent and impact**, not an 800-line diff:
 
 ## How it compares
 
-| | Core idea | Strength | Where Jin differs |
-| --- | --- | --- | --- |
-| **Codex** | Sandboxed execution + approval policy | Security model, stable patching | Jin adds an intent-level gate before any code |
-| **OpenCode** | Broad providers, tools, sessions | Feature breadth | Jin narrows context to symbol-level facts instead of the whole repo |
-| **Claude Code** | Strong model + hooks/subagents | Agentic capability | Jin reviews **intent** not code; auto-verification loop is built in |
-| **Jin** | **Architecture gate first** | Reviewable change + bounded edits + self-repair + versioning | Acceptance is moved up to the intent layer |
+|                 | Core idea                             | Strength                                                     | Where Jin differs                                                   |
+| --------------- | ------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------- |
+| **Codex**       | Sandboxed execution + approval policy | Security model, stable patching                              | Jin adds an intent-level gate before any code                       |
+| **OpenCode**    | Broad providers, tools, sessions      | Feature breadth                                              | Jin narrows context to symbol-level facts instead of the whole repo |
+| **Claude Code** | Strong model + hooks/subagents        | Agentic capability                                           | Jin reviews **intent** not code; auto-verification loop is built in |
+| **Jin**         | **Architecture gate first**           | Reviewable change + bounded edits + self-repair + versioning | Acceptance is moved up to the intent layer                          |
 
 A full walkthrough of the differences is in [docs/overview.md](docs/overview.md).
 
 ## Who it's for — and who it's not for
 
-**Jin fits when** the change is big enough that a diff is hard to trust: refactors, feature work across modules, and production code where a wrong edit is expensive. If you want to approve *what* changes before *how* it changes, this is the tool.
+**Jin fits when** the change is big enough that a diff is hard to trust: refactors, feature work across modules, and production code where a wrong edit is expensive. If you want to approve _what_ changes before _how_ it changes, this is the tool.
 
 **Jin is not for** one-off scripts, demos, or quick prototypes — a small fix doesn't need a proposal round-trip. It's also honest about its current limits: there is no true sandbox yet (safety is enforced by allowlist + audit, not isolation), and it's a 0.1.x project. See [docs/overview.md](docs/overview.md) for the full picture.
 
@@ -181,13 +181,13 @@ The initialization command is idempotent. It creates the project files if needed
 
 ## Documentation
 
-| Doc | What it covers |
-| --- | --- |
-| [Getting started](docs/getting-started.md) | First run, configuring a provider, your first approved change |
-| [Overview: strengths & limits](docs/overview.md) | When Jin fits, when it does not, and how it compares to Codex/OpenCode/Claude Code |
-| [Providers & models](docs/providers.md) | All supported protocols, 2026 model presets, custom headers, search endpoint |
-| [WAL format](docs/wal.md) | The `.jin/wal.jsonl` architecture ledger, records, versions, and the Git merge driver |
-| [AGENTS.md rules](docs/agents-md.md) | The two rule layers, where they are injected, and how language rules reach generated intents |
+| Doc                                              | What it covers                                                                               |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------------- |
+| [Getting started](docs/getting-started.md)       | First run, configuring a provider, your first approved change                                |
+| [Overview: strengths & limits](docs/overview.md) | When Jin fits, when it does not, and how it compares to Codex/OpenCode/Claude Code           |
+| [Providers & models](docs/providers.md)          | All supported protocols, 2026 model presets, custom headers, search endpoint                 |
+| [WAL format](docs/wal.md)                        | The `.jin/wal.jsonl` architecture ledger, records, versions, and the Git merge driver        |
+| [AGENTS.md rules](docs/agents-md.md)             | The two rule layers, where they are injected, and how language rules reach generated intents |
 
 ## Build from source
 

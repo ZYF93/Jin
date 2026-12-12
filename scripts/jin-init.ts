@@ -48,9 +48,7 @@ try {
     languages: args.languages,
     force: args.force,
   });
-  console.log(
-    `${result.created ? "Created" : "Already initialized"}: ${result.jinDir}`,
-  );
+  console.log(`${result.created ? "Created" : "Already initialized"}: ${result.jinDir}`);
   console.log(`Project: ${result.config.project.name}`);
   console.log(`Languages: ${result.config.project.languages.join(", ")}`);
   console.log(`WAL: ${result.walPath}`);

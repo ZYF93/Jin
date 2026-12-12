@@ -30,8 +30,6 @@ export const stableIds = {
   node: (kind: string, key: string) => stableId(`jin:node:${kind}:${key}`),
   edge: (from: string, kind: string, to: string, ordinal = 0) =>
     stableId(`jin:edge:${from}:${kind}:${to}:${ordinal}`),
-  facet: (parentId: string, member: string) =>
-    stableId(`jin:facet:${parentId}:${member}`),
-  proposal: (versionId: string, key: string) =>
-    stableId(`jin:proposal:${versionId}:${key}`),
+  facet: (parentId: string, member: string) => stableId(`jin:facet:${parentId}:${member}`),
+  proposal: (versionId: string, key: string) => stableId(`jin:proposal:${versionId}:${key}`),
 };

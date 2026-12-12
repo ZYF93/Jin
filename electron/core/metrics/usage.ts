@@ -29,9 +29,7 @@ const FILE = "usage.json";
 const MAX_ENTRIES = 4000;
 
 function counter(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0
-    ? Math.round(value)
-    : 0;
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
 }
 
 function rate(value: unknown): number {
@@ -102,11 +100,7 @@ export class UsageLedger {
     try {
       const dir = cachePath(this.root);
       mkdirSync(dir, { recursive: true });
-      writeFileSync(
-        this.filePath(),
-        JSON.stringify({ version: 1, entries: this.entries }),
-        "utf8",
-      );
+      writeFileSync(this.filePath(), JSON.stringify({ version: 1, entries: this.entries }), "utf8");
     } catch {
       // Usage is best-effort; the WAL and implementation work continue.
     }

@@ -34,25 +34,26 @@ import { Spinner } from "./ui";
 
 function messageTone(message: ChatMessage): string {
   if (message.role === "system") return "border-transparent bg-transparent";
-  if (message.kind === "error") return "border-rose-400/25 bg-rose-400/[0.055]";
-  if (message.kind === "proposal") return "border-amber-300/20 bg-amber-300/[0.04]";
-  if (message.kind === "implementation") return "border-emerald-400/20 bg-emerald-400/[0.04]";
-  if (message.kind === "scan") return "border-[var(--border)] bg-[var(--panel-soft)]";
-  if (message.role === "user") return "border-cyan-300/20 bg-[var(--accent-soft)]";
-  return "border-[var(--border)] bg-[var(--panel-soft)]";
+  if (message.kind === "error") return "border-[var(--danger)]/30 bg-[var(--danger)]/[0.06]";
+  if (message.kind === "proposal") return "border-[var(--warning)]/28 bg-[var(--warning)]/[0.05]";
+  if (message.kind === "implementation")
+    return "border-[var(--success)]/28 bg-[var(--success)]/[0.05]";
+  if (message.kind === "scan") return "border-[var(--border)] bg-[var(--panel-strong)]";
+  if (message.role === "user") return "border-[var(--accent)]/25 bg-[var(--accent-soft)]";
+  return "border-[var(--border)] bg-[var(--panel-strong)]";
 }
 
 function MessageIcon({ message }: { message: ChatMessage }) {
   const cls = "h-[18px] w-[18px]";
-  if (message.kind === "error") return <XCircle size={12} className="text-[var(--danger)]" />;
+  if (message.kind === "error") return <XCircle size={13} className="text-[var(--danger)]" />;
   if (message.kind === "proposal")
-    return <GitPullRequest size={12} className="text-[var(--warning)]" />;
+    return <GitPullRequest size={13} className="text-[var(--warning)]" />;
   if (message.kind === "implementation")
-    return <CheckCircle2 size={12} className="text-[var(--success)]" />;
-  if (message.kind === "scan") return <ScanSearch size={12} className="text-[var(--violet)]" />;
-  if (message.role === "user") return <User size={12} className="text-[var(--accent)]" />;
-  if (message.role === "assistant") return <Bot size={12} className="text-[var(--violet)]" />;
-  return <Sparkles size={12} className={cls} />;
+    return <CheckCircle2 size={13} className="text-[var(--success)]" />;
+  if (message.kind === "scan") return <ScanSearch size={13} className="text-[var(--accent)]" />;
+  if (message.role === "user") return <User size={13} className="text-[var(--accent)]" />;
+  if (message.role === "assistant") return <Bot size={13} className="text-[var(--accent)]" />;
+  return <Sparkles size={13} className={cls} />;
 }
 
 const ROLE_KEYS: Record<string, MessageKey> = {
@@ -101,9 +102,9 @@ function ChatBubble({ message }: { message: ChatMessage }) {
 
   if (isSystem) {
     return (
-      <div className="fade-in flex items-start justify-center gap-1.5 px-4 py-1.5 text-center">
-        <Sparkles size={10} className="mt-0.5 shrink-0 text-[var(--faint)]" />
-        <p className="max-w-[90%] text-[9px] leading-relaxed text-[var(--faint)]">
+      <div className="fade-in flex items-start justify-center gap-2 px-4 py-2 text-center">
+        <Sparkles size={12} className="mt-0.5 shrink-0 text-[var(--faint)]" />
+        <p className="max-w-[92%] text-[11.5px] leading-relaxed text-[var(--faint)]">
           {message.content}
         </p>
       </div>
@@ -111,33 +112,33 @@ function ChatBubble({ message }: { message: ChatMessage }) {
   }
 
   return (
-    <div className={`fade-in flex gap-2 ${isUser ? "flex-row-reverse" : ""}`}>
+    <div className={`fade-in flex gap-2.5 ${isUser ? "flex-row-reverse" : ""}`}>
       <div
-        className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-[var(--border)] ${
-          isUser ? "bg-[var(--accent-soft)]" : "bg-[var(--panel-soft)]"
+        className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[var(--border)] ${
+          isUser ? "bg-[var(--accent-soft)]" : "bg-[var(--panel-strong)]"
         }`}
       >
         <MessageIcon message={message} />
       </div>
-      <div className={`min-w-0 max-w-[calc(100%-28px)] ${isUser ? "text-right" : ""}`}>
-        <div className={`rounded-xl border px-2.5 py-2 text-left ${messageTone(message)}`}>
+      <div className={`min-w-0 max-w-[calc(100%-34px)] ${isUser ? "text-right" : ""}`}>
+        <div className={`rounded-xl border px-3 py-2.5 text-left ${messageTone(message)}`}>
           {message.kind === "error" ? (
-            <div className="mb-1 text-[9px] font-bold text-[var(--danger)]">
+            <div className="mb-1 text-[11.5px] font-semibold text-[var(--danger)]">
               {t("chat.requestFailed")}
             </div>
           ) : null}
           <MarkdownContent
             content={message.content}
-            className="text-[10.5px] leading-relaxed text-[var(--muted)]"
+            className="text-[12.5px] leading-relaxed text-[var(--text)]"
           />
           {current && isReviewing(current) ? (
             <button
-              className="btn btn-primary mt-2 h-7 w-full text-[9px]"
+              className="btn btn-primary mt-2.5 h-8 w-full text-[11.5px]"
               onClick={() => setReviewOpen(true)}
             >
-              <ShieldCheck size={11} />
+              <ShieldCheck size={13} />
               {t("chat.reviewDiff")}
-              <ArrowRight size={10} className="ml-auto" />
+              <ArrowRight size={12} className="ml-auto" />
             </button>
           ) : null}
           {message.details ? (
@@ -148,46 +149,46 @@ function ChatBubble({ message }: { message: ChatMessage }) {
           ) : null}
           {message.action === "retry-scan" ? (
             <button
-              className="btn btn-primary mt-2 h-7 w-full text-[9px]"
+              className="btn btn-primary mt-2.5 h-8 w-full text-[11.5px]"
               disabled={retryBusy}
               onClick={() => void retrySemantic()}
             >
-              {retryBusy ? <Spinner size={10} /> : <RefreshCw size={10} />}
+              {retryBusy ? <Spinner size={12} /> : <RefreshCw size={12} />}
               {retryBusy ? t("chat.firstScanRetrying") : t("chat.firstScanRetry")}
             </button>
           ) : null}
         </div>
         <div
-          className={`mt-0.5 flex items-center gap-1.5 px-1 text-[8px] text-[var(--faint)] ${
+          className={`mt-1 flex items-center gap-1.5 px-1 text-[11px] text-[var(--faint)] ${
             isUser ? "justify-end" : ""
           }`}
         >
           <span>{ROLE_KEYS[message.role] ? t(ROLE_KEYS[message.role]) : message.role}</span>
           <span>·</span>
-          <span>{formatTime(message.createdAt)}</span>
+          <span className="font-mono-ui">{formatTime(message.createdAt)}</span>
           {message.proposalId && !current && isReviewing(proposal) === false ? (
             <span>· {t("chat.historical")}</span>
           ) : null}
           {!isSystem ? (
             <button
               type="button"
-              className="ml-1 inline-flex h-4 w-4 items-center justify-center rounded text-[var(--faint)] transition-colors hover:text-[var(--text)]"
+              className="ml-1 inline-flex h-5 w-5 items-center justify-center rounded text-[var(--faint)] transition-colors hover:text-[var(--text)]"
               onClick={() => void copyMessage()}
               title={t("chat.copy")}
               aria-label={t("chat.copy")}
             >
-              {copied ? <Check size={9} className="text-[var(--success)]" /> : <Copy size={9} />}
+              {copied ? <Check size={11} className="text-[var(--success)]" /> : <Copy size={11} />}
             </button>
           ) : null}
           {undoAvailable ? (
             <button
               type="button"
-              className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-[var(--faint)] transition-colors hover:text-[var(--text)]"
+              className="ml-0.5 inline-flex h-5 w-5 items-center justify-center rounded text-[var(--faint)] transition-colors hover:text-[var(--text)]"
               onClick={() => void doUndo()}
               title={t("chat.undoMessage")}
               aria-label={t("chat.undoMessage")}
             >
-              <Undo2 size={9} />
+              <Undo2 size={11} />
             </button>
           ) : null}
         </div>
@@ -227,24 +228,24 @@ function AgentActivity({ suppressError = false }: { suppressError?: boolean }) {
     { key: "approvalFlow.verification", done: false, active: agent.phase === "verifying" },
   ] as const;
   return (
-    <div className="fade-in flex gap-2 px-1">
-      <div className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-[var(--border)] bg-[var(--panel-soft)]">
+    <div className="fade-in flex gap-2.5 px-0.5">
+      <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[var(--border)] bg-[var(--panel-strong)]">
         {agent.phase === "error" ? (
-          <AlertTriangle size={12} className="text-[var(--danger)]" />
+          <AlertTriangle size={13} className="text-[var(--danger)]" />
         ) : (
-          <Spinner size={11} className="text-[var(--accent)]" />
+          <Spinner size={12} className="text-[var(--accent)]" />
         )}
       </div>
       <div className="min-w-0 flex-1">
         <div
-          className={`flex items-center gap-2 rounded-xl border px-2.5 py-2 ${
+          className={`flex items-center gap-2 rounded-xl border px-3 py-2.5 ${
             agent.phase === "error"
-              ? "border-rose-400/20 bg-rose-400/[0.05]"
-              : "border-[var(--border)] bg-[var(--panel-soft)]"
+              ? "border-[var(--danger)]/30 bg-[var(--danger)]/[0.06]"
+              : "border-[var(--border)] bg-[var(--panel-strong)]"
           }`}
         >
           <div className="min-w-0 flex-1">
-            <div className="text-[10px] font-semibold">
+            <div className="text-[12px] font-semibold">
               {agent.phase === "planning"
                 ? t("chat.planning")
                 : agent.phase === "implementing"
@@ -254,34 +255,34 @@ function AgentActivity({ suppressError = false }: { suppressError?: boolean }) {
                     : t("chat.agentError")}
             </div>
             {agent.message ? (
-              <details className="agent-message-details mt-0.5">
-                <summary className="cursor-pointer text-[9px] text-[var(--muted)]">
+              <details className="agent-message-details mt-1">
+                <summary className="cursor-pointer text-[11px] text-[var(--muted)]">
                   {agent.message}
                 </summary>
-                <pre className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap break-words text-[9px] leading-relaxed text-[var(--faint)]">
+                <pre className="mt-1.5 max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-mono-ui text-[11px] leading-relaxed text-[var(--faint)]">
                   {agent.message}
                 </pre>
               </details>
             ) : null}
             {stream ? (
-              <div className="mt-1.5 space-y-1.5">
+              <div className="mt-2 space-y-2">
                 {stream.activity.length > 0 ? (
-                  <div className="max-h-24 space-y-1 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--panel)]/70 p-1.5">
+                  <div className="max-h-28 space-y-1 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--panel)] p-2">
                     {stream.activity.slice(-12).map((entry) => (
                       <div
                         key={entry.id}
-                        className="flex min-w-0 items-start gap-1.5 text-[9px] leading-snug"
+                        className="flex min-w-0 items-start gap-2 text-[11px] leading-snug"
                       >
                         {entry.isError ? (
                           <AlertTriangle
-                            size={9}
+                            size={11}
                             className="mt-0.5 shrink-0 text-[var(--danger)]"
                           />
                         ) : (
-                          <Wrench size={9} className="mt-0.5 shrink-0 text-[var(--accent)]" />
+                          <Wrench size={11} className="mt-0.5 shrink-0 text-[var(--accent)]" />
                         )}
                         <span
-                          className={`shrink-0 font-semibold ${
+                          className={`shrink-0 font-medium ${
                             entry.isError ? "text-[var(--danger)]" : "text-[var(--text)]"
                           }`}
                         >
@@ -296,16 +297,16 @@ function AgentActivity({ suppressError = false }: { suppressError?: boolean }) {
                 ) : null}
                 {stream.reasoning ? (
                   <details className="message-details" open={stream.phase === "thinking"}>
-                    <summary className="flex items-center gap-1.5 text-[9px] font-semibold text-[var(--faint)]">
-                      <Brain size={9} />
+                    <summary className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--faint)]">
+                      <Brain size={11} />
                       {t("chat.thinking")}
                     </summary>
-                    <pre className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap break-words text-[9.5px] italic leading-relaxed text-[var(--faint)]">
+                    <pre className="mt-1.5 max-h-40 overflow-y-auto whitespace-pre-wrap break-words text-[11px] italic leading-relaxed text-[var(--faint)]">
                       {stream.reasoning}
                     </pre>
                   </details>
                 ) : null}
-                <div className="break-words text-[10.5px] leading-relaxed text-[var(--muted)]">
+                <div className="break-words text-[12.5px] leading-relaxed text-[var(--text)]">
                   <MarkdownContent content={stream.content || t("chat.streamWaiting")} />
                   <span className="stream-caret" aria-hidden="true" />
                 </div>
@@ -314,11 +315,11 @@ function AgentActivity({ suppressError = false }: { suppressError?: boolean }) {
           </div>
         </div>
         {working ? (
-          <ol className="mt-2 grid grid-cols-4 gap-1" aria-label={t("approvalFlow.title")}>
+          <ol className="mt-2 grid grid-cols-4 gap-1.5" aria-label={t("approvalFlow.title")}>
             {flow.map((step) => (
               <li
                 key={step.key}
-                className={`flex min-w-0 items-center gap-1 text-[7px] ${
+                className={`flex min-w-0 items-center gap-1 text-[10.5px] ${
                   step.done
                     ? "text-[var(--success)]"
                     : step.active
@@ -327,9 +328,9 @@ function AgentActivity({ suppressError = false }: { suppressError?: boolean }) {
                 }`}
               >
                 {step.done ? (
-                  <CheckCircle2 size={8} />
+                  <CheckCircle2 size={10} />
                 ) : (
-                  <span className="h-1 w-1 rounded-full bg-current" />
+                  <span className="h-1.5 w-1.5 rounded-full bg-current" />
                 )}
                 <span className="truncate">{t(step.key)}</span>
               </li>
@@ -337,7 +338,7 @@ function AgentActivity({ suppressError = false }: { suppressError?: boolean }) {
           </ol>
         ) : null}
         {working ? (
-          <div className="mt-1 flex items-center gap-1.5 px-1 text-[8px] text-[var(--faint)]">
+          <div className="mt-1.5 flex items-center gap-1.5 px-1 text-[11px] text-[var(--faint)]">
             <span className="typing-dots">
               <span />
               <span />
@@ -363,16 +364,16 @@ function ScanActivity() {
   const project = useJin((state) => state.app?.project);
   if (!project || !scan || scan.phase !== "scanning" || scan.firstScanComplete) return null;
   return (
-    <div className="fade-in flex gap-2 px-1">
-      <div className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-[var(--border)] bg-[var(--panel-soft)]">
-        <Spinner size={11} className="text-[var(--accent)]" />
+    <div className="fade-in flex gap-2.5 px-0.5">
+      <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[var(--border)] bg-[var(--panel-strong)]">
+        <Spinner size={12} className="text-[var(--accent)]" />
       </div>
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--panel-soft)] px-2.5 py-2">
-          <ScanSearch size={12} className="shrink-0 text-[var(--accent)]" />
+        <div className="flex items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--panel-strong)] px-3 py-2.5">
+          <ScanSearch size={14} className="shrink-0 text-[var(--accent)]" />
           <div className="min-w-0 flex-1">
-            <div className="text-[10px] font-semibold">{t("chat.firstScanRunning")}</div>
-            <div className="mt-0.5 truncate text-[9px] text-[var(--muted)]">{scan.message}</div>
+            <div className="text-[12px] font-semibold">{t("chat.firstScanRunning")}</div>
+            <div className="mt-0.5 truncate text-[11px] text-[var(--muted)]">{scan.message}</div>
           </div>
         </div>
       </div>
@@ -457,13 +458,13 @@ export function ChatPanel() {
   };
 
   return (
-    <aside className="glass flex w-[342px] shrink-0 flex-col overflow-hidden border-y-0 border-r-0 xl:w-[372px] max-[1080px]:w-[310px]">
-      <div className="flex h-[39px] shrink-0 items-center gap-2 border-b border-[var(--border)] px-3">
-        <MessageSquare size={13} className="text-[var(--violet)]" />
-        <span className="text-[11px] font-bold">{t("chat.title")}</span>
-        <span className="chip ml-auto h-[19px] gap-1 px-1.5 text-[8px]">
+    <aside className="glass flex w-[376px] shrink-0 flex-col overflow-hidden border-y-0 border-r-0 xl:w-[400px] max-[1080px]:w-[320px]">
+      <div className="flex h-[40px] shrink-0 items-center gap-2 border-b border-[var(--border)] px-3.5">
+        <MessageSquare size={14} className="text-[var(--accent)]" />
+        <span className="text-[12.5px] font-semibold tracking-tight">{t("chat.title")}</span>
+        <span className="chip ml-auto h-[22px] gap-1.5 px-2 text-[11px]">
           {working ? (
-            <Spinner size={8} />
+            <Spinner size={10} />
           ) : (
             <span
               className={`status-dot ${agent?.phase === "error" ? "danger" : configured ? "success" : "warning"}`}
@@ -485,7 +486,7 @@ export function ChatPanel() {
 
       <div
         ref={scrollRef}
-        className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-2.5 py-3"
+        className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3.5"
         onScroll={(event) => {
           const element = event.currentTarget;
           // Treat "near the bottom" as within half a bubble so programmatic
@@ -495,12 +496,12 @@ export function ChatPanel() {
         }}
       >
         {messages.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center px-3 text-center">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-[var(--border)] bg-[var(--accent-soft)] text-[var(--accent)]">
+          <div className="flex h-full flex-col items-center justify-center px-4 text-center">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--accent-soft)] text-[var(--accent)]">
               <Sparkles size={20} />
             </div>
-            <div className="mt-3 text-[11px] font-bold">{t("chat.emptyTitle")}</div>
-            <p className="mt-1 max-w-[220px] text-[9.5px] leading-relaxed text-[var(--faint)]">
+            <div className="mt-3 text-[13px] font-semibold">{t("chat.emptyTitle")}</div>
+            <p className="mt-1.5 max-w-[260px] text-[12px] leading-relaxed text-[var(--muted)]">
               {configured ? t("chat.emptyDetail") : t("chat.emptyDetailNoProvider")}
             </p>
           </div>
@@ -511,21 +512,21 @@ export function ChatPanel() {
         <ScanActivity />
       </div>
 
-      <div className="shrink-0 border-t border-[var(--border)] p-2.5">
+      <div className="shrink-0 border-t border-[var(--border)] p-3">
         {reviewing ? (
-          <div className="mb-2 flex items-start gap-1.5 rounded-lg border border-amber-300/20 bg-amber-300/[0.05] px-2 py-1.5 text-[8.5px] leading-relaxed text-[var(--muted)]">
-            <ShieldCheck size={10} className="mt-0.5 shrink-0 text-[var(--warning)]" />
+          <div className="mb-2.5 flex items-start gap-2 rounded-lg border border-[var(--warning)]/25 bg-[var(--warning)]/[0.06] px-2.5 py-2 text-[11.5px] leading-relaxed text-[var(--muted)]">
+            <ShieldCheck size={13} className="mt-0.5 shrink-0 text-[var(--warning)]" />
             {t("chat.reviewPrompt", {
               ordinal: ordinalLabel(nextOrdinal(app?.snapshot)),
             })}
           </div>
         ) : null}
         {!configured ? (
-          <div className="mb-2 flex items-start gap-2 rounded-lg border border-amber-300/20 bg-amber-300/[0.05] px-2 py-1.5 text-[8.5px] leading-relaxed text-[var(--muted)]">
-            <Sparkles size={10} className="mt-0.5 shrink-0 text-[var(--warning)]" />
+          <div className="mb-2.5 flex items-start gap-2 rounded-lg border border-[var(--warning)]/25 bg-[var(--warning)]/[0.06] px-2.5 py-2 text-[11.5px] leading-relaxed text-[var(--muted)]">
+            <Sparkles size={13} className="mt-0.5 shrink-0 text-[var(--warning)]" />
             <span className="min-w-0 flex-1">{t("chat.providerRequired")}</span>
             <button
-              className="btn h-6 shrink-0 px-2 text-[8px]"
+              className="btn h-7 shrink-0 px-2.5 text-[11px]"
               onClick={() => openSettings("provider")}
             >
               {t("chat.configureProvider")}
@@ -533,11 +534,12 @@ export function ChatPanel() {
           </div>
         ) : null}
         {queue.length > 0 ? (
-          <div className="mb-2 rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] px-2 py-1.5">
-            <div className="flex items-center gap-1.5 text-[8.5px] text-[var(--muted)]">
-              <Clock size={10} className="shrink-0 text-[var(--accent)]" />
+          <div className="mb-2.5 rounded-lg border border-[var(--border)] bg-[var(--panel-strong)] px-2.5 py-2">
+            <div className="flex items-center gap-1.5 text-[11px] text-[var(--muted)]">
+              <Clock size={12} className="shrink-0 text-[var(--accent)]" />
               <span className="min-w-0 flex-1 truncate">
-                {t("chat.queued", { count: queue.length })}
+                {t("chat.queued", { count: queue.length })}{" "}
+                <span className="text-[var(--faint)]">{t("chat.queued.note")}</span>
               </span>
               <button
                 className="shrink-0 text-[var(--faint)] transition-colors hover:text-[var(--danger)]"
@@ -545,16 +547,16 @@ export function ChatPanel() {
                 title={t("chat.clearQueue")}
                 aria-label={t("chat.clearQueue")}
               >
-                <X size={10} />
+                <X size={12} />
               </button>
             </div>
-            <ul className="mt-1 space-y-1">
+            <ul className="mt-1.5 space-y-1">
               {queue.map((turn, index) => (
                 <li
                   key={index}
-                  className="flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--panel)]/60 px-1.5 py-1 text-[8.5px]"
+                  className="flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--panel)] px-2 py-1 text-[11px]"
                 >
-                  <span className="shrink-0 font-mono-ui text-[7.5px] text-[var(--faint)]">
+                  <span className="shrink-0 font-mono-ui text-[10.5px] text-[var(--faint)]">
                     {index + 1}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-[var(--muted)]">{turn.text}</span>
@@ -565,7 +567,7 @@ export function ChatPanel() {
                     title={t("chat.queueMoveUp")}
                     aria-label={t("chat.queueMoveUp")}
                   >
-                    <ArrowUp size={10} />
+                    <ArrowUp size={11} />
                   </button>
                   <button
                     className="shrink-0 text-[var(--faint)] transition-colors hover:text-[var(--text)] disabled:opacity-30"
@@ -574,7 +576,7 @@ export function ChatPanel() {
                     title={t("chat.queueMoveDown")}
                     aria-label={t("chat.queueMoveDown")}
                   >
-                    <ArrowDown size={10} />
+                    <ArrowDown size={11} />
                   </button>
                   <button
                     className="shrink-0 text-[var(--faint)] transition-colors hover:text-[var(--danger)]"
@@ -582,7 +584,7 @@ export function ChatPanel() {
                     title={t("chat.queueRemove")}
                     aria-label={t("chat.queueRemove")}
                   >
-                    <X size={10} />
+                    <X size={11} />
                   </button>
                 </li>
               ))}

@@ -52,12 +52,12 @@ Jin 把顺序反过来：你审的是**意图和影响面**，不是 800 行 dif
 
 ## 它和别家怎么比
 
-| | 核心思路 | 强项 | Jin 的不同 |
-| --- | --- | --- | --- |
-| **Codex** | 沙箱执行 + 审批策略 | 安全模型、稳定的补丁 | Jin 在任何代码前多一道"意图层"闸门 |
-| **OpenCode** | 广 provider、工具、会话 | 功能广 | Jin 把上下文收窄到符号级事实，而非整仓 |
-| **Claude Code** | 强模型 + hooks/子代理 | agentic 能力 | Jin 审的是**意图**不是代码；验证循环内置 |
-| **Jin** | **架构闸门优先** | 可审的变更 + 受限编辑 + 自修 + 版本化 | 验收前移到意图层 |
+|                 | 核心思路                | 强项                                  | Jin 的不同                               |
+| --------------- | ----------------------- | ------------------------------------- | ---------------------------------------- |
+| **Codex**       | 沙箱执行 + 审批策略     | 安全模型、稳定的补丁                  | Jin 在任何代码前多一道"意图层"闸门       |
+| **OpenCode**    | 广 provider、工具、会话 | 功能广                                | Jin 把上下文收窄到符号级事实，而非整仓   |
+| **Claude Code** | 强模型 + hooks/子代理   | agentic 能力                          | Jin 审的是**意图**不是代码；验证循环内置 |
+| **Jin**         | **架构闸门优先**        | 可审的变更 + 受限编辑 + 自修 + 版本化 | 验收前移到意图层                         |
 
 差异的完整讲解见 [docs/overview.zh-CN.md](docs/overview.zh-CN.md)。
 
@@ -181,13 +181,13 @@ pnpm run jin:init --name "sample-app" --languages typescript,react
 
 ## 文档
 
-| 文档 | 内容 |
-| --- | --- |
-| [快速上手](docs/getting-started.zh-CN.md) | 首次运行、配置 Provider、完成第一个被批准的变更 |
+| 文档                                       | 内容                                                            |
+| ------------------------------------------ | --------------------------------------------------------------- |
+| [快速上手](docs/getting-started.zh-CN.md)  | 首次运行、配置 Provider、完成第一个被批准的变更                 |
 | [概览：优势与局限](docs/overview.zh-CN.md) | Jin 适合/不适合的场景，以及与 Codex/OpenCode/Claude Code 的对比 |
-| [Provider 与模型](docs/providers.zh-CN.md) | 支持的协议、2026 模型预设、自定义请求头、搜索端点 |
-| [WAL 格式](docs/wal.zh-CN.md) | `.jin/wal.jsonl` 架构账本、记录、版本与 Git 合并驱动 |
-| [AGENTS.md 规则](docs/agents-md.zh-CN.md) | 两层规则文件、注入位置，以及语言规则如何落实到生成的意图 |
+| [Provider 与模型](docs/providers.zh-CN.md) | 支持的协议、2026 模型预设、自定义请求头、搜索端点               |
+| [WAL 格式](docs/wal.zh-CN.md)              | `.jin/wal.jsonl` 架构账本、记录、版本与 Git 合并驱动            |
+| [AGENTS.md 规则](docs/agents-md.zh-CN.md)  | 两层规则文件、注入位置，以及语言规则如何落实到生成的意图        |
 
 ## 从源码构建
 

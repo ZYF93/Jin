@@ -1,10 +1,7 @@
 import type { ProviderSettings } from "./ipc";
 
 /** The minimum provider shape needed to decide whether Jin can call a model. */
-export type ProviderIdentity = Pick<
-  ProviderSettings,
-  "kind" | "baseUrl" | "model"
->;
+export type ProviderIdentity = Pick<ProviderSettings, "kind" | "baseUrl" | "model">;
 
 /**
  * A provider is configured only when the user has supplied both an endpoint

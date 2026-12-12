@@ -17,13 +17,13 @@
 
 ## 2. Identity
 
-| Id | Shape | Notes |
-| --- | --- | --- |
-| Record id | ULID | Content-addressed in combination with `hash`. |
-| Version id | ULID | One turn / one approval unit. |
-| Intent id | ULID | One per version in v1. |
-| Node/edge id | ULID | Stable across file moves and renames. |
-| UI ordinal | integer | Derived at fold time; never used as the real id. |
+| Id           | Shape   | Notes                                            |
+| ------------ | ------- | ------------------------------------------------ |
+| Record id    | ULID    | Content-addressed in combination with `hash`.    |
+| Version id   | ULID    | One turn / one approval unit.                    |
+| Intent id    | ULID    | One per version in v1.                           |
+| Node/edge id | ULID    | Stable across file moves and renames.            |
+| UI ordinal   | integer | Derived at fold time; never used as the real id. |
 
 ULIDs are 26-character Crockford base32. They are sortable by creation time,
 but ordering inside the WAL still uses the HLC.
@@ -192,16 +192,16 @@ The current snapshot is produced by:
 
 ## 6. Conflicts
 
-| Conflict | Cause | Result |
-| --- | --- | --- |
-| `duplicate-id` | same record id, different hash | fatal merge error |
-| `missing-parent` | parent not present in the union | fatal merge error |
-| `cycle` | parent graph has a cycle | fatal merge error |
-| `missing-intent` | op/touch/decision without intent | record ignored |
-| `missing-node` | op targets a missing node | version `conflicted` |
-| `missing-edge` | edge removal targets a missing edge | version `conflicted` |
-| `stale-write` | `beforeHash` no longer matches | version `conflicted` |
-| `approval-mismatch` | `diffHash` does not match | version `conflicted` |
+| Conflict            | Cause                               | Result               |
+| ------------------- | ----------------------------------- | -------------------- |
+| `duplicate-id`      | same record id, different hash      | fatal merge error    |
+| `missing-parent`    | parent not present in the union     | fatal merge error    |
+| `cycle`             | parent graph has a cycle            | fatal merge error    |
+| `missing-intent`    | op/touch/decision without intent    | record ignored       |
+| `missing-node`      | op targets a missing node           | version `conflicted` |
+| `missing-edge`      | edge removal targets a missing edge | version `conflicted` |
+| `stale-write`       | `beforeHash` no longer matches      | version `conflicted` |
+| `approval-mismatch` | `diffHash` does not match           | version `conflicted` |
 
 `conflicted` versions remain in history. The desktop app turns them into a merge
 intent so a human can resolve them; the WAL is not rewritten silently.

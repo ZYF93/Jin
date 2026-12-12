@@ -1,17 +1,10 @@
 import type { ArchDiff, ChangeKind, RiskHint } from "../../shared/arch/diff";
 import type { MessageKey } from "../../shared/i18n";
 import type { NodeStatus } from "../../shared/ledger/types";
-import type {
-  ArchSnapshot,
-  ProposalView,
-  VersionStatus,
-} from "../../shared/ipc";
+import type { ArchSnapshot, ProposalView, VersionStatus } from "../../shared/ipc";
 import { localeTag, t } from "./i18n";
 
-type Translator = (
-  key: MessageKey,
-  params?: Record<string, string | number | undefined>,
-) => string;
+type Translator = (key: MessageKey, params?: Record<string, string | number | undefined>) => string;
 
 /** Localized approval-risk copy. Unknown future hints keep their stored text. */
 export function riskText(
@@ -263,11 +256,7 @@ export function formatCost(value: number, priced: boolean): string {
   return `$${value.toFixed(2)}`;
 }
 
-export function formatCountLabel(
-  value: number,
-  singular: string,
-  plural = `${singular}s`,
-): string {
+export function formatCountLabel(value: number, singular: string, plural = `${singular}s`): string {
   return `${formatCount(value)} ${value === 1 ? singular : plural}`;
 }
 

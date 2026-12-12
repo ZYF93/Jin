@@ -10,15 +10,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import type {
-  MarketplaceExtension,
-  MarketplaceSearchResult,
-} from "../../../shared/ipc";
+import type { MarketplaceExtension, MarketplaceSearchResult } from "../../../shared/ipc";
 import type { LanguageServerSpec } from "./registry";
 import { extractZip } from "./zip";
 
-const GALLERY_URL =
-  "https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery";
+const GALLERY_URL = "https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery";
 const GALLERY_HEADERS = {
   accept: "application/json;api-version=7.2-preview.1",
   "content-type": "application/json",
@@ -263,10 +259,7 @@ function stringValue(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-export function platformKey(
-  platform = process.platform,
-  arch = process.arch,
-): string {
+export function platformKey(platform = process.platform, arch = process.arch): string {
   return `${platform}-${arch}`;
 }
 
@@ -282,12 +275,8 @@ export function pickVersion(
 }
 
 function statValue(extension: GalleryExtension, name: string): number {
-  const found = extension.statistics?.find(
-    (statistic) => statistic.statisticName === name,
-  );
-  return typeof found?.value === "number" && Number.isFinite(found.value)
-    ? found.value
-    : 0;
+  const found = extension.statistics?.find((statistic) => statistic.statisticName === name);
+  return typeof found?.value === "number" && Number.isFinite(found.value) ? found.value : 0;
 }
 
 function extensionIdOf(extension: GalleryExtension): string {
@@ -308,12 +297,9 @@ export function marketplaceExtension(
   if (!version?.version) return null;
   const files = version.files ?? [];
   const iconUrl =
-    files.find(
-      (file) => file.assetType === "Microsoft.VisualStudio.Services.Icons.Default",
-    )?.source ??
-    files.find(
-      (file) => file.assetType === "Microsoft.VisualStudio.Services.Icons.Small",
-    )?.source;
+    files.find((file) => file.assetType === "Microsoft.VisualStudio.Services.Icons.Default")
+      ?.source ??
+    files.find((file) => file.assetType === "Microsoft.VisualStudio.Services.Icons.Small")?.source;
   return {
     id: `${publisher}.${name}`,
     publisher,
@@ -352,11 +338,7 @@ function parseSearchResponse(
   const byId = new Map(installed.map((record) => [record.id, record]));
   const extensions = (result?.extensions ?? [])
     .map((extension) =>
-      marketplaceExtension(
-        extension,
-        byId.get(extensionIdOf(extension)),
-        platform,
-      ),
+      marketplaceExtension(extension, byId.get(extensionIdOf(extension)), platform),
     )
     .filter((extension): extension is MarketplaceExtension => extension !== null);
   return { total: count || extensions.length, extensions };
@@ -377,10 +359,7 @@ function safeDownloadUrl(value: string): boolean {
   }
 }
 
-async function readLimited(
-  response: Response,
-  limit: number,
-): Promise<Buffer> {
+async function readLimited(response: Response, limit: number): Promise<Buffer> {
   const declared = Number(response.headers.get("content-length") ?? 0);
   if (declared > limit) {
     throw new Error("The VSIX download is larger than Jin's safety limit.");
@@ -413,9 +392,7 @@ function languageInfo(packageJson: Record<string, unknown>): {
   extensions: string[];
 } {
   const contributes = asRecord(packageJson.contributes);
-  const languages = Array.isArray(contributes?.languages)
-    ? contributes.languages
-    : [];
+  const languages = Array.isArray(contributes?.languages) ? contributes.languages : [];
   const extensions = new Set<string>();
   let language = "";
   for (const item of languages) {
@@ -500,18 +477,13 @@ export function detectStandaloneServer(
       args: candidate.args ?? [],
       language:
         candidate.language ??
-        (info.language ||
-          LANGUAGE_NAMES[candidate.extensions?.[0] ?? ""] ||
-          extensionId),
-      extensions:
-        candidate.extensions ??
-        (info.extensions.length > 0 ? info.extensions : [".py"]),
+        (info.language || LANGUAGE_NAMES[candidate.extensions?.[0] ?? ""] || extensionId),
+      extensions: candidate.extensions ?? (info.extensions.length > 0 ? info.extensions : [".py"]),
     };
   }
 
   const wanted = new Set<string>();
-  const extensions =
-    info.extensions.length > 0 ? info.extensions : Object.keys(LANGUAGE_NAMES);
+  const extensions = info.extensions.length > 0 ? info.extensions : Object.keys(LANGUAGE_NAMES);
   for (const extension of extensions) {
     for (const name of SERVER_BASENAMES_BY_EXTENSION[extension] ?? []) {
       wanted.add(name.toLowerCase());
@@ -555,13 +527,15 @@ export function detectStandaloneServer(
   const selected: { path: string; score: number } = best;
   const lower = basename(selected.path).toLowerCase();
   const kind: "binary" | "node" =
-    lower.endsWith(".js") || lower.endsWith(".cjs") || lower.endsWith(".mjs")
-      ? "node"
-      : "binary";
+    lower.endsWith(".js") || lower.endsWith(".cjs") || lower.endsWith(".mjs") ? "node" : "binary";
   const extension =
-    extensions.find((candidate) => SERVER_BASENAMES_BY_EXTENSION[candidate]?.some(
-      (name) => aliases.has(name.toLowerCase()) && selected.path.toLowerCase().includes(name.toLowerCase()),
-    )) ??
+    extensions.find((candidate) =>
+      SERVER_BASENAMES_BY_EXTENSION[candidate]?.some(
+        (name) =>
+          aliases.has(name.toLowerCase()) &&
+          selected.path.toLowerCase().includes(name.toLowerCase()),
+      ),
+    ) ??
     extensions[0] ??
     ".ts";
   return {
@@ -654,11 +628,7 @@ export class LspMarketplace {
           // Pylance (and some other VS Code servers) refuse to start unless
           // both Electron/Node env markers and a client process id are present.
           // This is the same launch contract the VS Code extension uses.
-          args: [
-            absolute,
-            ...record.args,
-            `--clientProcessId=${process.pid}`,
-          ],
+          args: [absolute, ...record.args, `--clientProcessId=${process.pid}`],
           env: {
             ELECTRON_RUN_AS_NODE: "1",
             VSCODE_NLS_CONFIG: JSON.stringify({
@@ -774,11 +744,7 @@ export class LspMarketplace {
       throw new Error("The Marketplace returned an unsafe VSIX download URL.");
     }
 
-    const tempRoot = join(
-      this.root,
-      ".tmp",
-      `${safeId(id)}-${version.version}-${Date.now()}`,
-    );
+    const tempRoot = join(this.root, ".tmp", `${safeId(id)}-${version.version}-${Date.now()}`);
     const extracted = join(tempRoot, "extracted");
     mkdirSync(extracted, { recursive: true });
     try {
@@ -834,12 +800,10 @@ export class LspMarketplace {
       }
       const files = version.files ?? [];
       const iconUrl =
-        files.find(
-          (file) => file.assetType === "Microsoft.VisualStudio.Services.Icons.Default",
-        )?.source ??
-        files.find(
-          (file) => file.assetType === "Microsoft.VisualStudio.Services.Icons.Small",
-        )?.source;
+        files.find((file) => file.assetType === "Microsoft.VisualStudio.Services.Icons.Default")
+          ?.source ??
+        files.find((file) => file.assetType === "Microsoft.VisualStudio.Services.Icons.Small")
+          ?.source;
       const record: InstalledLspRecord = {
         id,
         publisher: stringValue(extension.publisher?.publisherName),
@@ -870,9 +834,7 @@ export class LspMarketplace {
 
   uninstall(id: string): InstalledLspRecord | null {
     const records = this.records();
-    const record = records.find(
-      (candidate) => candidate.id.toLowerCase() === id.toLowerCase(),
-    );
+    const record = records.find((candidate) => candidate.id.toLowerCase() === id.toLowerCase());
     if (!record) return null;
     rmSync(record.directory, { recursive: true, force: true });
     this.writeRecords(

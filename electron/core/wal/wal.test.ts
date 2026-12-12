@@ -43,11 +43,7 @@ function nextHlc(): string {
   });
 }
 
-function makeNode(
-  id: string,
-  name: string,
-  overrides: Partial<ArchNodeDraft> = {},
-): ArchNodeDraft {
+function makeNode(id: string, name: string, overrides: Partial<ArchNodeDraft> = {}): ArchNodeDraft {
   return {
     id,
     level: "L1",
@@ -76,11 +72,7 @@ function makeFacet(id: string, parentId: string, name: string): ArchNodeDraft {
   });
 }
 
-function makeIntent(
-  versionId: string,
-  title: string,
-  nodeIntents: NodeIntent[] = [],
-): Intent {
+function makeIntent(versionId: string, title: string, nodeIntents: NodeIntent[] = []): Intent {
   return {
     id: nextId(),
     versionId,
@@ -195,17 +187,12 @@ describe("foldWal", () => {
       },
     ]);
     const intentRec = intentRecord(intent);
-    const op = opRecord(
-      versionId,
-      { op: "node.add", node: makeNode(nodeId, "ChatPanel") },
-      [intentRec.id],
-    );
-    const decision = decisionRecord(
-      versionId,
-      "approved",
-      diffHashForVersion(intent, [op], []),
-      [op.id],
-    );
+    const op = opRecord(versionId, { op: "node.add", node: makeNode(nodeId, "ChatPanel") }, [
+      intentRec.id,
+    ]);
+    const decision = decisionRecord(versionId, "approved", diffHashForVersion(intent, [op], []), [
+      op.id,
+    ]);
 
     const result = foldWal([intentRec, op, decision]);
 
@@ -300,13 +287,9 @@ describe("foldWal", () => {
 
     const touchIntent = makeIntent(touchVersion, "Tweak click handling");
     const touchIntentRec = intentRecord(touchIntent, [baseDecision.id]);
-    const touch = makeTouch(
-      touchVersion,
-      touchIntent.id,
-      componentId,
-      methodId,
-      [touchIntentRec.id],
-    );
+    const touch = makeTouch(touchVersion, touchIntent.id, componentId, methodId, [
+      touchIntentRec.id,
+    ]);
     const touchDecision = decisionRecord(
       touchVersion,
       "approved",
@@ -336,25 +319,16 @@ describe("foldWal", () => {
     const nodeId = nextId();
     const intent = makeIntent(versionId, "Tampered");
     const intentRec = intentRecord(intent);
-    const op = opRecord(
-      versionId,
-      { op: "node.add", node: makeNode(nodeId, "TamperedNode") },
-      [intentRec.id],
-    );
-    const decision = decisionRecord(
-      versionId,
-      "approved",
-      hashValue({ tampered: true }),
-      [op.id],
-    );
+    const op = opRecord(versionId, { op: "node.add", node: makeNode(nodeId, "TamperedNode") }, [
+      intentRec.id,
+    ]);
+    const decision = decisionRecord(versionId, "approved", hashValue({ tampered: true }), [op.id]);
 
     const result = foldWal([intentRec, op, decision]);
 
     expect(result.snapshot.nodes[nodeId]).toBeUndefined();
     expect(result.snapshot.versions[versionId]?.status).toBe("conflicted");
-    expect(
-      result.conflicts.some((conflict) => conflict.code === "approval-mismatch"),
-    ).toBe(true);
+    expect(result.conflicts.some((conflict) => conflict.code === "approval-mismatch")).toBe(true);
   });
 
   it("detects cycles in the causal graph", () => {
@@ -382,9 +356,7 @@ describe("foldWal", () => {
 
     const result = foldWal([recordA, recordB]);
 
-    expect(result.conflicts.some((conflict) => conflict.code === "cycle")).toBe(
-      true,
-    );
+    expect(result.conflicts.some((conflict) => conflict.code === "cycle")).toBe(true);
     expect(result.snapshot.nodes).toEqual({});
   });
 });
@@ -398,37 +370,23 @@ describe("mergeWalRecords", () => {
 
     const intentA = makeIntent(versionA, "Branch A");
     const intentARec = intentRecord(intentA);
-    const opA = opRecord(
-      versionA,
-      { op: "node.add", node: makeNode(nodeA, "NodeA") },
-      [intentARec.id],
-    );
-    const decisionA = decisionRecord(
-      versionA,
-      "approved",
-      diffHashForVersion(intentA, [opA], []),
-      [opA.id],
-    );
+    const opA = opRecord(versionA, { op: "node.add", node: makeNode(nodeA, "NodeA") }, [
+      intentARec.id,
+    ]);
+    const decisionA = decisionRecord(versionA, "approved", diffHashForVersion(intentA, [opA], []), [
+      opA.id,
+    ]);
 
     const intentB = makeIntent(versionB, "Branch B");
     const intentBRec = intentRecord(intentB);
-    const opB = opRecord(
-      versionB,
-      { op: "node.add", node: makeNode(nodeB, "NodeB") },
-      [intentBRec.id],
-    );
-    const decisionB = decisionRecord(
-      versionB,
-      "approved",
-      diffHashForVersion(intentB, [opB], []),
-      [opB.id],
-    );
+    const opB = opRecord(versionB, { op: "node.add", node: makeNode(nodeB, "NodeB") }, [
+      intentBRec.id,
+    ]);
+    const decisionB = decisionRecord(versionB, "approved", diffHashForVersion(intentB, [opB], []), [
+      opB.id,
+    ]);
 
-    const merged = mergeWalRecords(
-      [],
-      [intentARec, opA, decisionA],
-      [intentBRec, opB, decisionB],
-    );
+    const merged = mergeWalRecords([], [intentARec, opA, decisionA], [intentBRec, opB, decisionB]);
 
     expect(merged.parseErrors).toEqual([]);
     expect(merged.conflicts).toEqual([]);
@@ -446,11 +404,9 @@ describe("mergeWalRecords", () => {
 
     const baseIntent = makeIntent(baseVersion, "Base");
     const baseIntentRec = intentRecord(baseIntent);
-    const baseOp = opRecord(
-      baseVersion,
-      { op: "node.add", node: makeNode(nodeId, "BaseNode") },
-      [baseIntentRec.id],
-    );
+    const baseOp = opRecord(baseVersion, { op: "node.add", node: makeNode(nodeId, "BaseNode") }, [
+      baseIntentRec.id,
+    ]);
     const baseDecision = decisionRecord(
       baseVersion,
       "approved",
@@ -507,9 +463,7 @@ describe("mergeWalRecords", () => {
       [intentBRec, opB, decisionB],
     );
 
-    expect(
-      merged.conflicts.some((conflict) => conflict.code === "stale-write"),
-    ).toBe(true);
+    expect(merged.conflicts.some((conflict) => conflict.code === "stale-write")).toBe(true);
     const stale = merged.conflicts.find((conflict) => conflict.code === "stale-write");
     expect(stale?.versionId).toBe(branchBVersion);
     expect(merged.snapshot.versions[branchBVersion]?.status).toBe("conflicted");
@@ -526,17 +480,12 @@ describe("WAL IO", () => {
       const nodeId = nextId();
       const intent = makeIntent(versionId, "IO");
       const intentRec = intentRecord(intent);
-      const op = opRecord(
-        versionId,
-        { op: "node.add", node: makeNode(nodeId, "IONode") },
-        [intentRec.id],
-      );
-      const decision = decisionRecord(
-        versionId,
-        "approved",
-        diffHashForVersion(intent, [op], []),
-        [op.id],
-      );
+      const op = opRecord(versionId, { op: "node.add", node: makeNode(nodeId, "IONode") }, [
+        intentRec.id,
+      ]);
+      const decision = decisionRecord(versionId, "approved", diffHashForVersion(intent, [op], []), [
+        op.id,
+      ]);
 
       appendRecord(path, intentRec);
       appendRecord(path, op);
@@ -565,11 +514,9 @@ describe("WAL IO", () => {
       const nodeId = nextId();
       const intent = makeIntent(versionId, "Batch IO");
       const intentRec = intentRecord(intent);
-      const op = opRecord(
-        versionId,
-        { op: "node.add", node: makeNode(nodeId, "BatchNode") },
-        [intentRec.id],
-      );
+      const op = opRecord(versionId, { op: "node.add", node: makeNode(nodeId, "BatchNode") }, [
+        intentRec.id,
+      ]);
 
       appendRecords(path, [intentRec, op]);
       const loaded = loadWal(path);
@@ -577,9 +524,7 @@ describe("WAL IO", () => {
       expect(loaded.records).toHaveLength(2);
 
       const invalid = { ...op, hash: "sha256:not-the-record-hash" };
-      expect(() => appendRecords(badPath, [intentRec, invalid])).toThrow(
-        /invalid WAL record/,
-      );
+      expect(() => appendRecords(badPath, [intentRec, invalid])).toThrow(/invalid WAL record/);
       expect(existsSync(badPath)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });

@@ -41,8 +41,10 @@ function readSkill(path: string, scope: SkillInfo["scope"]): SkillDocument | nul
     const description =
       typeof parsed.data.description === "string" && parsed.data.description.trim()
         ? parsed.data.description.trim()
-        : parsed.body.split("\n").find((line) => line.trim())?.slice(0, 300) ??
-          "Project skill";
+        : (parsed.body
+            .split("\n")
+            .find((line) => line.trim())
+            ?.slice(0, 300) ?? "Project skill");
     return {
       info: { name, description, scope, path },
       content: parsed.body,
@@ -119,9 +121,7 @@ export class SkillManager {
         documents.push(document);
       }
     }
-    return documents.sort((left, right) =>
-      left.info.name.localeCompare(right.info.name),
-    );
+    return documents.sort((left, right) => left.info.name.localeCompare(right.info.name));
   }
 
   list(): SkillInfo[] {
@@ -145,11 +145,9 @@ export class SkillManager {
       .filter((term) => term.length > 2);
     const scored = this.listDocuments()
       .map((document) => {
-        const haystack = `${document.info.name}\n${document.info.description}\n${document.content}`.toLowerCase();
-        const score = terms.reduce(
-          (sum, term) => sum + (haystack.includes(term) ? 1 : 0),
-          0,
-        );
+        const haystack =
+          `${document.info.name}\n${document.info.description}\n${document.content}`.toLowerCase();
+        const score = terms.reduce((sum, term) => sum + (haystack.includes(term) ? 1 : 0), 0);
         return { document, score };
       })
       .filter((entry) => entry.score > 0)

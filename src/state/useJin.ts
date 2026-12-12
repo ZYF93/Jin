@@ -361,7 +361,7 @@ export const useJin = create<JinStore>((set, get) => {
     leftTab: "intents",
     selectedNodeId: null,
     focusNodeId: null,
-    demoGraph: false,
+    demoGraph: new URLSearchParams(window.location.search).get("demo") === "1",
     settingsOpen: false,
     settingsTab: "general",
     commandOpen: false,
@@ -396,6 +396,12 @@ export const useJin = create<JinStore>((set, get) => {
       started = (async () => {
         try {
           if (!window.jin) {
+            // Browser preview without the Electron preload bridge: fall back to
+            // the built-in demo graph so the UI can be reviewed in a web tab.
+            if (new URLSearchParams(window.location.search).get("demo") === "1") {
+              set({ ready: true, demoGraph: true });
+              return;
+            }
             throw new Error(t("error.preload"));
           }
           unsubscribe?.();

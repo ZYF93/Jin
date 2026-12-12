@@ -21,7 +21,6 @@ import {
   Sparkles,
   Terminal,
   Trash2,
-  User,
   Users,
   Wrench,
 } from "lucide-react";
@@ -48,7 +47,7 @@ import { copyText, formatCount } from "../lib/utils";
 import { useJin } from "../state/useJin";
 import { ModelField } from "./ModelField";
 import { presetFor } from "../../shared/model-presets";
-import { Modal, ModalHeader, SectionLabel, Spinner } from "./ui";
+import { Modal, ModalHeader, SectionLabel, Spinner, ToggleSwitch } from "./ui";
 
 const TABS: Array<{ id: SettingsTab; label: MessageKey; icon: typeof Cpu }> = [
   { id: "general", label: "settings.tab.general", icon: SlidersHorizontal },
@@ -207,11 +206,11 @@ function RulesSection() {
   return (
     <section>
       <SectionLabel>{t("settings.rules")}</SectionLabel>
-      <p className="mt-1 text-[9.5px] leading-relaxed text-[var(--faint)]">
+      <p className="mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
         {t("settings.rulesHint")}
       </p>
       <textarea
-        className="field mt-3 h-36 resize-y font-mono-ui text-[10px]"
+        className="field mt-3 h-36 resize-y font-mono-ui text-[11.5px]"
         value={content}
         onChange={(event) => setContent(event.target.value)}
         placeholder={
@@ -221,18 +220,18 @@ function RulesSection() {
       />
       <div className="mt-2 flex items-center gap-2">
         <button
-          className="btn btn-primary h-7 text-[9px]"
+          className="btn btn-primary h-8 text-[11px]"
           disabled={!dirty || saving}
           onClick={() => void save()}
         >
           {saving ? <Spinner size={9} /> : <Check size={10} />}
           {dirty ? t("settings.rulesSave") : t("settings.rulesSaved")}
         </button>
-        <code className="min-w-0 flex-1 truncate font-mono-ui text-[9px] text-[var(--faint)]">
+        <code className="min-w-0 flex-1 truncate font-mono-ui text-[11px] text-[var(--faint)]">
           {path || "…"}
         </code>
       </div>
-      {saveError ? <div className="mt-1 text-[9px] text-[var(--danger)]">{saveError}</div> : null}
+      {saveError ? <div className="mt-1 text-[11px] text-[var(--danger)]">{saveError}</div> : null}
       <div className="hint mt-2 flex items-start gap-1.5">
         <FileText size={9} className="mt-0.5 shrink-0" />
         <span className="min-w-0 break-all">
@@ -328,25 +327,24 @@ function GeneralTab({
             </div>
           </div>
         </div>
-        <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-lg border border-[var(--border)] px-3 py-2.5">
-          <input
-            type="checkbox"
-            className="mt-0.5 accent-cyan-300"
-            checked={draft.reduceMotion}
-            onChange={(event) => setDraft({ reduceMotion: event.target.checked })}
-          />
-          <span>
-            <span className="block text-[10.5px] font-semibold">{t("settings.reduceMotion")}</span>
-            <span className="mt-0.5 block text-[9px] leading-relaxed text-[var(--faint)]">
+        <div className="mt-3 flex items-center justify-between gap-2.5 rounded-lg border border-[var(--border)] px-3 py-2.5">
+          <div>
+            <div className="text-[11.5px] font-semibold">{t("settings.reduceMotion")}</div>
+            <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--faint)]">
               {t("settings.reduceMotionDetail")}
-            </span>
-          </span>
-        </label>
+            </div>
+          </div>
+          <ToggleSwitch
+            checked={draft.reduceMotion}
+            onToggle={(value) => setDraft({ reduceMotion: value })}
+            label={t("settings.reduceMotion")}
+          />
+        </div>
       </section>
 
       <section>
         <SectionLabel>{t("settings.identity")}</SectionLabel>
-        <p className="mt-1 text-[9.5px] leading-relaxed text-[var(--faint)]">
+        <p className="mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
           {t("settings.identityDetail")}
         </p>
         <div className="mt-2 grid gap-3 sm:grid-cols-2">
@@ -371,7 +369,7 @@ function GeneralTab({
         </div>
         <div className="mt-2">
           <div className="label">{t("settings.actorId")}</div>
-          <div className="font-mono-ui rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] px-2.5 py-2 text-[9px] text-[var(--faint)]">
+          <div className="font-mono-ui rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] px-2.5 py-2 text-[11px] text-[var(--faint)]">
             {settings.identity.actorId}
           </div>
         </div>
@@ -388,24 +386,24 @@ function GeneralTab({
                 <span className="chip ml-auto">{app.project.gitBranch}</span>
               ) : null}
             </div>
-            <div className="font-mono-ui mt-1 truncate text-[9px] text-[var(--faint)]">
+            <div className="font-mono-ui mt-1 truncate text-[11px] text-[var(--faint)]">
               {app.project.root}
             </div>
             <div className="mt-2 flex flex-wrap gap-1">
               {app.project.languages.map((language) => (
-                <span key={language} className="chip h-[19px] text-[8px]">
+                <span key={language} className="chip text-[10px]">
                   {language}
                 </span>
               ))}
-              <span className="chip h-[19px] text-[8px]">
+              <span className="chip text-[10px]">
                 {t("settings.filesScanned", { count: app.scan.files })}
               </span>
-              <span className="chip h-[19px] text-[8px]">
+              <span className="chip text-[10px]">
                 {t("settings.walRecordCount", { count: app.wal.records })}
               </span>
             </div>
             <button
-              className="btn mt-3 h-7 text-[9px]"
+              className="btn mt-3 h-7 text-[11px]"
               disabled={Boolean(busy)}
               onClick={() => {
                 void closeProject();
@@ -416,7 +414,7 @@ function GeneralTab({
             </button>
           </div>
         ) : (
-          <div className="mt-2 rounded-lg border border-dashed border-[var(--border)] px-3 py-3 text-[9.5px] text-[var(--faint)]">
+          <div className="mt-2 rounded-lg border border-dashed border-[var(--border)] px-3 py-3 text-[11px] text-[var(--faint)]">
             {t("settings.noProject")}
           </div>
         )}
@@ -424,7 +422,7 @@ function GeneralTab({
 
       <section>
         <SectionLabel>{t("settings.data")}</SectionLabel>
-        <div className="mt-2 grid gap-2 text-[9.5px] text-[var(--faint)]">
+        <div className="mt-2 grid gap-2 text-[11px] text-[var(--faint)]">
           <div className="flex items-center gap-2">
             <ShieldCheck size={11} className="text-[var(--success)]" />
             {t("settings.dataKeys")}
@@ -438,25 +436,22 @@ function GeneralTab({
 
       <section>
         <SectionLabel>{t("settings.updates")}</SectionLabel>
-        <p className="mt-1 text-[9.5px] leading-relaxed text-[var(--faint)]">
+        <p className="mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
           {t("settings.updatesDetail")}
         </p>
-        <label className="mt-2 flex cursor-pointer items-start gap-2.5 rounded-lg border border-[var(--border)] px-3 py-2.5">
-          <input
-            type="checkbox"
-            className="mt-0.5 accent-cyan-300"
-            checked={draft.updateAutoCheck}
-            onChange={(event) => setDraft({ updateAutoCheck: event.target.checked })}
-          />
-          <span>
-            <span className="block text-[10.5px] font-semibold">
-              {t("settings.updateAutoCheck")}
-            </span>
-            <span className="mt-0.5 block text-[9px] leading-relaxed text-[var(--faint)]">
+        <div className="mt-2 flex items-center justify-between gap-2.5 rounded-lg border border-[var(--border)] px-3 py-2.5">
+          <div>
+            <div className="text-[11.5px] font-semibold">{t("settings.updateAutoCheck")}</div>
+            <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--faint)]">
               {t("settings.updateAutoCheckDetail")}
-            </span>
-          </span>
-        </label>
+            </div>
+          </div>
+          <ToggleSwitch
+            checked={draft.updateAutoCheck}
+            onToggle={(value) => setDraft({ updateAutoCheck: value })}
+            label={t("settings.updateAutoCheck")}
+          />
+        </div>
         <div className="mt-3">
           <div className="label">{t("settings.updateFeed")}</div>
           <input
@@ -476,7 +471,7 @@ function GeneralTab({
                 className={`mt-0.5 shrink-0 text-[var(--accent)] ${checking ? "animate-spin" : ""}`}
               />
               <div className="min-w-0 flex-1">
-                <div className="text-[9.5px] leading-relaxed text-[var(--muted)]">
+                <div className="text-[11px] leading-relaxed text-[var(--muted)]">
                   {updateStatusText(update, t)}
                 </div>
                 {update.status === "downloading" ? (
@@ -491,7 +486,7 @@ function GeneralTab({
             </div>
             <div className="mt-2 flex flex-wrap gap-1.5">
               <button
-                className="btn h-7 text-[9px]"
+                className="btn h-8 text-[11px]"
                 disabled={!update.canCheck || checking}
                 onClick={() => void checkForUpdates()}
               >
@@ -500,7 +495,7 @@ function GeneralTab({
               </button>
               {update.canDownload ? (
                 <button
-                  className="btn btn-primary h-7 text-[9px]"
+                  className="btn btn-primary h-8 text-[11px]"
                   onClick={() => void downloadUpdate()}
                 >
                   <Download size={10} />
@@ -509,7 +504,7 @@ function GeneralTab({
               ) : null}
               {update.canInstall ? (
                 <button
-                  className="btn btn-primary h-7 text-[9px]"
+                  className="btn btn-primary h-8 text-[11px]"
                   onClick={() => void installUpdate()}
                 >
                   <Download size={10} />
@@ -559,7 +554,6 @@ function ProviderTab({
   const saveSettings = useJin((state) => state.saveSettings);
   const rtkStatus = useJin((state) => state.rtkStatus);
   const installRtk = useJin((state) => state.installRtk);
-  const openai = draft.providerKind === "openai-compatible";
   const [models, setModels] = useState<ProviderModel[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsMessage, setModelsMessage] = useState<string | null>(null);
@@ -643,48 +637,127 @@ function ProviderTab({
   const selectedModel = models.find((model) => model.id === draft.model);
   const efforts =
     selectedModel?.reasoningEfforts ?? (["auto", "low", "medium", "high"] as ReasoningEffort[]);
-  const effortHint = selectedModel
-    ? t(
-        selectedModel.reasoningSource === "remote"
-          ? "chat.effortRemote"
-          : selectedModel.reasoningSource === "inferred"
-            ? "chat.effortInferred"
-            : "chat.effortDefault",
-      )
-    : t("chat.effortHint");
 
   return (
     <div className="space-y-6">
+      {/* Provider Protocol — segmented control */}
       <section>
-        <SectionLabel>{t("settings.provider")}</SectionLabel>
-        <p className="mt-1 text-[9.5px] leading-relaxed text-[var(--faint)]">
-          {t("settings.providerDetail")}
-        </p>
-        <div className="mt-3 grid gap-3 sm:grid-cols-2">
-          <div>
-            <div className="label">{t("settings.kind")}</div>
-            <select
-              className="field"
-              value={draft.providerKind}
-              onChange={(event) =>
-                setDraft({
-                  providerKind: event.target.value as Draft["providerKind"],
-                })
-              }
+        <div className="label">{t("settings.protocol")}</div>
+        <div className="segmented w-full mt-1.5">
+          {(
+            [
+              ["none", t("settings.kind.short.none")],
+              ["openai-compatible", t("settings.kind.short.openai")],
+              ["openai-responses", t("settings.kind.short.responses")],
+              ["anthropic", t("settings.kind.short.anthropic")],
+              ["gemini", t("settings.kind.short.gemini")],
+              ["ollama", t("settings.kind.short.ollama")],
+            ] as const
+          ).map(([kind, label]) => (
+            <button
+              key={kind}
+              className={`flex-1 ${draft.providerKind === kind ? "active" : ""}`}
+              onClick={() => setDraft({ providerKind: kind as Draft["providerKind"] })}
             >
-              <option value="none">{t("settings.kind.none")}</option>
-              <option value="openai-compatible">{t("settings.kind.openai")}</option>
-              <option value="openai-responses">{t("settings.kind.responses")}</option>
-              <option value="anthropic">{t("settings.kind.anthropic")}</option>
-              <option value="gemini">{t("settings.kind.gemini")}</option>
-              <option value="ollama">{t("settings.kind.ollama")}</option>
-            </select>
+              {label}
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* Endpoint & Authentication — 2-col grid */}
+      <section>
+        <div className="label">{t("settings.endpoint")}</div>
+        <div className="mt-2 grid gap-3 sm:grid-cols-2">
+          <div>
+            <div className="label-row text-[var(--muted)] text-[11px] font-medium">
+              {t("settings.apiBase")}
+            </div>
+            <input
+              className="field font-mono-ui mt-1"
+              value={draft.baseUrl}
+              onChange={(event) => setDraft({ baseUrl: event.target.value })}
+              placeholder={
+                draft.providerKind === "anthropic"
+                  ? "https://api.anthropic.com"
+                  : draft.providerKind === "gemini"
+                    ? "https://generativelanguage.googleapis.com"
+                    : draft.providerKind === "ollama"
+                      ? "http://localhost:11434/v1"
+                      : "https://api.openai.com/v1"
+              }
+              disabled={draft.providerKind === "none"}
+              spellCheck={false}
+            />
+            <div className="hint mt-1">
+              {t(
+                draft.providerKind === "anthropic"
+                  ? "settings.baseUrlHint.anthropic"
+                  : draft.providerKind === "openai-responses"
+                    ? "settings.baseUrlHint.responses"
+                    : draft.providerKind === "gemini"
+                      ? "settings.baseUrlHint.gemini"
+                      : draft.providerKind === "ollama"
+                        ? "settings.baseUrlHint.ollama"
+                        : "settings.baseUrlHint",
+              )}
+            </div>
           </div>
           <div>
-            <div className="label label-row">
-              <span>{t("settings.model")}</span>
-              {modelsLoading ? <Spinner size={9} /> : null}
+            <div className="label-row text-[var(--muted)] text-[11px] font-medium">
+              <div className="flex items-center justify-between">
+                <span>{t("settings.apiKey")}</span>
+                {settings.provider.hasApiKey ? (
+                  <span className="chip chip-success h-[19px] px-1.5 text-[10px]">
+                    {t("settings.storedSecure")}
+                  </span>
+                ) : null}
+              </div>
             </div>
+            <div className="mt-1 flex gap-2">
+              <input
+                className="field font-mono-ui flex-1 min-w-0"
+                type="password"
+                value={apiKey}
+                onChange={(event) => {
+                  setApiKey(event.target.value);
+                  if (event.target.value) setClearKey(false);
+                }}
+                placeholder={
+                  settings.provider.hasApiKey
+                    ? t("settings.storedKeyPlaceholder")
+                    : t("settings.apiKeyPlaceholder")
+                }
+                autoComplete="off"
+                disabled={draft.providerKind === "none"}
+              />
+              {settings.provider.hasApiKey ? (
+                <button
+                  className={`btn h-[34px] shrink-0 px-2 text-[11px] ${clearKey ? "btn-danger" : ""}`}
+                  onClick={() => {
+                    setClearKey(!clearKey);
+                    setApiKey("");
+                  }}
+                  title={t("settings.deleteKeyTitle")}
+                >
+                  <Trash2 size={12} />
+                  {clearKey ? t("settings.willDelete") : t("settings.clear")}
+                </button>
+              ) : null}
+            </div>
+            <div className="hint mt-1 flex items-center gap-1.5">
+              <KeyRound size={9} />
+              {t("settings.keyHint")}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Model Selection & Discovery */}
+      <section>
+        <div className="label">{t("settings.model")}</div>
+        <div className="mt-1.5 flex items-center gap-2">
+          <div className="flex-1">
             <ModelField
               models={models}
               value={draft.model}
@@ -695,8 +768,6 @@ function ProviderTab({
                 const preset = presetFor(next);
                 setDraft({
                   model: next,
-                  // Prefer the remote catalog value; fall back to the built-in
-                  // preset when the provider does not advertise it.
                   contextWindow:
                     found?.contextWindow ?? preset?.contextWindow ?? draft.contextWindow,
                   inputPrice:
@@ -719,47 +790,66 @@ function ProviderTab({
               }
             />
           </div>
-        </div>
-        <div className="mt-3">
-          <div className="label">{t("settings.baseUrl")}</div>
-          <input
-            className="field font-mono-ui"
-            value={draft.baseUrl}
-            onChange={(event) => setDraft({ baseUrl: event.target.value })}
-            placeholder={
-              draft.providerKind === "anthropic"
-                ? "https://api.anthropic.com"
-                : draft.providerKind === "gemini"
-                  ? "https://generativelanguage.googleapis.com"
-                  : draft.providerKind === "ollama"
-                    ? "http://localhost:11434/v1"
-                    : "https://api.openai.com/v1"
-            }
-            disabled={draft.providerKind === "none"}
-          />
-          <div className="hint mt-1">
-            {t(
-              draft.providerKind === "anthropic"
-                ? "settings.baseUrlHint.anthropic"
-                : draft.providerKind === "openai-responses"
-                  ? "settings.baseUrlHint.responses"
-                  : draft.providerKind === "gemini"
-                    ? "settings.baseUrlHint.gemini"
-                    : draft.providerKind === "ollama"
-                      ? "settings.baseUrlHint.ollama"
-                      : "settings.baseUrlHint",
-            )}
-          </div>
+          <button
+            className="btn h-[34px] shrink-0 px-2.5 text-[11px]"
+            onClick={() => void loadModels()}
+            disabled={draft.providerKind === "none" || modelsLoading}
+            title={t("settings.refreshModels")}
+          >
+            {modelsLoading ? <Spinner size={10} /> : <RefreshCw size={10} />}
+            {t("settings.refreshModels")}
+          </button>
         </div>
 
-        <div className="mt-3 grid gap-3 sm:grid-cols-2">
-          <div>
-            <div className="label">{t("chat.effort")}</div>
-            <div className="segmented w-full">
+        {/* 3-column parameter strip */}
+        <div className="mt-2.5 grid grid-cols-3 gap-2.5">
+          <div className="rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] px-3 py-2.5">
+            <div className="text-[10.5px] text-[var(--faint)]">
+              {t("settings.paramStrip.context")}
+            </div>
+            <div className="font-mono-ui mt-0.5 text-[12px] font-semibold text-[var(--text)]">
+              {draft.contextWindow.toLocaleString()}
+            </div>
+            <input
+              type="number"
+              className="field h-6 font-mono-ui mt-1.5 text-[11px]"
+              min={1000}
+              max={4_000_000}
+              step={1000}
+              value={draft.contextWindow}
+              onChange={(event) =>
+                setDraft({ contextWindow: Number(event.target.value) || 128_000 })
+              }
+              disabled={draft.providerKind === "none"}
+            />
+          </div>
+          <div className="rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] px-3 py-2.5">
+            <div className="text-[10.5px] text-[var(--faint)]">
+              {t("settings.paramStrip.compaction")}
+            </div>
+            <div className="font-mono-ui mt-0.5 text-[12px] font-semibold text-[var(--text)]">
+              {Math.round(draft.compactionRatio * 100)}%
+            </div>
+            <input
+              type="range"
+              min={10}
+              max={100}
+              step={5}
+              value={Math.round(draft.compactionRatio * 100)}
+              onChange={(event) => setDraft({ compactionRatio: Number(event.target.value) / 100 })}
+              className="mt-1.5 w-full accent-[var(--accent)]"
+              disabled={draft.providerKind === "none"}
+            />
+          </div>
+          <div className="rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] px-3 py-2.5">
+            <div className="text-[10.5px] text-[var(--faint)]">
+              {t("settings.paramStrip.effort")}
+            </div>
+            <div className="segmented w-full mt-1.5">
               {efforts.map((effort) => (
                 <button
                   key={effort}
-                  className={`flex-1 capitalize ${
+                  className={`flex-1 capitalize text-[11px] ${
                     draft.reasoningEffort === effort ? "active" : ""
                   }`}
                   onClick={() => setDraft({ reasoningEffort: effort })}
@@ -777,66 +867,135 @@ function ProviderTab({
                 </button>
               ))}
             </div>
-            <div className="hint mt-1">{effortHint}</div>
+          </div>
+        </div>
+      </section>
+
+      {/* Agent Execution Controls */}
+      <section className="border-t border-[var(--border)] pt-4 space-y-2">
+        <div className="text-[11.5px] font-semibold text-[var(--muted)]">
+          {t("settings.agentControls")}
+        </div>
+        <div className="flex items-center justify-between gap-2.5 rounded-lg border border-[var(--border)] px-3 py-2.5">
+          <div>
+            <div className="text-[11.5px] font-semibold text-[var(--text)]">
+              {t("settings.semanticScan")}
+            </div>
+            <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--faint)]">
+              {t("settings.semanticScanDetail")}
+            </div>
+          </div>
+          <ToggleSwitch
+            checked={draft.semanticScan}
+            onToggle={(value) => setDraft({ semanticScan: value })}
+            label={t("settings.semanticScan")}
+          />
+        </div>
+        <div className="flex items-center justify-between gap-2.5 rounded-lg border border-[var(--border)] px-3 py-2.5">
+          <div>
+            <div className="text-[11.5px] font-semibold text-[var(--text)]">
+              {t("settings.rtkCompression")}
+            </div>
+            <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--faint)]">
+              {t("settings.rtkCompressionDetail")}
+            </div>
+          </div>
+          <ToggleSwitch
+            checked={draft.rtkCompression}
+            onToggle={(value) => setDraft({ rtkCompression: value })}
+            label={t("settings.rtkCompression")}
+          />
+        </div>
+        {draft.rtkCompression ? (
+          <div className="rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] px-3 py-2.5">
+            <div className="flex items-center gap-2 text-[11px]">
+              <span
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  rtk?.installed ? "bg-[var(--success)]" : "bg-amber-400"
+                }`}
+              />
+              <span className="min-w-0 flex-1 text-[var(--muted)]">
+                {rtk?.installed
+                  ? t("settings.rtkReady", { version: rtk.version ?? "" })
+                  : t("settings.rtkMissing")}
+              </span>
+              {rtk?.installed ? (
+                <button
+                  className="btn h-6 shrink-0 px-2 text-[11px]"
+                  disabled={rtkBusy}
+                  onClick={() => void refreshRtk(false)}
+                >
+                  {t("settings.rtkRecheck")}
+                </button>
+              ) : (
+                <button
+                  className="btn btn-primary h-6 shrink-0 px-2 text-[11px]"
+                  disabled={rtkBusy}
+                  onClick={() => void refreshRtk(true)}
+                >
+                  {rtkBusy ? t("settings.rtkInstalling") : t("settings.rtkInstall")}
+                </button>
+              )}
+            </div>
+          </div>
+        ) : null}
+      </section>
+
+      {/* Additional provider parameters (temperature, max tokens, compaction mode, prices, search, headers) */}
+      <section className="border-t border-[var(--border)] pt-4 space-y-3">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div>
+            <div className="label">{t("settings.compactionMode")}</div>
+            <div className="segmented w-full mt-1.5">
+              {(["auto", "trim", "llm"] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={`segment ${
+                    (settings.provider.compactionMode ?? "auto") === mode ? "active" : ""
+                  }`}
+                  onClick={() => void saveSettings({ providerCompactionMode: mode })}
+                >
+                  {t(`settings.compactionMode.${mode}` as MessageKey)}
+                </button>
+              ))}
+            </div>
+            <div className="hint mt-1">{t("settings.compactionModeHint")}</div>
           </div>
           <div>
-            <div className="label">{t("chat.contextWindow")}</div>
+            <div className="label label-row">
+              <span>{t("settings.temperature")}</span>
+              <span className="font-mono-ui text-[var(--text)]">
+                {draft.temperature.toFixed(2)}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={2}
+              step={0.05}
+              value={draft.temperature}
+              onChange={(event) => setDraft({ temperature: Number(event.target.value) })}
+              className="w-full accent-[var(--accent)] mt-1.5"
+            />
+            <div className="hint">{t("settings.temperatureHint")}</div>
+          </div>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div>
+            <div className="label">{t("settings.maxTokens")}</div>
             <input
               className="field font-mono-ui"
               type="number"
-              min={1000}
-              max={4_000_000}
-              step={1000}
-              value={draft.contextWindow}
-              onChange={(event) =>
-                setDraft({ contextWindow: Number(event.target.value) || 128_000 })
-              }
-              disabled={draft.providerKind === "none"}
+              min={512}
+              max={32000}
+              step={256}
+              value={draft.maxTokens}
+              onChange={(event) => setDraft({ maxTokens: Number(event.target.value) || 8000 })}
             />
-            <div className="hint mt-1">{t("chat.contextWindowHint")}</div>
+            <div className="hint mt-1">{t("settings.maxTokensHint")}</div>
           </div>
-        </div>
-
-        <div className="mt-3">
-          <div className="label label-row">
-            <span>{t("chat.compactionRatio")}</span>
-            <span className="font-mono-ui text-[var(--text)]">
-              {Math.round(draft.compactionRatio * 100)}%
-            </span>
-          </div>
-          <input
-            type="range"
-            min={10}
-            max={100}
-            step={5}
-            value={Math.round(draft.compactionRatio * 100)}
-            onChange={(event) => setDraft({ compactionRatio: Number(event.target.value) / 100 })}
-            className="w-full accent-cyan-300"
-            disabled={draft.providerKind === "none"}
-          />
-          <div className="hint">{t("chat.compactionHint")}</div>
-        </div>
-
-        <div className="mt-3">
-          <div className="label">{t("settings.compactionMode")}</div>
-          <div className="segmented w-full">
-            {(["auto", "trim", "llm"] as const).map((mode) => (
-              <button
-                key={mode}
-                type="button"
-                className={`segment ${
-                  (settings.provider.compactionMode ?? "auto") === mode ? "active" : ""
-                }`}
-                onClick={() => void saveSettings({ providerCompactionMode: mode })}
-              >
-                {t(`settings.compactionMode.${mode}` as MessageKey)}
-              </button>
-            ))}
-          </div>
-          <div className="hint mt-1">{t("settings.compactionModeHint")}</div>
-        </div>
-
-        <div className="mt-3 grid gap-3 sm:grid-cols-2">
           <div>
             <div className="label">{t("settings.inputPrice")}</div>
             <input
@@ -851,11 +1010,9 @@ function ProviderTab({
               }}
               disabled={draft.providerKind === "none"}
             />
-          </div>
-          <div>
-            <div className="label">{t("settings.outputPrice")}</div>
+            <div className="label mt-2">{t("settings.outputPrice")}</div>
             <input
-              className="field font-mono-ui"
+              className="field font-mono-ui mt-1"
               type="number"
               min={0}
               step="0.01"
@@ -866,11 +1023,11 @@ function ProviderTab({
               }}
               disabled={draft.providerKind === "none"}
             />
+            <div className="hint mt-1">{t("settings.priceHint")}</div>
           </div>
         </div>
-        <div className="hint mt-1">{t("settings.priceHint")}</div>
 
-        <div className="mt-3">
+        <div>
           <div className="label">{t("settings.searchEndpoint")}</div>
           <input
             className="field font-mono-ui"
@@ -883,9 +1040,9 @@ function ProviderTab({
             <Search size={9} />
             {t("settings.searchEndpointHint")}
           </div>
-          <div className="mt-2 flex items-center gap-2">
+          <div className="mt-1.5 flex items-center gap-2">
             <input
-              className="field font-mono-ui"
+              className="field font-mono-ui flex-1 min-w-0"
               type="password"
               value={searchApiKey}
               onChange={(event) => {
@@ -901,7 +1058,7 @@ function ProviderTab({
             />
             {settings.provider.hasSearchApiKey ? (
               <button
-                className={`btn h-[34px] px-2 ${clearSearchKey ? "btn-danger" : ""}`}
+                className={`btn h-[34px] shrink-0 px-2 text-[11px] ${clearSearchKey ? "btn-danger" : ""}`}
                 onClick={() => {
                   setClearSearchKey(!clearSearchKey);
                   setSearchApiKey("");
@@ -915,10 +1072,10 @@ function ProviderTab({
           </div>
         </div>
 
-        <div className="mt-3">
+        <div>
           <div className="label">{t("settings.customHeaders")}</div>
           <textarea
-            className="field h-16 resize-y font-mono-ui text-[9.5px]"
+            className="field h-16 resize-y font-mono-ui text-[11px]"
             value={draft.customHeaders}
             onChange={(event) => setDraft({ customHeaders: event.target.value })}
             placeholder={"X-Organization: org-id\nX-Project: proj-id"}
@@ -928,54 +1085,7 @@ function ProviderTab({
           <div className="hint mt-1">{t("settings.customHeadersHint")}</div>
         </div>
 
-        {openai ? (
-          <div className="mt-3">
-            <div className="label">
-              {t("settings.apiKey")}{" "}
-              {settings.provider.hasApiKey ? (
-                <span className="normal-case tracking-normal text-[var(--success)]">
-                  {t("settings.stored")}
-                </span>
-              ) : null}
-            </div>
-            <div className="flex gap-2">
-              <input
-                className="field font-mono-ui"
-                type="password"
-                value={apiKey}
-                onChange={(event) => {
-                  setApiKey(event.target.value);
-                  if (event.target.value) setClearKey(false);
-                }}
-                placeholder={
-                  settings.provider.hasApiKey
-                    ? t("settings.storedKeyPlaceholder")
-                    : t("settings.apiKeyPlaceholder")
-                }
-                autoComplete="off"
-              />
-              {settings.provider.hasApiKey ? (
-                <button
-                  className={`btn h-[34px] px-2 ${clearKey ? "btn-danger" : ""}`}
-                  onClick={() => {
-                    setClearKey(!clearKey);
-                    setApiKey("");
-                  }}
-                  title={t("settings.deleteKeyTitle")}
-                >
-                  <Trash2 size={12} />
-                  {clearKey ? t("settings.willDelete") : t("settings.clear")}
-                </button>
-              ) : null}
-            </div>
-            <div className="hint mt-1 flex items-center gap-1.5">
-              <KeyRound size={9} />
-              {t("settings.keyHint")}
-            </div>
-          </div>
-        ) : null}
-
-        <div className="mt-3">
+        <div>
           <div className="label">{t("settings.savedProviders")}</div>
           {settings.providerProfiles.length === 0 ? (
             <div className="hint">{t("settings.savedProvidersEmpty")}</div>
@@ -987,16 +1097,16 @@ function ProviderTab({
                   className="flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--panel)]/70 px-2.5 py-1.5"
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-[9.5px] font-semibold text-[var(--text)]">
+                    <div className="truncate text-[11px] font-semibold text-[var(--text)]">
                       {profile.name}
                     </div>
-                    <div className="truncate font-mono-ui text-[8px] text-[var(--faint)]">
+                    <div className="truncate font-mono-ui text-[11px] text-[var(--faint)]">
                       {profile.kind} · {profile.model}
                       {profile.hasApiKey ? " · " + t("settings.stored") : ""}
                     </div>
                   </div>
                   <button
-                    className="btn h-6 px-2 text-[8.5px]"
+                    className="btn h-8 shrink-0 px-2.5 text-[11px]"
                     onClick={() =>
                       setDraft({
                         providerKind: profile.kind,
@@ -1012,7 +1122,7 @@ function ProviderTab({
                     {t("settings.apply")}
                   </button>
                   <button
-                    className="btn h-6 px-1.5 text-[8.5px] text-[var(--faint)] hover:text-[var(--danger)]"
+                    className="btn h-6 shrink-0 px-1.5 text-[11px] text-[var(--faint)] hover:text-[var(--danger)]"
                     onClick={() => void saveSettings({ deleteProviderProfileId: profile.id })}
                     title={t("settings.deleteProfile")}
                   >
@@ -1024,7 +1134,7 @@ function ProviderTab({
           )}
           <div className="mt-2">
             <input
-              className="field h-7 w-full text-[9px]"
+              className="field h-7 w-full text-[11px]"
               value={profileName}
               onChange={(event) => onProfileNameChange(event.target.value)}
               placeholder={t("settings.profilePlaceholder")}
@@ -1035,146 +1145,41 @@ function ProviderTab({
         </div>
       </section>
 
-      <section>
-        <SectionLabel>{t("settings.logs")}</SectionLabel>
-        <p className="mt-1 text-[9.5px] leading-relaxed text-[var(--faint)]">
-          {t("settings.logsHint")}
-        </p>
-        <div className="mt-3 flex items-center gap-2">
-          <button className="btn h-7 text-[9px]" onClick={() => void window.jin.openLlmLogFolder()}>
-            <Terminal size={10} />
-            {t("settings.openLogsFolder")}
-          </button>
-          <code className="min-w-0 flex-1 truncate font-mono-ui text-[9px] text-[var(--faint)]">
-            {logPath || "…"}
-          </code>
+      {/* Request & Telemetry Logs — flex row */}
+      <section className="border-t border-[var(--border)] pt-4 flex items-center justify-between gap-3">
+        <div>
+          <div className="text-[11.5px] font-semibold text-[var(--muted)]">
+            {t("settings.logsSection")}
+          </div>
+          <div className="mt-0.5 text-[11px] text-[var(--faint)]">
+            {t("settings.logsTelemetry")}
+          </div>
+          <div className="mt-1.5 flex items-center gap-2">
+            <code className="min-w-0 truncate font-mono-ui text-[11px] text-[var(--faint)]">
+              {logPath || "…"}
+            </code>
+          </div>
         </div>
+        <button
+          className="btn h-8 shrink-0 px-2.5 text-[11px]"
+          onClick={() => void window.jin.openLlmLogFolder()}
+        >
+          <Terminal size={10} />
+          {t("settings.logsOpenJsonl")}
+        </button>
       </section>
 
-      <section>
-        <SectionLabel>{t("settings.agent")}</SectionLabel>
-        <div className="hint mt-1 flex items-start gap-1.5 rounded-lg border border-[var(--border)] px-3 py-2.5">
+      {/* Tool requirement hint */}
+      {draft.providerKind !== "none" ? (
+        <div className="flex items-start gap-2 rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] p-2.5 text-[11px] leading-relaxed text-[var(--faint)]">
           <Wrench size={10} className="mt-0.5 shrink-0" />
           <span>{t("settings.toolsRequired")}</span>
         </div>
-        <label className="mt-2 flex cursor-pointer items-start gap-2.5 rounded-lg border border-[var(--border)] px-3 py-2.5">
-          <input
-            type="checkbox"
-            className="mt-0.5 accent-cyan-300"
-            checked={draft.semanticScan}
-            onChange={(event) => setDraft({ semanticScan: event.target.checked })}
-          />
-          <span>
-            <span className="block text-[10.5px] font-semibold">{t("settings.semanticScan")}</span>
-            <span className="mt-0.5 block text-[9px] leading-relaxed text-[var(--faint)]">
-              {t("settings.semanticScanDetail")}
-            </span>
-          </span>
-        </label>
-        <label className="mt-2 flex cursor-pointer items-start gap-2.5 rounded-lg border border-[var(--border)] px-3 py-2.5">
-          <input
-            type="checkbox"
-            className="mt-0.5 accent-cyan-300"
-            checked={draft.rtkCompression}
-            onChange={(event) => setDraft({ rtkCompression: event.target.checked })}
-          />
-          <span>
-            <span className="block text-[10.5px] font-semibold">
-              {t("settings.rtkCompression")}
-            </span>
-            <span className="mt-0.5 block text-[9px] leading-relaxed text-[var(--faint)]">
-              {t("settings.rtkCompressionDetail")}
-            </span>
-          </span>
-        </label>
-        {draft.rtkCompression ? (
-          <div className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] px-3 py-2.5">
-            <div className="flex items-center gap-2 text-[9.5px]">
-              <span
-                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                  rtk?.installed ? "bg-emerald-400" : "bg-amber-400"
-                }`}
-              />
-              <span className="min-w-0 flex-1 text-[var(--muted)]">
-                {rtk?.installed
-                  ? t("settings.rtkReady", { version: rtk.version ?? "" })
-                  : t("settings.rtkMissing")}
-              </span>
-              {rtk?.installed ? (
-                <button
-                  className="btn h-6 shrink-0 px-2 text-[8.5px]"
-                  disabled={rtkBusy}
-                  onClick={() => void refreshRtk(false)}
-                >
-                  {t("settings.rtkRecheck")}
-                </button>
-              ) : (
-                <button
-                  className="btn btn-primary h-6 shrink-0 px-2 text-[8.5px]"
-                  disabled={rtkBusy}
-                  onClick={() => void refreshRtk(true)}
-                >
-                  {rtkBusy ? t("settings.rtkInstalling") : t("settings.rtkInstall")}
-                </button>
-              )}
-            </div>
-            {rtk?.installed && rtk.source === "managed" ? (
-              <div className="mt-1.5 text-[8.5px] leading-relaxed text-[var(--faint)]">
-                {t("settings.rtkManagedPath", { path: rtk.path ?? "" })}
-              </div>
-            ) : !rtk?.installed ? (
-              <div className="mt-1.5 text-[8.5px] leading-relaxed text-[var(--faint)]">
-                {t("settings.rtkInstallHint")}{" "}
-                <a
-                  className="text-[var(--accent)] underline"
-                  href="https://www.rtk-ai.app/docs/getting-started/installation/"
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  {t("settings.rtkManual")}
-                </a>
-              </div>
-            ) : null}
-          </div>
-        ) : null}
+      ) : null}
 
-        <div className="mt-3 grid gap-3 sm:grid-cols-2">
-          <div>
-            <div className="label label-row">
-              <span>{t("settings.temperature")}</span>
-              <span className="font-mono-ui text-[var(--text)]">
-                {draft.temperature.toFixed(2)}
-              </span>
-            </div>
-            <input
-              type="range"
-              min={0}
-              max={2}
-              step={0.05}
-              value={draft.temperature}
-              onChange={(event) => setDraft({ temperature: Number(event.target.value) })}
-              className="w-full accent-cyan-300"
-            />
-            <div className="hint">{t("settings.temperatureHint")}</div>
-          </div>
-          <div>
-            <div className="label">{t("settings.maxTokens")}</div>
-            <input
-              className="field"
-              type="number"
-              min={512}
-              max={32000}
-              step={256}
-              value={draft.maxTokens}
-              onChange={(event) => setDraft({ maxTokens: Number(event.target.value) || 8000 })}
-            />
-            <div className="hint">{t("settings.maxTokensHint")}</div>
-          </div>
-        </div>
-      </section>
-
+      {/* Provider privacy note */}
       {draft.providerKind !== "none" ? (
-        <div className="flex items-start gap-2 rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] p-2.5 text-[9px] leading-relaxed text-[var(--faint)]">
+        <div className="flex items-start gap-2 rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] p-2.5 text-[11px] leading-relaxed text-[var(--faint)]">
           <Sparkles size={11} className="mt-0.5 shrink-0 text-[var(--accent)]" />
           {t("settings.providerPrivacy")}
         </div>
@@ -1204,7 +1209,7 @@ function TeamTab() {
     <div className="space-y-6">
       <section>
         <SectionLabel>{t("settings.teamDriver")}</SectionLabel>
-        <p className="mt-1 text-[9.5px] leading-relaxed text-[var(--faint)]">
+        <p className="mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
           {t("settings.teamDriverDetail")}
         </p>
         <div className="mt-3 flex flex-wrap gap-2">
@@ -1237,11 +1242,11 @@ function TeamTab() {
           ) : null}
         </div>
         {instructions ? (
-          <pre className="font-mono-ui mt-3 max-h-[260px] overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--border)] bg-[var(--code-bg)] p-3 text-[9px] leading-relaxed text-[var(--muted)]">
+          <pre className="font-mono-ui mt-3 max-h-[260px] overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--border)] bg-[var(--code-bg)] p-3 text-[11px] leading-relaxed text-[var(--muted)]">
             {instructions}
           </pre>
         ) : null}
-        <div className="mt-3 grid gap-2 text-[9px] text-[var(--faint)] sm:grid-cols-2">
+        <div className="mt-3 grid gap-2 text-[11px] text-[var(--faint)] sm:grid-cols-2">
           <div className="inner-panel flex items-start gap-2 p-2.5">
             <Check size={11} className="mt-0.5 shrink-0 text-[var(--success)]" />
             {t("settings.gitattributes")}
@@ -1257,13 +1262,13 @@ function TeamTab() {
         <SectionLabel>{t("settings.currentLedger")}</SectionLabel>
         <div className="mt-2 grid gap-2 sm:grid-cols-3">
           <div className="inner-panel p-2.5">
-            <div className="text-[8px] tracking-wide text-[var(--faint)] uppercase">
+            <div className="text-[11px] tracking-wide text-[var(--faint)] uppercase">
               {t("settings.ledger.records")}
             </div>
             <div className="font-mono-ui mt-0.5 text-[16px] font-bold">{app?.wal.records ?? 0}</div>
           </div>
           <div className="inner-panel p-2.5">
-            <div className="text-[8px] tracking-wide text-[var(--faint)] uppercase">
+            <div className="text-[11px] tracking-wide text-[var(--faint)] uppercase">
               {t("settings.ledger.versions")}
             </div>
             <div className="font-mono-ui mt-0.5 text-[16px] font-bold">
@@ -1271,7 +1276,7 @@ function TeamTab() {
             </div>
           </div>
           <div className="inner-panel p-2.5">
-            <div className="text-[8px] tracking-wide text-[var(--faint)] uppercase">
+            <div className="text-[11px] tracking-wide text-[var(--faint)] uppercase">
               {t("settings.ledger.conflicts")}
             </div>
             <div
@@ -1288,14 +1293,14 @@ function TeamTab() {
             {app?.wal.conflicts.map((conflict, index) => (
               <div
                 key={`${conflict.code}:${index}:${conflict.recordIds.join(",")}`}
-                className="rounded-lg border border-rose-400/20 bg-rose-400/[0.045] p-2 text-[9px] leading-relaxed text-[var(--muted)]"
+                className="rounded-lg border border-[var(--danger)]/25 bg-[var(--danger)]/[0.06] p-2 text-[11px] leading-relaxed text-[var(--muted)]"
               >
                 <strong className="text-[var(--danger)]">{conflict.code}</strong> {conflict.message}
               </div>
             ))}
           </div>
         ) : (
-          <div className="mt-2 flex items-center gap-2 text-[9px] text-[var(--success)]">
+          <div className="mt-2 flex items-center gap-2 text-[11px] text-[var(--success)]">
             <ShieldCheck size={11} /> {t("settings.noConflicts")}
           </div>
         )}
@@ -1303,7 +1308,7 @@ function TeamTab() {
 
       <section>
         <SectionLabel>{t("settings.collaboration")}</SectionLabel>
-        <div className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] p-3 text-[9px] leading-relaxed text-[var(--faint)]">
+        <div className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] p-3 text-[11px] leading-relaxed text-[var(--faint)]">
           {t("settings.collaborationDetail")}
         </div>
       </section>
@@ -1366,20 +1371,20 @@ function McpEditor({ server, scope, onClose }: McpEditorProps) {
 
   return (
     <div className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] p-2.5">
-      <div className="flex items-center gap-1.5 text-[9px] font-semibold text-[var(--muted)]">
+      <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--muted)]">
         <Pencil size={10} />
         {isAdding ? t("settings.mcp.addTitle") : t("settings.mcp.edit")}
-        <span className="chip ml-auto h-[16px] px-1 text-[7.5px]">
+        <span className="chip ml-auto h-[19px] px-1.5 text-[10px]">
           {t(scope === "user" ? "settings.mcp.layer.user" : "settings.mcp.layer.project")}
         </span>
       </div>
       {loading ? (
-        <div className="mt-2 flex items-center gap-1.5 text-[8.5px] text-[var(--faint)]">
+        <div className="mt-2 flex items-center gap-1.5 text-[11px] text-[var(--faint)]">
           <Spinner size={10} /> …
         </div>
       ) : (
         <div className="mt-2 space-y-1.5">
-          <label className="block text-[8.5px] text-[var(--faint)]">
+          <label className="block text-[11px] text-[var(--faint)]">
             {t("settings.mcp.serverName")}
             <input
               className="input mt-0.5"
@@ -1390,7 +1395,7 @@ function McpEditor({ server, scope, onClose }: McpEditorProps) {
             />
           </label>
           <div className="grid grid-cols-2 gap-1.5">
-            <label className="block text-[8.5px] text-[var(--faint)]">
+            <label className="block text-[11px] text-[var(--faint)]">
               {t("settings.mcp.transport")}
               <select
                 className="input mt-0.5"
@@ -1407,7 +1412,7 @@ function McpEditor({ server, scope, onClose }: McpEditorProps) {
                 <option value="sse">sse</option>
               </select>
             </label>
-            <label className="block text-[8.5px] text-[var(--faint)]">
+            <label className="block text-[11px] text-[var(--faint)]">
               {config.transport === "stdio" ? t("settings.mcp.command") : t("settings.mcp.url")}
               <input
                 className="input mt-0.5"
@@ -1429,7 +1434,7 @@ function McpEditor({ server, scope, onClose }: McpEditorProps) {
           </div>
           {(config.transport ?? "stdio") === "stdio" ? (
             <>
-              <label className="block text-[8.5px] text-[var(--faint)]">
+              <label className="block text-[11px] text-[var(--faint)]">
                 {t("settings.mcp.args")}
                 <input
                   className="input mt-0.5"
@@ -1445,7 +1450,7 @@ function McpEditor({ server, scope, onClose }: McpEditorProps) {
                   placeholder="--stdio"
                 />
               </label>
-              <label className="block text-[8.5px] text-[var(--faint)]">
+              <label className="block text-[11px] text-[var(--faint)]">
                 {t("settings.mcp.env")}
                 <textarea
                   className="input mt-0.5 min-h-[44px]"
@@ -1470,7 +1475,7 @@ function McpEditor({ server, scope, onClose }: McpEditorProps) {
           ) : null}
           <div className="flex items-center gap-1.5 pt-1">
             <button
-              className="btn h-7 px-2.5 text-[9px]"
+              className="btn h-8 px-2.5 text-[11px]"
               onClick={() => void save()}
               disabled={name.trim() === ""}
             >
@@ -1478,13 +1483,13 @@ function McpEditor({ server, scope, onClose }: McpEditorProps) {
             </button>
             {!isAdding ? (
               <button
-                className="btn h-7 px-2.5 text-[9px] text-[var(--danger)]"
+                className="btn h-7 px-2.5 text-[11px] text-[var(--danger)]"
                 onClick={() => void remove()}
               >
                 <Trash2 size={10} /> {t("settings.mcp.remove")}
               </button>
             ) : null}
-            <button className="btn h-7 px-2.5 text-[9px]" onClick={onClose}>
+            <button className="btn h-8 px-2.5 text-[11px]" onClick={onClose}>
               {t("settings.mcp.cancel")}
             </button>
           </div>
@@ -1619,7 +1624,7 @@ function ToolsTab() {
   };
 
   if (!tools)
-    return <div className="text-[10px] text-[var(--faint)]">{t("settings.tools.noTools")}</div>;
+    return <div className="text-[11.5px] text-[var(--faint)]">{t("settings.tools.noTools")}</div>;
 
   const statusLabel = (status: LspStatus["status"]): string =>
     t(
@@ -1658,11 +1663,11 @@ function ToolsTab() {
       <section>
         <div className="flex items-center gap-2">
           <SectionLabel>{t("settings.marketplace")}</SectionLabel>
-          <span className="chip ml-auto h-[18px] px-1.5 text-[8px]">
+          <span className="chip ml-auto h-[18px] px-1.5 text-[11px]">
             {results ? results.total : 0}
           </span>
         </div>
-        <p className="mt-1 text-[9px] leading-relaxed text-[var(--faint)]">
+        <p className="mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
           {t("settings.marketplaceDetail")}
         </p>
         <form
@@ -1679,7 +1684,7 @@ function ToolsTab() {
             placeholder={t("settings.marketplace.placeholder")}
           />
           <button
-            className="btn h-[34px] shrink-0 px-2.5 text-[9px]"
+            className="btn h-[34px] shrink-0 px-2.5 text-[11px]"
             type="submit"
             disabled={searching}
           >
@@ -1690,15 +1695,15 @@ function ToolsTab() {
         <div className="hint mt-1">{t("settings.marketplace.urlHint")}</div>
 
         {searching && !results ? (
-          <div className="mt-2 flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] px-3 py-3 text-[9px] text-[var(--faint)]">
+          <div className="mt-2 flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] px-3 py-3 text-[11px] text-[var(--faint)]">
             <Spinner size={11} /> {t("settings.marketplace.searching")}
           </div>
         ) : !results ? (
-          <div className="mt-2 rounded-lg border border-dashed border-[var(--border)] px-3 py-3 text-[9.5px] text-[var(--faint)]">
+          <div className="mt-2 rounded-lg border border-dashed border-[var(--border)] px-3 py-3 text-[11px] text-[var(--faint)]">
             {t("settings.marketplace.start")}
           </div>
         ) : results.extensions.length === 0 ? (
-          <div className="mt-2 rounded-lg border border-dashed border-[var(--border)] px-3 py-3 text-[9.5px] text-[var(--faint)]">
+          <div className="mt-2 rounded-lg border border-dashed border-[var(--border)] px-3 py-3 text-[11px] text-[var(--faint)]">
             {t("settings.marketplace.empty")}
           </div>
         ) : (
@@ -1725,17 +1730,17 @@ function ToolsTab() {
                     )}
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
-                        <span className="truncate text-[10px] font-semibold">
+                        <span className="truncate text-[11.5px] font-semibold">
                           {extension.displayName}
                         </span>
                         {extension.verified ? (
                           <ShieldCheck size={9} className="shrink-0 text-[var(--success)]" />
                         ) : null}
-                        <span className="font-mono-ui ml-auto shrink-0 text-[8px] text-[var(--faint)]">
+                        <span className="font-mono-ui ml-auto shrink-0 text-[11px] text-[var(--faint)]">
                           v{extension.version}
                         </span>
                       </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[8px] text-[var(--faint)]">
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[11px] text-[var(--faint)]">
                         <span className="font-mono-ui">{extension.id}</span>
                         <span>·</span>
                         <span>
@@ -1750,29 +1755,29 @@ function ToolsTab() {
                           </>
                         ) : null}
                       </div>
-                      <div className="mt-1 text-[8.5px] leading-relaxed text-[var(--muted)]">
+                      <div className="mt-1 text-[11px] leading-relaxed text-[var(--muted)]">
                         {extension.description}
                       </div>
                       {extension.server ? (
-                        <div className="font-mono-ui mt-1 truncate text-[8px] text-[var(--success)]">
+                        <div className="font-mono-ui mt-1 truncate text-[11px] text-[var(--success)]">
                           {t("settings.marketplace.server", {
                             path: extension.server,
                           })}
                         </div>
                       ) : extension.installed ? (
-                        <div className="mt-1 text-[8px] text-[var(--warning)]">
+                        <div className="mt-1 text-[11px] text-[var(--warning)]">
                           {t("settings.marketplace.noServerShort")}
                         </div>
                       ) : null}
                     </div>
                     <div className="flex shrink-0 flex-col items-end gap-1">
                       {installed ? (
-                        <span className="chip chip-success h-[18px] px-1.5 text-[8px]">
+                        <span className="chip chip-success h-[18px] px-1.5 text-[11px]">
                           {t("settings.marketplace.installedLabel")}
                         </span>
                       ) : (
                         <button
-                          className="btn h-6 px-2 text-[8px]"
+                          className="btn h-8 px-2.5 text-[11px]"
                           disabled={installing === extension.id}
                           onClick={() => void install(extension)}
                         >
@@ -1809,20 +1814,20 @@ function ToolsTab() {
       <section>
         <div className="flex items-center gap-2">
           <SectionLabel>{t("settings.lsp")}</SectionLabel>
-          <span className="chip ml-auto h-[18px] px-1.5 text-[8px]">
+          <span className="chip ml-auto h-[18px] px-1.5 text-[11px]">
             {t("settings.lsp.missing", { count: missing.length })}
           </span>
-          <button className="btn h-7 px-2 text-[9px]" onClick={() => void refresh()}>
+          <button className="btn h-8 px-2.5 text-[11px]" onClick={() => void refresh()}>
             {refreshing ? <Spinner size={10} /> : <RefreshCw size={10} />}
             {t("common.refresh")}
           </button>
         </div>
-        <p className="mt-1 text-[9px] leading-relaxed text-[var(--faint)]">
+        <p className="mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
           {t("settings.lspDetail")}
         </p>
 
         {(app?.lsp ?? []).length === 0 ? (
-          <div className="mt-2 rounded-lg border border-dashed border-[var(--border)] px-3 py-3 text-[9.5px] text-[var(--faint)]">
+          <div className="mt-2 rounded-lg border border-dashed border-[var(--border)] px-3 py-3 text-[11px] text-[var(--faint)]">
             {t("settings.lsp.none")}
           </div>
         ) : (
@@ -1831,7 +1836,7 @@ function ToolsTab() {
               <div
                 key={server.id}
                 className={`inner-panel p-2.5 ${
-                  server.status === "missing" ? "border-amber-300/20" : ""
+                  server.status === "missing" ? "border-[var(--warning)]/30" : ""
                 }`}
               >
                 <div className="flex items-center gap-2">
@@ -1844,12 +1849,12 @@ function ToolsTab() {
                           : "muted"
                     }`}
                   />
-                  <span className="text-[10px] font-semibold">{server.language}</span>
-                  <span className="font-mono-ui truncate text-[8.5px] text-[var(--faint)]">
+                  <span className="text-[11.5px] font-semibold">{server.language}</span>
+                  <span className="font-mono-ui truncate text-[11px] text-[var(--faint)]">
                     {server.server}
                   </span>
                   {server.source ? (
-                    <span className="chip h-[18px] shrink-0 px-1.5 text-[8px]">
+                    <span className="chip h-[18px] shrink-0 px-1.5 text-[11px]">
                       {t(
                         server.source === "marketplace"
                           ? "settings.lsp.source.marketplace"
@@ -1860,21 +1865,21 @@ function ToolsTab() {
                     </span>
                   ) : null}
                   <span
-                    className={`chip ml-auto h-[18px] px-1.5 text-[8px] ${
+                    className={`chip ml-auto h-[18px] px-1.5 text-[11px] ${
                       server.status === "missing" ? "chip-warning" : "chip-success"
                     }`}
                   >
                     {statusLabel(server.status)}
                   </span>
                 </div>
-                <div className="mt-1 pl-4 text-[8.5px] leading-relaxed text-[var(--faint)]">
+                <div className="mt-1 pl-4 text-[11px] leading-relaxed text-[var(--faint)]">
                   {serverDetail(server)}
                 </div>
                 {server.status === "missing" ? (
                   <div className="mt-1.5 flex items-start gap-1.5 pl-4">
                     <AlertTriangle size={9} className="mt-0.5 shrink-0 text-[var(--warning)]" />
                     <div className="min-w-0 flex-1">
-                      <div className="font-mono-ui text-[8.5px] leading-relaxed text-[var(--muted)]">
+                      <div className="font-mono-ui text-[11px] leading-relaxed text-[var(--muted)]">
                         {server.installHint}
                       </div>
                     </div>
@@ -1898,13 +1903,13 @@ function ToolsTab() {
       <section>
         <div className="flex items-center gap-2">
           <SectionLabel>{t("settings.skills")}</SectionLabel>
-          <span className="chip ml-auto h-[18px] px-1.5 text-[8px]">{tools.skills.length}</span>
+          <span className="chip ml-auto h-[18px] px-1.5 text-[11px]">{tools.skills.length}</span>
         </div>
-        <p className="mt-1 text-[9px] leading-relaxed text-[var(--faint)]">
+        <p className="mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
           {t("settings.skillsDetail")}
         </p>
         {tools.skills.length === 0 ? (
-          <div className="mt-2 rounded-lg border border-dashed border-[var(--border)] px-3 py-3 text-[9.5px] text-[var(--faint)]">
+          <div className="mt-2 rounded-lg border border-dashed border-[var(--border)] px-3 py-3 text-[11px] text-[var(--faint)]">
             {t("settings.skills.none")}
           </div>
         ) : (
@@ -1913,13 +1918,13 @@ function ToolsTab() {
               <div key={`${skill.scope}:${skill.path}`} className="inner-panel p-2.5">
                 <div className="flex items-center gap-2">
                   <Sparkles size={11} className="shrink-0 text-[var(--violet)]" />
-                  <span className="text-[10px] font-semibold">{skill.name}</span>
-                  <span className="chip ml-auto h-[18px] px-1.5 text-[8px]">{skill.scope}</span>
+                  <span className="text-[11.5px] font-semibold">{skill.name}</span>
+                  <span className="chip ml-auto h-[18px] px-1.5 text-[11px]">{skill.scope}</span>
                 </div>
-                <div className="mt-1 text-[8.5px] leading-relaxed text-[var(--faint)]">
+                <div className="mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
                   {skill.description}
                 </div>
-                <div className="font-mono-ui mt-1 truncate text-[8px] text-[var(--faint)]">
+                <div className="font-mono-ui mt-1 truncate text-[11px] text-[var(--faint)]">
                   {skill.path}
                 </div>
               </div>
@@ -1931,10 +1936,10 @@ function ToolsTab() {
       <section>
         <div className="flex flex-wrap items-center gap-2">
           <SectionLabel>{t("settings.mcp")}</SectionLabel>
-          <span className="chip h-[18px] px-1.5 text-[8px]">{tools.mcpServers.length}</span>
+          <span className="chip text-[10px]">{tools.mcpServers.length}</span>
           {/* Scope switcher. Only show "Project" when a project is open. */}
           {app?.project ? (
-            <div className="flex items-center gap-1 text-[8px]">
+            <div className="flex items-center gap-1 text-[11px]">
               <button
                 className={`chip h-[18px] cursor-pointer px-1.5 transition-colors ${
                   scope === "user" ? "chip-success" : ""
@@ -1956,13 +1961,13 @@ function ToolsTab() {
           ) : null}
           <div className="ml-auto flex items-center gap-1.5">
             <button
-              className="btn h-7 px-2 text-[9px]"
+              className="btn h-8 px-2.5 text-[11px]"
               onClick={() => setEditingServer({ name: "", transport: "stdio" })}
             >
               <Plug size={10} /> {t("settings.mcp.add")}
             </button>
             <button
-              className="btn h-7 px-2 text-[9px]"
+              className="btn h-8 px-2.5 text-[11px]"
               onClick={() => setImportSource(importSource ? null : "codex")}
               disabled={!importSources.some((item) => item.path)}
               title={t("settings.mcp.importHint")}
@@ -1971,20 +1976,20 @@ function ToolsTab() {
             </button>
           </div>
         </div>
-        <p className="mt-1 text-[9px] leading-relaxed text-[var(--faint)]">
+        <p className="mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
           {t("settings.mcpDetail")}
         </p>
 
         {/* Import preview (shown when a source is selected). */}
         {importSource ? (
           <div className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] p-2.5">
-            <div className="flex items-center gap-1.5 text-[9px] font-semibold text-[var(--muted)]">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--muted)]">
               <Download size={10} />
               {t("settings.mcp.importTitle")}
-              <span className="chip ml-auto h-[16px] px-1 text-[7.5px]">{previewRows.length}</span>
+              <span className="chip ml-auto h-[19px] px-1.5 text-[10px]">{previewRows.length}</span>
             </div>
             {previewRows.length === 0 ? (
-              <p className="mt-2 text-[8.5px] text-[var(--faint)]">
+              <p className="mt-2 text-[11px] text-[var(--faint)]">
                 {t("settings.mcp.importEmpty")}
               </p>
             ) : (
@@ -1994,11 +1999,11 @@ function ToolsTab() {
                     key={row.name}
                     className="flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--panel-soft)] px-2 py-1.5"
                   >
-                    <span className="text-[9px] font-semibold">{row.name}</span>
-                    <span className="chip h-[16px] px-1 text-[7.5px]">
+                    <span className="text-[11px] font-semibold">{row.name}</span>
+                    <span className="chip h-[19px] px-1.5 text-[10px]">
                       {row.config.transport ?? (row.config.url ? "http" : "stdio")}
                     </span>
-                    <span className="font-mono-ui min-w-0 flex-1 truncate text-[8px] text-[var(--faint)]">
+                    <span className="font-mono-ui min-w-0 flex-1 truncate text-[11px] text-[var(--faint)]">
                       {row.config.url ?? row.config.command ?? ""}
                     </span>
                   </div>
@@ -2007,7 +2012,7 @@ function ToolsTab() {
             )}
             <div className="mt-2 flex items-center gap-1.5">
               <button
-                className="btn h-7 px-2.5 text-[9px]"
+                className="btn h-8 px-2.5 text-[11px]"
                 onClick={() => void runImport()}
                 disabled={importing || previewRows.length === 0}
               >
@@ -2015,7 +2020,7 @@ function ToolsTab() {
                 {t("settings.mcp.save")} ·{" "}
                 {t(scope === "user" ? "settings.mcp.layer.user" : "settings.mcp.layer.project")}
               </button>
-              <button className="btn h-7 px-2.5 text-[9px]" onClick={() => setImportSource(null)}>
+              <button className="btn h-8 px-2.5 text-[11px]" onClick={() => setImportSource(null)}>
                 {t("settings.mcp.cancel")}
               </button>
             </div>
@@ -2028,7 +2033,7 @@ function ToolsTab() {
         ) : null}
 
         {tools.mcpServers.length === 0 ? (
-          <div className="mt-2 rounded-lg border border-dashed border-[var(--border)] px-3 py-3 text-[9.5px] text-[var(--faint)]">
+          <div className="mt-2 rounded-lg border border-dashed border-[var(--border)] px-3 py-3 text-[11px] text-[var(--faint)]">
             {t("settings.mcp.none")}
           </div>
         ) : (
@@ -2037,10 +2042,10 @@ function ToolsTab() {
               <div key={server.name} className="inner-panel p-2.5">
                 <div className="flex items-center gap-2">
                   <Server size={11} className="shrink-0 text-[var(--accent)]" />
-                  <span className="text-[10px] font-semibold">{server.name}</span>
-                  <span className="chip h-[18px] px-1.5 text-[8px]">{server.transport}</span>
+                  <span className="text-[11.5px] font-semibold">{server.name}</span>
+                  <span className="chip text-[10px]">{server.transport}</span>
                   <span
-                    className={`chip ml-auto h-[18px] px-1.5 text-[8px] ${
+                    className={`chip ml-auto h-[18px] px-1.5 text-[11px] ${
                       server.status === "ready"
                         ? "chip-success"
                         : server.status === "error"
@@ -2051,18 +2056,18 @@ function ToolsTab() {
                     {server.status}
                   </span>
                 </div>
-                <div className="font-mono-ui mt-1 truncate pl-4 text-[8px] text-[var(--faint)]">
+                <div className="font-mono-ui mt-1 truncate pl-4 text-[11px] text-[var(--faint)]">
                   {server.target}
                 </div>
                 {server.error ? (
-                  <div className="mt-1 pl-4 text-[8.5px] leading-relaxed text-[var(--danger)]">
+                  <div className="mt-1 pl-4 text-[11px] leading-relaxed text-[var(--danger)]">
                     {server.error}
                   </div>
                 ) : null}
                 {server.tools.length > 0 ? (
                   <div className="mt-1.5 flex flex-wrap gap-1 pl-4">
                     {server.tools.map((tool) => (
-                      <span key={tool} className="chip h-[18px] text-[8px]">
+                      <span key={tool} className="chip h-[18px] text-[11px]">
                         {tool}
                       </span>
                     ))}
@@ -2092,14 +2097,14 @@ function ToolsTab() {
         <SectionLabel>{t("settings.builtinTools")}</SectionLabel>
         <div className="mt-2 flex flex-wrap gap-1">
           {tools.builtin.map((tool) => (
-            <span key={tool} className="chip h-[20px] text-[8px]">
+            <span key={tool} className="chip h-[20px] text-[11px]">
               {tool}
             </span>
           ))}
         </div>
       </section>
 
-      <div className="flex items-start gap-2 rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] p-2.5 text-[9px] leading-relaxed text-[var(--faint)]">
+      <div className="flex items-start gap-2 rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] p-2.5 text-[11px] leading-relaxed text-[var(--faint)]">
         <Plug size={11} className="mt-0.5 shrink-0 text-[var(--violet)]" />
         {t("settings.toolAudit")}
       </div>
@@ -2215,32 +2220,45 @@ export function SettingsDialog() {
         icon={<SlidersHorizontal size={16} />}
       />
       <div className="settings-grid min-h-0 flex-1">
-        <nav className="modal-sidebar min-h-0 space-y-1 overflow-y-auto p-2.5">
-          {TABS.map((item) => (
-            <button
-              key={item.id}
-              className={`settings-nav-item ${tab === item.id ? "active" : ""}`}
-              onClick={() => setTab(item.id)}
-            >
-              <item.icon size={13} />
-              {t(item.label)}
-            </button>
-          ))}
-          <div className="mt-3 rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] p-2 text-[8.5px] leading-relaxed text-[var(--faint)]">
-            <div className="flex items-center gap-1.5 font-semibold text-[var(--muted)]">
-              <Palette size={10} /> {t("settings.glassNoteTitle")}
-            </div>
-            <div className="mt-1">{t("settings.glassNote")}</div>
+        <nav className="modal-sidebar min-h-0 flex flex-col p-2.5">
+          <div className="flex-1 space-y-1 overflow-y-auto">
+            {TABS.map((item) => (
+              <button
+                key={item.id}
+                className={`settings-nav-item ${tab === item.id ? "active" : ""}`}
+                onClick={() => setTab(item.id)}
+              >
+                <item.icon size={13} />
+                {t(item.label)}
+              </button>
+            ))}
           </div>
-          <div className="mt-2 flex items-center gap-1.5 px-1 text-[8px] text-[var(--faint)]">
-            <User size={9} />
-            <span className="truncate">{settings?.identity.name ?? "Jin user"}</span>
+          {/* Provider status at sidebar bottom — matches Stitch design */}
+          <div className="mt-auto border-t border-[var(--border)] pt-2.5">
+            <div className="mb-2 rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] p-2 text-[11px] leading-relaxed text-[var(--faint)]">
+              <div className="flex items-center gap-1.5 font-semibold text-[var(--muted)]">
+                <Palette size={10} /> {t("settings.glassNoteTitle")}
+              </div>
+              <div className="mt-1">{t("settings.glassNote")}</div>
+            </div>
+            <div className="flex items-center gap-1.5 px-1">
+              <span
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  settings?.provider.kind !== "none" ? "bg-[var(--success)]" : "bg-[var(--faint)]"
+                }`}
+              />
+              <span className="font-mono-ui min-w-0 flex-1 truncate text-[11px] text-[var(--faint)]">
+                {settings?.provider.kind !== "none"
+                  ? `${settings?.provider.model || "…"} · ${t("settings.providerConnected")}`
+                  : t("settings.providerNotConfigured")}
+              </span>
+            </div>
           </div>
         </nav>
 
         <div className="min-h-0 overflow-y-auto px-5 py-4">
           {!draft || !settings ? (
-            <div className="flex h-full items-center justify-center text-[10px] text-[var(--faint)]">
+            <div className="flex h-full items-center justify-center text-[11.5px] text-[var(--faint)]">
               <Spinner size={13} /> {t("settings.loading")}
             </div>
           ) : tab === "general" ? (
@@ -2248,7 +2266,7 @@ export function SettingsDialog() {
           ) : tab === "provider" ? (
             <>
               {validation ? (
-                <div className="mb-3 flex items-start gap-2 rounded-lg border border-rose-400/25 bg-rose-400/[0.05] p-2.5 text-[9.5px] text-[var(--danger)]">
+                <div className="mb-3 flex items-start gap-2 rounded-lg border border-[var(--danger)]/30 bg-[var(--danger)]/[0.06] p-2.5 text-[11px] text-[var(--danger)]">
                   <AlertTriangle size={11} className="mt-0.5 shrink-0" />
                   {validation}
                 </div>
@@ -2277,9 +2295,9 @@ export function SettingsDialog() {
         </div>
       </div>
       <div className="flex shrink-0 items-center gap-2 border-t border-[var(--border)] bg-[var(--panel-soft)] px-4 py-3">
-        <div className="flex items-center gap-1.5 text-[8.5px] text-[var(--faint)]">
+        <div className="flex items-center gap-1.5 text-[11px] text-[var(--faint)]">
           <ShieldCheck size={10} />
-          {t("settings.storage")}
+          {t("settings.footerNote")}
         </div>
         <button className="btn ml-auto h-8" onClick={() => setOpen(false)}>
           {t("common.cancel")}

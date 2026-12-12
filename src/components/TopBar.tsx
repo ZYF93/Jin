@@ -29,54 +29,75 @@ export function TopBar() {
   const project = app.project;
   const reviewing = isReviewing(app.proposal);
   const nodes = app.snapshot ? Object.keys(app.snapshot.nodes).length : 0;
-  const versions = app.snapshot ? Object.keys(app.snapshot.versions).length : 0;
+  const files = app.scan.files;
+  const latestVersion = app.snapshot
+    ? Math.max(0, ...Object.values(app.snapshot.versions).map((v) => v.ordinal ?? 0))
+    : 0;
   const scanBusy = busy === t("busy.scanning") || app.scan.phase === "scanning";
 
   return (
-    <header className="glass z-30 flex h-[54px] shrink-0 items-center gap-3 border-x-0 border-t-0 px-3">
+    <header className="glass z-30 flex h-[44px] shrink-0 items-center gap-3 border-x-0 border-t-0 px-3">
+      {/* Cluster 1: Brand + Project + Branch + Path */}
       <div className="flex min-w-0 items-center gap-2.5">
-        <BrandMark size={28} />
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="max-w-[220px] truncate text-[12.5px] font-bold tracking-tight">
-              {project.name}
+        <BrandMark size={24} />
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="max-w-[180px] truncate text-[13px] font-semibold tracking-tight">
+            {project.name}
+          </span>
+          {(gitStatus?.branch ?? project.gitBranch) ? (
+            <span className="chip h-[22px] max-w-[140px] gap-1 px-2 text-[11px]">
+              <GitBranch size={10} className="shrink-0 text-[var(--faint)]" />
+              <span className="truncate">{gitStatus?.branch ?? project.gitBranch}</span>
             </span>
-            {(gitStatus?.branch ?? project.gitBranch) ? (
-              <span className="chip h-[19px] max-w-[150px] gap-1 px-1.5 text-[8.5px]">
-                <GitBranch size={9} className="shrink-0" />
-                <span className="truncate">{gitStatus?.branch ?? project.gitBranch}</span>
-              </span>
-            ) : null}
-          </div>
-          <div className="font-mono-ui flex items-center gap-1.5 truncate text-[8.5px] text-[var(--faint)]">
-            <span className="truncate">{project.root}</span>
-          </div>
+          ) : null}
+          <span
+            className="font-mono-ui hidden max-w-[240px] truncate text-[11px] text-[var(--faint)] xl:inline"
+            title={project.root}
+          >
+            {project.root}
+          </span>
         </div>
       </div>
 
-      <div className="ml-2 hidden items-center gap-1.5 lg:flex">
-        <span className="chip" title={t("topbar.nodes.title")}>
+      {/* Cluster 2: Compact Architecture Summary */}
+      <div className="ml-2 hidden items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--panel-soft)] px-2.5 py-1 lg:flex">
+        <span
+          className="font-mono-ui text-[11px] text-[var(--muted)]"
+          title={t("topbar.nodes.title")}
+        >
           {t("topbar.nodes", { display: formatCount(nodes), count: nodes })}
         </span>
-        <span className="chip" title={t("topbar.versions.title")}>
-          {t("topbar.versions", { display: formatCount(versions), count: versions })}
+        <span className="text-[var(--border-strong)]">·</span>
+        <span
+          className="font-mono-ui text-[11px] text-[var(--muted)]"
+          title={t("topbar.files.title")}
+        >
+          {t("topbar.files", { display: formatCount(files), count: files })}
         </span>
-        <span className="chip" title={t("topbar.wal.title")}>
-          {t("topbar.wal", { display: formatCount(app.wal.records) })}
+        <span className="text-[var(--border-strong)]">·</span>
+        <span
+          className="font-mono-ui text-[11px] text-[var(--muted)]"
+          title={t("topbar.wal.title")}
+        >
+          {t("topbar.wal", { display: latestVersion })}
         </span>
         {app.wal.conflicts.length > 0 ? (
-          <span className="chip chip-danger">
-            <AlertTriangle size={9} />
-            {t("topbar.conflicts", {
-              display: formatCount(app.wal.conflicts.length),
-              count: app.wal.conflicts.length,
-            })}
-          </span>
+          <>
+            <span className="text-[var(--border-strong)]">·</span>
+            <span className="font-mono-ui flex items-center gap-1 text-[11px] font-medium text-[var(--danger)]">
+              <AlertTriangle size={11} />
+              {t("topbar.conflicts", {
+                display: formatCount(app.wal.conflicts.length),
+                count: app.wal.conflicts.length,
+              })}
+            </span>
+          </>
         ) : null}
       </div>
 
+      {/* Cluster 3 & 4: Status Pill + Actions */}
       <div className="ml-auto flex items-center gap-1.5">
-        <div className="hidden items-center gap-1.5 md:flex">
+        <div className="mr-1 hidden items-center md:flex">
           <span
             className={`chip ${
               app.scan.phase === "failed"
@@ -88,11 +109,11 @@ export function TopBar() {
             title={app.scan.message}
           >
             {scanBusy ? (
-              <Spinner size={9} />
+              <Spinner size={10} />
             ) : reviewing ? (
-              <ShieldCheck size={9} />
+              <ShieldCheck size={11} />
             ) : (
-              <CircleDot size={9} />
+              <CircleDot size={10} />
             )}
             {reviewing
               ? t("topbar.inReview", {

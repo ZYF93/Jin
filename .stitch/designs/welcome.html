@@ -1,0 +1,451 @@
+<!doctype html>
+
+<html class="dark" lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta content="width=device-width, initial-scale=1.0" name="viewport" />
+    <title>Jin — Architecture-first coding agent</title>
+    <link href="https://fonts.googleapis.com" rel="preconnect" />
+    <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap"
+      rel="stylesheet"
+    />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap"
+      rel="stylesheet"
+    />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap"
+      rel="stylesheet"
+    />
+    <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+    <script id="tailwind-config">
+      tailwind.config = {
+        darkMode: "class",
+        theme: {
+          extend: {
+            colors: {
+              "surface-container-highest": "#343538",
+              "inverse-primary": "#006a62",
+              "tertiary-fixed-dim": "#fdba54",
+              "tertiary-fixed": "#ffddb2",
+              "on-primary-container": "#00322e",
+              error: "#ffb4ab",
+              "on-primary-fixed": "#00201d",
+              "on-error-container": "#ffdad6",
+              "surface-container-lowest": "#0d0e11",
+              "primary-container": "#34a398",
+              outline: "#879391",
+              "on-secondary": "#003823",
+              "on-secondary-fixed-variant": "#005235",
+              "on-secondary-fixed": "#002113",
+              "on-error": "#690005",
+              background: "#121316",
+              "on-surface": "#e3e2e6",
+              "secondary-container": "#22a471",
+              "on-primary-fixed-variant": "#00504a",
+              tertiary: "#fdba54",
+              "surface-container-high": "#292a2d",
+              secondary: "#66dca4",
+              "inverse-surface": "#e3e2e6",
+              "secondary-fixed-dim": "#66dca4",
+              "on-surface-variant": "#bcc9c6",
+              "tertiary-container": "#c38826",
+              "inverse-on-surface": "#303034",
+              surface: "#121316",
+              "primary-fixed": "#8df4e8",
+              "surface-container-low": "#1b1b1f",
+              "on-tertiary-fixed": "#291800",
+              "on-primary": "#003733",
+              "on-tertiary-fixed-variant": "#624000",
+              "on-tertiary": "#452b00",
+              primary: "#70d8cb",
+              "outline-variant": "#3d4947",
+              "primary-fixed-dim": "#70d8cb",
+              "on-secondary-container": "#00311e",
+              "secondary-fixed": "#83f9bf",
+              "surface-bright": "#38393c",
+              "surface-tint": "#70d8cb",
+              "on-background": "#e3e2e6",
+              "surface-dim": "#121316",
+              "on-tertiary-container": "#3f2700",
+              "surface-container": "#1f1f23",
+              "surface-variant": "#343538",
+              "error-container": "#93000a",
+            },
+            borderRadius: {
+              DEFAULT: "0.25rem",
+              lg: "0.5rem",
+              xl: "0.75rem",
+              full: "9999px",
+            },
+            spacing: {},
+            fontFamily: {
+              headline: ["Geist"],
+              display: ["Geist"],
+              body: ["Geist"],
+              label: ["JetBrains Mono"],
+            },
+            fontSize: {},
+          },
+        },
+      };
+    </script>
+    <style>
+      .drafting-grid {
+        background-image:
+          linear-gradient(to right, rgba(61, 73, 71, 0.14) 1px, transparent 1px),
+          linear-gradient(to bottom, rgba(61, 73, 71, 0.14) 1px, transparent 1px);
+        background-size: 48px 48px;
+      }
+      .material-symbols-outlined {
+        font-variation-settings:
+          "FILL" 0,
+          "wght" 400,
+          "GRAD" 0,
+          "opsz" 20;
+      }
+    </style>
+  </head>
+  <body
+    class="bg-surface-container-lowest text-on-surface font-body antialiased min-h-screen flex flex-col justify-between drafting-grid selection:bg-primary-container/30 selection:text-primary"
+  >
+    <!-- Top Header -->
+    <header
+      class="w-full h-11 bg-surface-container-low/90 border-b border-outline-variant px-6 flex items-center justify-between shrink-0"
+    >
+      <div class="flex items-center gap-3">
+        <div
+          class="w-6 h-6 rounded bg-surface-container-high border border-outline-variant flex items-center justify-center text-primary"
+        >
+          <svg
+            aria-hidden="true"
+            class="w-3.5 h-3.5"
+            fill="none"
+            stroke="currentColor"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            viewbox="0 0 24 24"
+          >
+            <polygon points="12 2 20.5 7 20.5 17 12 22 3.5 17 3.5 7 12 2"></polygon>
+            <circle cx="12" cy="12" fill="currentColor" r="2.2" stroke="none"></circle>
+          </svg>
+        </div>
+        <div class="flex items-baseline gap-2.5">
+          <span class="text-sm font-headline font-semibold tracking-tight text-on-surface"
+            >Jin</span
+          >
+          <span class="text-xs text-outline hidden sm:inline">Architecture-first coding agent</span>
+        </div>
+      </div>
+      <div class="flex items-center gap-3">
+        <div
+          class="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-surface-container border border-outline-variant text-[11px] font-medium text-on-surface-variant"
+        >
+          <span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+          <span>Local-first ledger</span>
+        </div>
+        <button
+          class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors duration-150"
+          id="settings-btn"
+          type="button"
+        >
+          <span class="material-symbols-outlined text-[16px]">settings</span>
+          <span>Settings</span>
+        </button>
+      </div>
+    </header>
+    <!-- Primary Split Content Area -->
+    <main class="flex-1 flex items-center justify-center px-8 py-10">
+      <div
+        class="w-full max-w-[1200px] grid grid-cols-1 lg:grid-cols-[1.22fr_1fr] gap-12 lg:gap-16 items-center"
+      >
+        <!-- Left Column: Editorial Introduction -->
+        <section class="flex flex-col items-start">
+          <div
+            class="inline-flex items-center gap-2 px-2.5 py-1 rounded-md bg-primary-container/10 border border-primary-container/30 text-primary text-[11px] font-medium tracking-wide mb-6"
+          >
+            <span class="material-symbols-outlined text-[14px]">account_tree</span>
+            <span>Architecture Gate Before Code</span>
+          </div>
+          <h1
+            class="font-headline font-semibold tracking-[-0.025em] text-4xl lg:text-[46px] leading-[1.1] text-on-surface mb-5"
+          >
+            Review the intent,<br />not the diff.
+          </h1>
+          <p class="text-[15px] leading-[1.6] text-on-surface-variant max-w-[540px] mb-9">
+            Jin constructs an L0/L1 architecture map of your repository and verifies structural
+            intent at the gate—before a single line of implementation is written.
+          </p>
+          <!-- Three-Step Horizontal Workflow Strip -->
+          <div class="w-full grid grid-cols-1 sm:grid-cols-3 gap-3.5 mb-8">
+            <div
+              class="bg-surface-container-low border border-outline-variant rounded-lg p-4 flex flex-col gap-2"
+            >
+              <div class="flex items-center justify-between">
+                <span class="font-label text-[11px] text-primary">01</span>
+                <span class="material-symbols-outlined text-[18px] text-on-surface-variant"
+                  >edit_note</span
+                >
+              </div>
+              <h2 class="text-[13px] font-medium text-on-surface">Describe Change</h2>
+              <p class="text-[12px] leading-relaxed text-outline">
+                Define scope and constraints in natural language.
+              </p>
+            </div>
+            <div
+              class="bg-surface-container-low border border-outline-variant rounded-lg p-4 flex flex-col gap-2"
+            >
+              <div class="flex items-center justify-between">
+                <span class="font-label text-[11px] text-primary">02</span>
+                <span class="material-symbols-outlined text-[18px] text-on-surface-variant"
+                  >account_tree</span
+                >
+              </div>
+              <h2 class="text-[13px] font-medium text-on-surface">Approve Architecture Diff</h2>
+              <p class="text-[12px] leading-relaxed text-outline">
+                Inspect module boundaries and symbol contracts.
+              </p>
+            </div>
+            <div
+              class="bg-surface-container-low border border-outline-variant rounded-lg p-4 flex flex-col gap-2"
+            >
+              <div class="flex items-center justify-between">
+                <span class="font-label text-[11px] text-primary">03</span>
+                <span class="material-symbols-outlined text-[18px] text-on-surface-variant"
+                  >verified</span
+                >
+              </div>
+              <h2 class="text-[13px] font-medium text-on-surface">Verified Implementation</h2>
+              <p class="text-[12px] leading-relaxed text-outline">
+                Bounded edits executed with automated checks.
+              </p>
+            </div>
+          </div>
+          <!-- Subtle Bottom Capability Strip -->
+          <div
+            class="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[12px] text-outline font-label"
+          >
+            <span>WAL Ledger Versioning</span>
+            <span class="text-outline-variant">·</span>
+            <span>Bounded Workspace Edits</span>
+            <span class="text-outline-variant">·</span>
+            <span>AGENTS.md Honored</span>
+          </div>
+        </section>
+        <!-- Right Column: Workspace Launcher Card -->
+        <section class="w-full">
+          <div
+            class="bg-surface-container-low border border-outline-variant rounded-xl p-6 flex flex-col gap-5"
+          >
+            <!-- Card Header -->
+            <div class="flex items-center justify-between">
+              <h2 class="font-headline font-semibold text-base text-on-surface tracking-tight">
+                Open Workspace
+              </h2>
+              <span
+                class="font-label text-[11px] px-2 py-0.5 rounded bg-surface-container-high border border-outline-variant text-on-surface-variant"
+                >.jin/</span
+              >
+            </div>
+            <!-- Primary & Secondary Action Buttons -->
+            <div class="grid grid-cols-2 gap-3">
+              <button
+                class="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-primary-container text-on-primary-container text-[13px] font-medium hover:bg-primary transition-colors duration-150"
+                id="open-project-btn"
+                type="button"
+              >
+                <span class="material-symbols-outlined text-[18px]">folder_open</span>
+                <span>Open Project</span>
+              </button>
+              <button
+                class="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-surface-container-high border border-outline-variant text-on-surface text-[13px] font-medium hover:border-outline transition-colors duration-150"
+                id="new-project-btn"
+                type="button"
+              >
+                <span class="material-symbols-outlined text-[18px]">create_new_folder</span>
+                <span>New Project</span>
+              </button>
+            </div>
+            <!-- Interactive Demo Link Row -->
+            <button
+              class="w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg bg-surface-container border border-outline-variant hover:border-outline hover:bg-surface-container-high transition-colors duration-150 group text-left"
+              id="demo-btn"
+              type="button"
+            >
+              <div class="flex items-center gap-2.5">
+                <span class="material-symbols-outlined text-[18px] text-primary">hub</span>
+                <span class="text-[13px] font-medium text-on-surface"
+                  >Explore Interactive Architecture Demo</span
+                >
+              </div>
+              <span
+                class="material-symbols-outlined text-[18px] text-outline group-hover:text-on-surface group-hover:translate-x-0.5 transition-all duration-150"
+                >arrow_forward</span
+              >
+            </button>
+            <!-- Compact Status Bar -->
+            <div
+              class="flex items-center justify-between px-3 py-2 rounded-lg bg-surface-container-lowest border border-outline-variant/80 text-[12px]"
+            >
+              <div class="flex items-center gap-2 text-on-surface-variant">
+                <span class="w-2 h-2 rounded-full bg-secondary"></span>
+                <span>Provider Ready</span>
+              </div>
+              <span class="font-label text-[11px] text-outline">claude-sonnet-4</span>
+            </div>
+            <!-- Recent Projects -->
+            <div class="flex flex-col gap-2.5 pt-1">
+              <div class="flex items-center justify-between">
+                <span class="text-[12px] font-medium text-on-surface-variant">Recent Projects</span>
+                <span
+                  class="font-label text-[11px] px-1.5 py-0.5 rounded bg-surface-container-high text-outline"
+                  >4</span
+                >
+              </div>
+              <div
+                class="flex flex-col divide-y divide-outline-variant/60 border border-outline-variant rounded-lg overflow-hidden bg-surface-container"
+              >
+                <button
+                  class="recent-project-item w-full px-3.5 py-2.5 flex items-center justify-between hover:bg-surface-container-high transition-colors duration-150 text-left"
+                  type="button"
+                >
+                  <div class="flex items-center gap-3 min-w-0">
+                    <span class="material-symbols-outlined text-[18px] text-primary shrink-0"
+                      >folder</span
+                    >
+                    <div class="min-w-0">
+                      <div class="text-[13px] font-medium text-on-surface truncate">
+                        jin-desktop
+                      </div>
+                      <div class="font-label text-[11px] text-outline truncate">
+                        ~/dev/jin-desktop
+                      </div>
+                    </div>
+                  </div>
+                  <span class="font-label text-[11px] text-outline shrink-0 ml-3">2h ago</span>
+                </button>
+                <button
+                  class="recent-project-item w-full px-3.5 py-2.5 flex items-center justify-between hover:bg-surface-container-high transition-colors duration-150 text-left"
+                  type="button"
+                >
+                  <div class="flex items-center gap-3 min-w-0">
+                    <span
+                      class="material-symbols-outlined text-[18px] text-on-surface-variant shrink-0"
+                      >folder</span
+                    >
+                    <div class="min-w-0">
+                      <div class="text-[13px] font-medium text-on-surface truncate">
+                        payments-core
+                      </div>
+                      <div class="font-label text-[11px] text-outline truncate">
+                        ~/work/payments-core
+                      </div>
+                    </div>
+                  </div>
+                  <span class="font-label text-[11px] text-outline shrink-0 ml-3">Yesterday</span>
+                </button>
+                <button
+                  class="recent-project-item w-full px-3.5 py-2.5 flex items-center justify-between hover:bg-surface-container-high transition-colors duration-150 text-left"
+                  type="button"
+                >
+                  <div class="flex items-center gap-3 min-w-0">
+                    <span
+                      class="material-symbols-outlined text-[18px] text-on-surface-variant shrink-0"
+                      >folder</span
+                    >
+                    <div class="min-w-0">
+                      <div class="text-[13px] font-medium text-on-surface truncate">
+                        ledger-sync
+                      </div>
+                      <div class="font-label text-[11px] text-outline truncate">
+                        ~/dev/ledger-sync
+                      </div>
+                    </div>
+                  </div>
+                  <span class="font-label text-[11px] text-outline shrink-0 ml-3">3d ago</span>
+                </button>
+                <button
+                  class="recent-project-item w-full px-3.5 py-2.5 flex items-center justify-between hover:bg-surface-container-high transition-colors duration-150 text-left"
+                  type="button"
+                >
+                  <div class="flex items-center gap-3 min-w-0">
+                    <span
+                      class="material-symbols-outlined text-[18px] text-on-surface-variant shrink-0"
+                      >folder</span
+                    >
+                    <div class="min-w-0">
+                      <div class="text-[13px] font-medium text-on-surface truncate">
+                        edge-auth-worker
+                      </div>
+                      <div class="font-label text-[11px] text-outline truncate">
+                        ~/work/edge-auth-worker
+                      </div>
+                    </div>
+                  </div>
+                  <span class="font-label text-[11px] text-outline shrink-0 ml-3">1w ago</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+    <!-- Minimal Bottom Footer -->
+    <footer
+      class="w-full h-10 bg-surface-container-low/70 border-t border-outline-variant px-6 flex items-center justify-between text-[11px] text-outline shrink-0"
+    >
+      <span class="font-label">History stored locally in .jin/wal.jsonl</span>
+      <span>No telemetry</span>
+    </footer>
+    <!-- Subtle Feedback Toast -->
+    <div
+      class="fixed bottom-14 right-6 px-3.5 py-2 rounded-lg bg-surface-container-high border border-outline-variant text-xs text-on-surface opacity-0 pointer-events-none transition-opacity duration-200 flex items-center gap-2"
+      id="toast"
+    >
+      <span class="w-1.5 h-1.5 rounded-full bg-primary"></span>
+      <span id="toast-message"></span>
+    </div>
+    <script>
+      const toast = document.getElementById("toast");
+      const toastMessage = document.getElementById("toast-message");
+      let toastTimeout;
+
+      function showToast(message) {
+        toastMessage.textContent = message;
+        toast.classList.remove("opacity-0");
+        toast.classList.add("opacity-100");
+        clearTimeout(toastTimeout);
+        toastTimeout = setTimeout(() => {
+          toast.classList.remove("opacity-100");
+          toast.classList.add("opacity-0");
+        }, 2400);
+      }
+
+      document.getElementById("open-project-btn").addEventListener("click", () => {
+        showToast("Select a local repository directory...");
+      });
+
+      document.getElementById("new-project-btn").addEventListener("click", () => {
+        showToast("Initialize new .jin/ workspace...");
+      });
+
+      document.getElementById("demo-btn").addEventListener("click", () => {
+        showToast("Loading Interactive Architecture Demo...");
+      });
+
+      document.getElementById("settings-btn").addEventListener("click", () => {
+        showToast("Opening workspace preferences...");
+      });
+
+      document.querySelectorAll(".recent-project-item").forEach((item) => {
+        item.addEventListener("click", () => {
+          const repoName = item.querySelector(".text-on-surface").textContent;
+          showToast(`Opening ${repoName}...`);
+        });
+      });
+    </script>
+  </body>
+</html>

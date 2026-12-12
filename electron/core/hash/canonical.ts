@@ -31,9 +31,7 @@ export function canonicalize(value: unknown): string {
   const keys = Object.keys(record)
     .filter((key) => record[key] !== undefined)
     .sort();
-  const fields = keys.map(
-    (key) => `${JSON.stringify(key)}:${canonicalize(record[key])}`,
-  );
+  const fields = keys.map((key) => `${JSON.stringify(key)}:${canonicalize(record[key])}`);
   return `{${fields.join(",")}}`;
 }
 

@@ -82,14 +82,7 @@ export function defaultConfig(
     },
     scan: {
       roots: defaultScanRoots(root),
-      ignore: [
-        "node_modules",
-        "dist",
-        "dist-electron",
-        ".git",
-        ".jin/cache",
-        "coverage",
-      ],
+      ignore: ["node_modules", "dist", "dist-electron", ".git", ".jin/cache", "coverage"],
     },
     approval: {
       mode: "single",
@@ -129,20 +122,13 @@ function normalizeConfig(value: unknown, root: string): JinConfig {
     approval: {
       mode: "single",
       required:
-        typeof required === "number" && Number.isInteger(required) && required > 0
-          ? required
-          : 1,
+        typeof required === "number" && Number.isInteger(required) && required > 0 ? required : 1,
     },
     ui: {
       theme:
-        theme === "dark" || theme === "light" || theme === "system"
-          ? theme
-          : fallback.ui.theme,
+        theme === "dark" || theme === "light" || theme === "system" ? theme : fallback.ui.theme,
       glass:
-        glass === "off" ||
-        glass === "subtle" ||
-        glass === "medium" ||
-        glass === "strong"
+        glass === "off" || glass === "subtle" || glass === "medium" || glass === "strong"
           ? glass
           : fallback.ui.glass,
     },
@@ -159,10 +145,9 @@ export function readConfig(root: string): JinConfig {
 }
 
 export function writeConfig(root: string, config: JinConfig): void {
-  const text = `# Jin project configuration. Committed to Git.\n${stringifyYaml(
-    config,
-    { lineWidth: 0 },
-  )}`;
+  const text = `# Jin project configuration. Committed to Git.\n${stringifyYaml(config, {
+    lineWidth: 0,
+  })}`;
   mkdirSync(jinDir(root), { recursive: true });
   writeFileSync(configPath(root), text, "utf8");
 }

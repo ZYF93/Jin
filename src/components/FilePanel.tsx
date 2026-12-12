@@ -52,40 +52,40 @@ function TreeNode({
   return (
     <div>
       <button
-        className={`hover-row flex h-[23px] w-full items-center gap-1 pr-2 text-left ${
+        className={`hover-row flex h-[26px] w-full items-center gap-1.5 pr-2.5 text-left ${
           active ? "bg-[var(--accent-soft)] text-[var(--text)]" : "text-[var(--muted)]"
         }`}
-        style={{ paddingLeft: `${8 + depth * 13}px` }}
+        style={{ paddingLeft: `${8 + depth * 14}px` }}
         onClick={() => (isDirectory ? onToggle(entry.path) : onOpen(entry.path))}
         title={entry.path || entry.name}
       >
         {isDirectory ? (
           open ? (
-            <ChevronDown size={11} className="shrink-0 text-[var(--faint)]" />
+            <ChevronDown size={12} className="shrink-0 text-[var(--faint)]" />
           ) : (
-            <ChevronRight size={11} className="shrink-0 text-[var(--faint)]" />
+            <ChevronRight size={12} className="shrink-0 text-[var(--faint)]" />
           )
         ) : (
-          <span className="w-[11px] shrink-0" />
+          <span className="w-[12px] shrink-0" />
         )}
         {isDirectory ? (
           open ? (
-            <FolderOpen size={13} className="shrink-0 text-[var(--accent)]" />
+            <FolderOpen size={14} className="shrink-0 text-[var(--accent)]" />
           ) : (
-            <Folder size={13} className="shrink-0 text-[var(--faint)]" />
+            <Folder size={14} className="shrink-0 text-[var(--faint)]" />
           )
         ) : extension === "json" || extension === "jsonc" ? (
-          <FileJson2 size={12} className={`shrink-0 ${iconClass}`} />
+          <FileJson2 size={13} className={`shrink-0 ${iconClass}`} />
         ) : ["ts", "tsx", "js", "jsx", "vue", "py", "go", "rs", "java", "kt"].includes(
             extension ?? "",
           ) ? (
-          <FileCode2 size={12} className={`shrink-0 ${iconClass}`} />
+          <FileCode2 size={13} className={`shrink-0 ${iconClass}`} />
         ) : (
-          <File size={12} className={`shrink-0 ${iconClass}`} />
+          <File size={13} className={`shrink-0 ${iconClass}`} />
         )}
-        <span className="truncate text-[10px]">{entry.name}</span>
+        <span className="truncate text-[12px]">{entry.name}</span>
         {!isDirectory && entry.size !== undefined ? (
-          <span className="ml-auto shrink-0 font-mono-ui text-[8px] text-[var(--faint)]">
+          <span className="ml-auto shrink-0 font-mono-ui text-[11px] text-[var(--faint)]">
             {formatBytes(entry.size)}
           </span>
         ) : null}
@@ -166,11 +166,11 @@ function FileViewer() {
   if (!selectedFile) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center px-5 text-center">
-        <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-[var(--border)] bg-[var(--panel-soft)] text-[var(--faint)]">
+        <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--panel-strong)] text-[var(--faint)]">
           <FileCode2 size={20} />
         </div>
-        <div className="mt-3 text-[11px] font-semibold text-[var(--muted)]">{t("file.select")}</div>
-        <div className="mt-1 text-[9.5px] leading-relaxed text-[var(--faint)]">
+        <div className="mt-3 text-[12.5px] font-medium text-[var(--muted)]">{t("file.select")}</div>
+        <div className="mt-1 text-[11.5px] leading-relaxed text-[var(--faint)]">
           {t("file.viewerReadOnly")}
         </div>
       </div>
@@ -181,7 +181,7 @@ function FileViewer() {
     return (
       <div className="flex flex-1 items-center justify-center gap-2 text-[var(--muted)]">
         <Spinner size={14} />
-        <span className="text-[10px]">{t("file.reading")}</span>
+        <span className="text-[12px]">{t("file.reading")}</span>
       </div>
     );
   }
@@ -189,12 +189,14 @@ function FileViewer() {
   if (fileError) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center px-5 text-center">
-        <div className="text-[11px] font-semibold text-[var(--danger)]">{t("file.readError")}</div>
-        <div className="mt-1 max-w-[280px] text-[9.5px] leading-relaxed text-[var(--muted)]">
+        <div className="text-[12.5px] font-semibold text-[var(--danger)]">
+          {t("file.readError")}
+        </div>
+        <div className="mt-1 max-w-[280px] text-[11.5px] leading-relaxed text-[var(--muted)]">
           {fileError}
         </div>
-        <button className="btn mt-3 h-7 text-[9px]" onClick={() => void openFile(selectedFile)}>
-          <RotateCcw size={10} /> {t("file.retry")}
+        <button className="btn mt-3 h-7 text-[11px]" onClick={() => void openFile(selectedFile)}>
+          <RotateCcw size={11} /> {t("file.retry")}
         </button>
       </div>
     );
@@ -204,15 +206,15 @@ function FileViewer() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border)] px-2.5 py-2">
+      <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border)] px-3 py-2">
         <div className="min-w-0 flex-1">
           <div
-            className="font-mono-ui truncate text-[9.5px] font-semibold"
+            className="font-mono-ui truncate text-[11.5px] font-semibold"
             title={fileContent.path}
           >
             {fileContent.path}
           </div>
-          <div className="mt-0.5 flex items-center gap-1.5 text-[8px] text-[var(--faint)]">
+          <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[var(--faint)]">
             <span>{fileContent.language}</span>
             <span>·</span>
             <span>{formatBytes(fileContent.size)}</span>
@@ -221,8 +223,8 @@ function FileViewer() {
             ) : null}
           </div>
         </div>
-        <span className="chip h-[18px] gap-1 px-1.5 text-[8px]">
-          <Lock size={8} /> {t("file.readOnly")}
+        <span className="chip h-[20px] gap-1 px-2 text-[11px]">
+          <Lock size={10} /> {t("file.readOnly")}
         </span>
         <button
           className="icon-btn h-7 w-7"
@@ -236,7 +238,7 @@ function FileViewer() {
       {highlighting ? (
         <div className="flex flex-1 items-center justify-center gap-2 text-[var(--muted)]">
           <Spinner size={13} />
-          <span className="text-[9.5px]">{t("file.highlighting")}</span>
+          <span className="text-[11.5px]">{t("file.highlighting")}</span>
         </div>
       ) : html ? (
         <div ref={codeViewRef} className="code-view" dangerouslySetInnerHTML={{ __html: html }} />
@@ -247,7 +249,7 @@ function FileViewer() {
           </pre>
         </div>
       )}
-      <div className="flex shrink-0 items-center gap-1.5 border-t border-[var(--border)] px-2.5 py-1.5 text-[8px] text-[var(--faint)]">
+      <div className="flex shrink-0 items-center gap-2 border-t border-[var(--border)] px-3 py-1.5 text-[11px] text-[var(--faint)]">
         <span className="status-dot success" />
         {t("file.externalEdits")}
         <span className="ml-auto font-mono-ui">utf-8</span>
@@ -301,9 +303,9 @@ export function FilePanel() {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex shrink-0 items-center gap-1.5 border-b border-[var(--border)] px-2.5 py-1.5">
+      <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border)] px-3 py-1.5">
         <span className="panel-title">{t("file.explorer")}</span>
-        <span className="chip h-[18px] px-1.5 text-[8px]">{t("file.readOnly")}</span>
+        <span className="chip h-[20px] px-2 text-[11px]">{t("file.readOnly")}</span>
         <button
           className="icon-btn ml-auto h-7 w-7"
           onClick={() => void loadFileTree()}
@@ -317,10 +319,10 @@ export function FilePanel() {
       <div className="min-h-[120px] max-h-[43%] shrink-0 overflow-auto border-b border-[var(--border)] py-1">
         {loading && !tree ? (
           <div className="flex h-24 items-center justify-center gap-2 text-[var(--faint)]">
-            <Spinner size={13} /> <span className="text-[9.5px]">{t("file.loadingTree")}</span>
+            <Spinner size={13} /> <span className="text-[11.5px]">{t("file.loadingTree")}</span>
           </div>
         ) : roots.length === 0 ? (
-          <div className="px-4 py-8 text-center text-[9.5px] text-[var(--faint)]">
+          <div className="px-4 py-8 text-center text-[11.5px] text-[var(--faint)]">
             {t("file.noFiles")}
           </div>
         ) : (

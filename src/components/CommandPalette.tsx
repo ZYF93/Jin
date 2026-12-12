@@ -264,9 +264,7 @@ export function CommandPalette() {
       }
       if (event.key === "ArrowDown") {
         event.preventDefault();
-        setActive((index) =>
-          filtered.length === 0 ? 0 : (index + 1) % filtered.length,
-        );
+        setActive((index) => (filtered.length === 0 ? 0 : (index + 1) % filtered.length));
         return;
       }
       if (event.key === "ArrowUp") {
@@ -316,13 +314,11 @@ export function CommandPalette() {
             placeholder={t("command.placeholder")}
             aria-label={t("command.title")}
           />
-          <span className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[9px] text-[var(--faint)]">
-            Esc
-          </span>
+          <span className="kbd">Esc</span>
         </div>
         <div className="max-h-[52vh] overflow-y-auto p-2">
           {filtered.length === 0 ? (
-            <div className="px-3 py-6 text-center text-[11px] text-[var(--muted)]">
+            <div className="px-3 py-6 text-center text-[12px] text-[var(--muted)]">
               {t("command.noResults")}
             </div>
           ) : (
@@ -333,15 +329,15 @@ export function CommandPalette() {
               return (
                 <div key={command.id}>
                   {showGroup ? (
-                    <div className="px-2 pt-3 pb-1 text-[9px] font-semibold uppercase tracking-[0.12em] text-[var(--faint)]">
+                    <div className="px-2.5 pt-3 pb-1 text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--faint)]">
                       {t(command.group)}
                     </div>
                   ) : null}
                   <button
-                    className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12px] transition-colors ${
+                    className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] transition-colors ${
                       index === active
                         ? "bg-[var(--accent-soft)] text-[var(--text)]"
-                        : "text-[var(--muted)] hover:bg-[var(--panel-soft)]"
+                        : "text-[var(--muted)] hover:bg-[var(--control)]"
                     }`}
                     onMouseEnter={() => setActive(index)}
                     onClick={command.run}
@@ -349,11 +345,11 @@ export function CommandPalette() {
                     <Icon size={14} className="shrink-0 text-[var(--accent)]" />
                     <span className="flex-1">{t(command.label)}</span>
                     {command.shortcut ? (
-                      <span className="text-[9px] text-[var(--faint)]">
+                      <span className="font-mono-ui text-[11px] text-[var(--faint)]">
                         {command.shortcut}
                       </span>
                     ) : (
-                      <ChevronRight size={12} className="text-[var(--faint)]" />
+                      <ChevronRight size={13} className="text-[var(--faint)]" />
                     )}
                   </button>
                 </div>

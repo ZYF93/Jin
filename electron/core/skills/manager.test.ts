@@ -54,9 +54,7 @@ describe("SkillManager", () => {
       "project-skill",
       "switch-skill",
     ]);
-    expect(
-      skills.map((skill) => `${skill.name}:${skill.scope}`),
-    ).toEqual([
+    expect(skills.map((skill) => `${skill.name}:${skill.scope}`)).toEqual([
       "agent-skill:user",
       "jin-skill:user",
       "project-skill:project",

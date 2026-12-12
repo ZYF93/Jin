@@ -1,10 +1,4 @@
-import {
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
@@ -24,9 +18,7 @@ describe("project init", () => {
       expect(existsSync(join(root, ".jin", "config.yaml"))).toBe(true);
       expect(existsSync(join(root, ".jin", "wal.jsonl"))).toBe(true);
       expect(existsSync(join(root, ".jin", "cache"))).toBe(true);
-      expect(readFileSync(join(root, ".jin", ".gitignore"), "utf8")).toContain(
-        "cache/",
-      );
+      expect(readFileSync(join(root, ".jin", ".gitignore"), "utf8")).toContain("cache/");
 
       const config = readConfig(root);
       expect(config.project.name).toBe("Jin Test");

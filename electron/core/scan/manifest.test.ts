@@ -18,7 +18,11 @@ function fixture(): string {
   const root = mkdtempSync(join(tmpdir(), "jin-manifest-"));
   roots.push(root);
   mkdirSync(join(root, "src"), { recursive: true });
-  writeFileSync(join(root, "src/math.ts"), "export function sum(a: number, b: number) { return a + b; }\n", "utf8");
+  writeFileSync(
+    join(root, "src/math.ts"),
+    "export function sum(a: number, b: number) { return a + b; }\n",
+    "utf8",
+  );
   writeFileSync(join(root, "src/other.ts"), "export function other() { return 1; }\n", "utf8");
   return root;
 }

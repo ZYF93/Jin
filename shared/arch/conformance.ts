@@ -1,9 +1,4 @@
-import type {
-  ArchSnapshot,
-  ConformanceResult,
-  ImplementationRecord,
-  VersionState,
-} from "./types";
+import type { ArchSnapshot, ConformanceResult, ImplementationRecord, VersionState } from "./types";
 
 /** Conformance results written before `kind` existed identify drift by evidence. */
 function isLegacyDrift(result: ConformanceResult): boolean {
@@ -36,13 +31,9 @@ export function latestImplementation(
 }
 
 /** True when the latest implementation failed the architecture drift check. */
-export function hasFailedDrift(
-  implementation: ImplementationRecord | null | undefined,
-): boolean {
+export function hasFailedDrift(implementation: ImplementationRecord | null | undefined): boolean {
   return Boolean(
-    implementation?.conformance.some(
-      (result) => result.status === "fail" && isDriftResult(result),
-    ),
+    implementation?.conformance.some((result) => result.status === "fail" && isDriftResult(result)),
   );
 }
 

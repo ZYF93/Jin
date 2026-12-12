@@ -1,6 +1,7 @@
 import { FileCode2, GitBranch, Layers3, Settings, Sparkles } from "lucide-react";
 import { useT } from "../lib/i18n";
 import { useJin } from "../state/useJin";
+import { nextOrdinal, ordinalLabel } from "../lib/utils";
 import { FilePanel } from "./FilePanel";
 import { GitPanel } from "./GitPanel";
 import { IntentPanel } from "./IntentPanel";
@@ -15,6 +16,21 @@ export function LeftPanel() {
   const openSettings = useJin((state) => state.openSettings);
 
   const proposal = app?.proposal;
+  const drawerTitle =
+    leftTab === "intents"
+      ? t("left.intentsTab")
+      : leftTab === "files"
+        ? t("left.files")
+        : t("left.git");
+  const currentOrdinal = nextOrdinal(app?.snapshot) - 1;
+  const drawerTag =
+    leftTab === "intents"
+      ? proposal
+        ? `WAL ${ordinalLabel(nextOrdinal(app?.snapshot))}`
+        : currentOrdinal > 0
+          ? `WAL ${ordinalLabel(currentOrdinal)}`
+          : null
+      : null;
 
   // Clicking the active activity collapses the content panel; the rail itself
   // always stays visible.
@@ -32,14 +48,14 @@ export function LeftPanel() {
 
   return (
     <div className="flex min-h-0 shrink-0">
-      <aside className="rail flex shrink-0 flex-col items-center gap-1 py-2">
+      <aside className="rail flex shrink-0 flex-col items-center gap-1.5 py-2.5">
         <button
-          className={`rail-btn mb-1 ${leftTab === "intents" && !collapsed ? "active" : ""}`}
+          className={`rail-btn ${leftTab === "intents" && !collapsed ? "active" : ""}`}
           onClick={() => activate("intents")}
           title={titleFor("intents", t("left.intentsTab"))}
           aria-label={titleFor("intents", t("left.intentsTab"))}
         >
-          <Layers3 size={17} />
+          <Layers3 size={16} />
           {proposal && (proposal.status === "in_review" || proposal.status === "stale") ? (
             <span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-[var(--warning)]" />
           ) : null}
@@ -60,7 +76,7 @@ export function LeftPanel() {
         >
           <GitBranch size={16} />
         </button>
-        <div className="my-1 h-px w-6 bg-[var(--border)]" />
+        <div className="my-1 h-px w-5 bg-[var(--border)]" />
         <button className="rail-btn" onClick={() => openSettings("tools")} title={t("left.tools")}>
           <Sparkles size={15} />
         </button>
@@ -76,7 +92,13 @@ export function LeftPanel() {
       </aside>
 
       {!collapsed ? (
-        <aside className="glass flex w-[332px] shrink-0 flex-col overflow-hidden border-y-0 border-l-0 2xl:w-[356px]">
+        <aside className="glass flex w-[320px] shrink-0 flex-col overflow-hidden border-y-0 border-l-0 2xl:w-[344px]">
+          <div className="flex h-[40px] shrink-0 items-center justify-between border-b border-[var(--border)] px-3">
+            <span className="text-[12.5px] font-semibold tracking-tight">{drawerTitle}</span>
+            {drawerTag ? (
+              <span className="font-mono-ui text-[11px] text-[var(--faint)]">{drawerTag}</span>
+            ) : null}
+          </div>
           <div className="min-h-0 flex-1 overflow-hidden">
             {leftTab === "intents" ? (
               <IntentPanel />

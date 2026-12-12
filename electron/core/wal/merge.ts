@@ -10,11 +10,7 @@ import { orderRecords } from "./order";
 import { parseWalText, serializeWal, writeWalAtomic } from "./io";
 import { emptySnapshot } from "../arch/snapshot";
 
-const FATAL_CODES = new Set<WalConflict["code"]>([
-  "duplicate-id",
-  "missing-parent",
-  "cycle",
-]);
+const FATAL_CODES = new Set<WalConflict["code"]>(["duplicate-id", "missing-parent", "cycle"]);
 
 function fatalConflicts(conflicts: readonly WalConflict[]): WalConflict[] {
   return conflicts.filter((conflict) => FATAL_CODES.has(conflict.code));
@@ -50,11 +46,7 @@ export function mergeWalTexts(
   const base = parseWalText(baseText);
   const ours = parseWalText(oursText);
   const theirs = parseWalText(theirsText);
-  const parseErrors: WalParseError[] = [
-    ...base.errors,
-    ...ours.errors,
-    ...theirs.errors,
-  ];
+  const parseErrors: WalParseError[] = [...base.errors, ...ours.errors, ...theirs.errors];
   if (parseErrors.length > 0) {
     return {
       snapshot: emptySnapshot(),

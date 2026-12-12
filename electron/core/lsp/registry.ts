@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { LspStatus } from "../../../shared/ipc";
 
 /**
@@ -14,8 +15,10 @@ function locateNodeModuleModule(module: "typescript-language-server"): string | 
   // Packaged app: resourcesPath/node_modules/typescript-language-server.
   const resources = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   if (resources) candidates.push(join(resources, "node_modules", module));
-  // Development: walk up from this file's location to find node_modules.
-  const here = join(__dirname, "..", "..", "..");
+  // Development: walk up from this file's location to find node_modules. The
+  // main process bundle is ESM, so resolve the directory from import.meta.url
+  // (a bare `__dirname` would be undefined in an ESM module).
+  const here = join(fileURLToPath(new URL(".", import.meta.url)), "..", "..", "..");
   candidates.push(join(here, "node_modules", module));
   for (const candidate of candidates) {
     const pkg = join(candidate, "package.json");

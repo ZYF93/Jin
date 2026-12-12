@@ -2,10 +2,10 @@
   "name": "jin",
   "version": "0.1.0",
   "private": true,
-  "type": "module",
   "description": "Architecture-first desktop coding agent",
-  "author": "张一凡 <344275632@qq.com>",
   "license": "UNLICENSED",
+  "author": "张一凡 <344275632@qq.com>",
+  "type": "module",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "vp dev",

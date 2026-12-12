@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import type {
-  ArchSnapshot,
-  ConformanceResult,
-  ImplementationRecord,
-  VersionState,
-} from "./types";
+import type { ArchSnapshot, ConformanceResult, ImplementationRecord, VersionState } from "./types";
 import {
   failedConformance,
   hasFailedDrift,
@@ -42,17 +37,23 @@ describe("conformance helpers", () => {
       isDriftResult(result({ evidence: ["Undeclared source node 01HF7YAT06CY5XXMJ3NQ3NPBSN"] })),
     ).toBe(true);
     expect(
-      isDriftResult(result({ evidence: ["Declared node 01HF7YAT06CY5XXMJ3NQ3NPBSN has no source fact"] })),
+      isDriftResult(
+        result({ evidence: ["Declared node 01HF7YAT06CY5XXMJ3NQ3NPBSN has no source fact"] }),
+      ),
     ).toBe(true);
     expect(
-      isDriftResult(result({ evidence: ["No architecture drift detected between approved L0/L1 nodes and source scan"] })),
+      isDriftResult(
+        result({
+          evidence: ["No architecture drift detected between approved L0/L1 nodes and source scan"],
+        }),
+      ),
     ).toBe(true);
-    expect(
-      isDriftResult(result({ kind: "op", evidence: ["Undeclared source node fake"] })),
-    ).toBe(false);
-    expect(isDriftResult(result({ evidence: ["Not observed in a fresh scan: L1 X (src/X.tsx)"] }))).toBe(
+    expect(isDriftResult(result({ kind: "op", evidence: ["Undeclared source node fake"] }))).toBe(
       false,
     );
+    expect(
+      isDriftResult(result({ evidence: ["Not observed in a fresh scan: L1 X (src/X.tsx)"] })),
+    ).toBe(false);
   });
 
   it("only reports drift when the drift check itself failed", () => {

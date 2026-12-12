@@ -2,12 +2,7 @@ import type { WalRecord } from "../../../shared/ledger/types";
 import type { VersionReplay } from "../../../shared/ipc";
 import { diffSnapshots } from "../arch/diff";
 import { previewOps } from "../arch/preview";
-import {
-  applyIntent,
-  applyTouch,
-  diffHashForVersion,
-  hashSnapshot,
-} from "../arch/snapshot";
+import { applyIntent, applyTouch, diffHashForVersion, hashSnapshot } from "../arch/snapshot";
 import { foldWal } from "./fold";
 import { orderRecords } from "./order";
 
@@ -51,10 +46,7 @@ function subset(records: readonly WalRecord[], ids: ReadonlySet<string>): WalRec
  * merged branches intact: a version never loses an ancestor just because two
  * actors' wall clocks disagree.
  */
-export function replayVersion(
-  records: readonly WalRecord[],
-  versionId: string,
-): VersionReplay {
+export function replayVersion(records: readonly WalRecord[], versionId: string): VersionReplay {
   const ordered = orderRecords(records);
   const fatal = ordered.conflicts.some(
     (conflict) =>
@@ -129,9 +121,7 @@ export function replayVersion(
       // A rejected decision is allowed to bind the unchanged base as its
       // "target"; only an approval promises that the proposed graph was applied.
       if (decision.decision === "approved") {
-        warnings.push(
-          "The approval target hash does not match the reconstructed target snapshot.",
-        );
+        warnings.push("The approval target hash does not match the reconstructed target snapshot.");
       }
     }
     if (decision.diffHash && decision.diffHash !== diffHash) {

@@ -110,10 +110,34 @@ describe("computeProjectMetrics", () => {
       "impl-d": implementation("impl-d", "d", "pass", "skip", "2026-01-01T00:08:00.000Z"),
     };
     snapshot.versions = {
-      a: version("a", 1, "implemented", "intent-a", ["decision-a"], ["impl-a-old", "impl-a"], "2026-01-01T00:00:00.000Z"),
-      b: version("b", 2, "implemented", "intent-b", ["decision-b"], ["impl-b"], "2026-01-01T00:00:00.000Z"),
+      a: version(
+        "a",
+        1,
+        "implemented",
+        "intent-a",
+        ["decision-a"],
+        ["impl-a-old", "impl-a"],
+        "2026-01-01T00:00:00.000Z",
+      ),
+      b: version(
+        "b",
+        2,
+        "implemented",
+        "intent-b",
+        ["decision-b"],
+        ["impl-b"],
+        "2026-01-01T00:00:00.000Z",
+      ),
       c: version("c", 3, "rejected", "intent-c", ["decision-c"], [], "2026-01-01T00:00:00.000Z"),
-      d: version("d", 4, "implemented", "intent-d", ["decision-d"], ["impl-d"], "2026-01-01T00:00:00.000Z"),
+      d: version(
+        "d",
+        4,
+        "implemented",
+        "intent-d",
+        ["decision-d"],
+        ["impl-d"],
+        "2026-01-01T00:00:00.000Z",
+      ),
     };
 
     const metrics = computeProjectMetrics(snapshot, {

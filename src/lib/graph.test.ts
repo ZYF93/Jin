@@ -2,10 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import type { ArchDiff } from "../../shared/arch/diff";
 import type { ArchNode, ArchSnapshot } from "../../shared/ledger/types";
 import type { ProposalView } from "../../shared/ipc";
-import {
-  buildArchitectureGraph,
-  type GraphReplay,
-} from "./graph";
+import { buildArchitectureGraph, type GraphReplay } from "./graph";
 
 const STAMP = "2026-01-01T00:00:00.000Z";
 
@@ -18,8 +15,7 @@ function node(
   return {
     id,
     level,
-    kind:
-      level === "L0" ? "module" : level === "L1" ? "component" : "method",
+    kind: level === "L0" ? "module" : level === "L1" ? "component" : "method",
     parentId,
     name: id,
     path: id,
@@ -102,15 +98,7 @@ const l1B1 = node("l1:b1", "L1", "l0:b");
 const factA1 = node("fact:a1", "facet", "l1:a1");
 const factB1 = node("fact:b1", "facet", "l1:b1");
 
-const fullSnapshot = snapshot([
-  l0A,
-  l0B,
-  l1A1,
-  l1A2,
-  l1B1,
-  factA1,
-  factB1,
-]);
+const fullSnapshot = snapshot([l0A, l0B, l1A1, l1A2, l1B1, factA1, factB1]);
 
 describe("buildArchitectureGraph", () => {
   it("shows only L0 modules by default and never renders facets", () => {
@@ -196,12 +184,7 @@ describe("buildArchitectureGraph", () => {
       summary: { added: 0, removed: 1, modified: 0, affected: 1 },
     });
 
-    const model = buildArchitectureGraph(
-      target,
-      proposal(base, target, graphDiff),
-      {},
-      null,
-    );
+    const model = buildArchitectureGraph(target, proposal(base, target, graphDiff), {}, null);
 
     expect(model.mode).toBe("proposal");
     expect(model.nodes.map((item) => item.id).sort()).toEqual(["l0:a", "l0:b"]);
@@ -240,13 +223,7 @@ describe("buildArchitectureGraph", () => {
       }),
     };
 
-    const model = buildArchitectureGraph(
-      fullSnapshot,
-      null,
-      {},
-      "l0:a",
-      replay,
-    );
+    const model = buildArchitectureGraph(fullSnapshot, null, {}, "l0:a", replay);
 
     expect(model.mode).toBe("replay");
     expect(model.reviewing).toBe(true);
@@ -274,16 +251,7 @@ describe("buildArchitectureGraph", () => {
     const l1x = node("l1:x", "L1", "l0:mod");
     const l1y = node("l1:y", "L1", "l0:mod");
     const factX = node("fact:x", "facet", "l1:x");
-    const graph = snapshot([
-      system,
-      layer,
-      core,
-      mod,
-      external,
-      l1x,
-      l1y,
-      factX,
-    ]);
+    const graph = snapshot([system, layer, core, mod, external, l1x, l1y, factX]);
 
     const collapsed = buildArchitectureGraph(graph, null, {}, null);
     const collapsedById = new Map(collapsed.nodes.map((item) => [item.id, item]));
@@ -359,14 +327,7 @@ describe("buildArchitectureGraph", () => {
       },
     };
 
-    const model = buildArchitectureGraph(
-      graph,
-      null,
-      {},
-      "l0:b",
-      null,
-      "l0:b",
-    );
+    const model = buildArchitectureGraph(graph, null, {}, "l0:b", null, "l0:b");
     const ids = model.nodes.map((item) => item.id).sort();
 
     expect(model.focus).toBe("l0:b");
@@ -380,10 +341,6 @@ describe("buildArchitectureGraph", () => {
 
     const unfocused = buildArchitectureGraph(graph, null, {}, null);
     expect(unfocused.focus).toBeNull();
-    expect(unfocused.nodes.map((item) => item.id).sort()).toEqual([
-      "l0:a",
-      "l0:b",
-      "l0:c",
-    ]);
+    expect(unfocused.nodes.map((item) => item.id).sort()).toEqual(["l0:a", "l0:b", "l0:c"]);
   });
 });

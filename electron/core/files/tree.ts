@@ -1,11 +1,4 @@
-import {
-  existsSync,
-  lstatSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  statSync,
-} from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { extname, join, relative, resolve, sep } from "node:path";
 import type { FileContent, FileNode } from "../../../shared/ipc";
 
@@ -36,12 +29,7 @@ function normalizedRelative(root: string, absolute: string): string {
   return relative(root, absolute).split(sep).join("/");
 }
 
-function shouldIgnore(
-  root: string,
-  absolute: string,
-  name: string,
-  options: TreeOptions,
-): boolean {
+function shouldIgnore(root: string, absolute: string, name: string, options: TreeOptions): boolean {
   if (DEFAULT_IGNORES.has(name)) return true;
   const rel = normalizedRelative(root, absolute);
   const ignored = options.ignore ?? [];
@@ -84,15 +72,7 @@ function fileNode(
     try {
       children = readdirSync(absolute, { withFileTypes: true })
         .filter((entry) => !shouldIgnore(root, join(absolute, entry.name), entry.name, options))
-        .map((entry) =>
-          fileNode(
-            root,
-            join(absolute, entry.name),
-            entry.name,
-            options,
-            counter,
-          ),
-        )
+        .map((entry) => fileNode(root, join(absolute, entry.name), entry.name, options, counter))
         .filter((entry): entry is FileNode => entry !== null)
         .sort((a, b) => {
           if (a.type !== b.type) return a.type === "directory" ? -1 : 1;

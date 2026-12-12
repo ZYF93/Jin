@@ -197,9 +197,9 @@ export function initializeSchema(db: DatabaseSync): void {
     }
   }
 
-  db.prepare(
-    "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)",
-  ).run(String(INDEX_SCHEMA_VERSION));
+  db.prepare("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)").run(
+    String(INDEX_SCHEMA_VERSION),
+  );
 }
 
 function intentTextByNode(snapshot: ArchSnapshot): Map<string, string[]> {
@@ -220,10 +220,7 @@ function intentTextByNode(snapshot: ArchSnapshot): Map<string, string[]> {
  * transaction; it is intentionally rebuildable and boring. Record-level
  * incremental refresh can be added without changing any query surface.
  */
-export function materializeSnapshot(
-  db: DatabaseSync,
-  snapshot: ArchSnapshot,
-): void {
+export function materializeSnapshot(db: DatabaseSync, snapshot: ArchSnapshot): void {
   const setMeta = db.prepare(
     "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
   );
@@ -402,9 +399,10 @@ export function materializeSnapshot(
 }
 
 export function readIndexMeta(db: DatabaseSync): IndexMeta {
-  const rows = db
-    .prepare("SELECT key, value FROM meta")
-    .all() as unknown as Array<{ key: string; value: string }>;
+  const rows = db.prepare("SELECT key, value FROM meta").all() as unknown as Array<{
+    key: string;
+    value: string;
+  }>;
   const values = new Map(rows.map((row) => [row.key, row.value]));
   return {
     schemaVersion: Number(values.get("schema_version") ?? 0),

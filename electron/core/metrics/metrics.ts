@@ -6,10 +6,7 @@ import type {
   UsageMetrics,
 } from "../../../shared/ipc";
 import type { ArchSnapshot } from "../../../shared/ledger/types";
-import {
-  hasFailedDrift,
-  latestImplementation,
-} from "../../../shared/arch/conformance";
+import { hasFailedDrift, latestImplementation } from "../../../shared/arch/conformance";
 
 function median(values: readonly number[]): number | null {
   if (values.length === 0) return null;
@@ -86,7 +83,7 @@ function reuseMetrics(snapshot: ArchSnapshot): ReuseMetrics {
     skipped,
     failed,
     rate: applicable > 0 ? passed / applicable : null,
-  }
+  };
 }
 
 /**
@@ -95,10 +92,7 @@ function reuseMetrics(snapshot: ArchSnapshot): ReuseMetrics {
  * teammate opening the same repository sees the same approval/drift/reuse
  * numbers.
  */
-export function computeProjectMetrics(
-  snapshot: ArchSnapshot,
-  usage: UsageMetrics,
-): ProjectMetrics {
+export function computeProjectMetrics(snapshot: ArchSnapshot, usage: UsageMetrics): ProjectMetrics {
   return {
     approval: approvalMetrics(snapshot),
     drift: driftMetrics(snapshot),

@@ -24,10 +24,7 @@ describe("hybrid logical clock", () => {
   it("merges remote clocks", () => {
     const clock = new HlcClock("alice");
     clock.now(1000);
-    const merged = clock.receive(
-      { wall: 2000, counter: 3, actor: "bob" },
-      1500,
-    );
+    const merged = clock.receive({ wall: 2000, counter: 3, actor: "bob" }, 1500);
     expect(merged.wall).toBe(2000);
     expect(merged.counter).toBe(4);
     expect(merged.actor).toBe("alice");

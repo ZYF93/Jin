@@ -2,7 +2,12 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { translate, type Language, type MessageKey, type TranslationParams } from "../../../shared/i18n";
+import {
+  translate,
+  type Language,
+  type MessageKey,
+  type TranslationParams,
+} from "../../../shared/i18n";
 
 const ATTRIBUTE_LINE = ".jin/wal.jsonl merge=jin-wal";
 const MODULE_DIR = fileURLToPath(new URL(".", import.meta.url));
@@ -137,8 +142,7 @@ export function mergeInstructions(root: string, language: Language = "en"): stri
     driver?.source === "bundled"
       ? `ELECTRON_RUN_AS_NODE=1 "${process.execPath}" "${driver.path}" %O %A %B`
       : "vpx scripts/merge-wal.ts %O %A %B";
-  const driverNote =
-    driver?.source === "bundled" ? translate(language, "merge.bundledNote") : "";
+  const driverNote = driver?.source === "bundled" ? translate(language, "merge.bundledNote") : "";
   return translate(language, "merge.instructions", {
     command,
     manualCommand,

@@ -4,10 +4,10 @@ Jin reads rule files in two layers and injects them into every LLM step — the 
 
 ## The two layers
 
-| Layer | Location | Owned by | Edited in |
-| --- | --- | --- | --- |
-| **Project rules** | `<project-root>/AGENTS.md` | The repository (commit it) | Any editor |
-| **Global rules** | `<app-userData>/AGENTS.md` | You, per machine | **Settings → Agent rules · AGENTS.md** |
+| Layer             | Location                   | Owned by                   | Edited in                              |
+| ----------------- | -------------------------- | -------------------------- | -------------------------------------- |
+| **Project rules** | `<project-root>/AGENTS.md` | The repository (commit it) | Any editor                             |
+| **Global rules**  | `<app-userData>/AGENTS.md` | You, per machine           | **Settings → Agent rules · AGENTS.md** |
 
 Both layers are read fresh on every call — edit the file and the next scan / plan / implementation picks it up without restarting Jin.
 

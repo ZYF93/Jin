@@ -1,0 +1,48 @@
+{
+  "projectId": "14431500610591308002",
+  "title": "Jin UI Refresh",
+  "designSystem": {
+    "name": "assets/2845175594776649392",
+    "displayName": "Jin Architecture Workbench",
+    "colorMode": "DARK",
+    "customColor": "#34A398",
+    "headlineFont": "GEIST",
+    "bodyFont": "GEIST",
+    "labelFont": "JETBRAINS_MONO",
+    "roundness": "ROUND_EIGHT"
+  },
+  "screens": [
+    {
+      "id": "93a882a0885e4f089c00c716a81776f4",
+      "slug": "welcome",
+      "title": "Jin Welcome & Project Launcher",
+      "deviceType": "DESKTOP",
+      "htmlPath": ".stitch/designs/welcome.html",
+      "screenshotPath": ".stitch/designs/welcome.png"
+    },
+    {
+      "id": "7299a8e204be4c03811209d270f27cb8",
+      "slug": "workbench",
+      "title": "Jin Architecture Workbench - Refined Layout",
+      "deviceType": "DESKTOP",
+      "htmlPath": ".stitch/designs/workbench.html",
+      "screenshotPath": ".stitch/designs/workbench.png"
+    },
+    {
+      "id": "c96fd0a131e840e582c35227ce3c69a7",
+      "slug": "review-gate",
+      "title": "Jin Intent Review & Approval Gate",
+      "deviceType": "DESKTOP",
+      "htmlPath": ".stitch/designs/review-gate.html",
+      "screenshotPath": ".stitch/designs/review-gate.png"
+    },
+    {
+      "id": "e7d3ffa4c0694330b53ead6da632d4c2",
+      "slug": "settings",
+      "title": "Jin Settings & Provider Configuration",
+      "deviceType": "DESKTOP",
+      "htmlPath": ".stitch/designs/settings.html",
+      "screenshotPath": ".stitch/designs/settings.png"
+    }
+  ]
+}

@@ -132,9 +132,7 @@ export class RagStore {
     if (!expression) return [];
     try {
       const rows = this.db
-        .prepare(
-          "SELECT path FROM rag_fts WHERE rag_fts MATCH ? ORDER BY bm25(rag_fts) LIMIT ?",
-        )
+        .prepare("SELECT path FROM rag_fts WHERE rag_fts MATCH ? ORDER BY bm25(rag_fts) LIMIT ?")
         .all(expression, limit) as unknown as Array<{ path: string }>;
       return rows.map((row) => row.path);
     } catch {

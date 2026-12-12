@@ -40,9 +40,7 @@ describe("riskText", () => {
       title: "移除了 2 个节点",
       detail: "移除架构节点也会移除它们的包含/依赖边。请确认代码及其调用方会一起退役。",
     });
-    expect(riskText(removalRisk, graphDiff, translator("en")).title).toBe(
-      "2 nodes removed",
-    );
+    expect(riskText(removalRisk, graphDiff, translator("en")).title).toBe("2 nodes removed");
   });
 
   it("keeps unknown future hints readable", () => {
@@ -110,9 +108,7 @@ describe("localizeCheckDetail", () => {
   });
 
   it("translates built-in check names but not script names", () => {
-    expect(localizeCheckName("architecture conformance", translator("zh"))).toBe(
-      "架构一致性",
-    );
+    expect(localizeCheckName("architecture conformance", translator("zh"))).toBe("架构一致性");
     expect(localizeCheckName("project checks", translator("zh"))).toBe("项目检查");
     expect(localizeCheckName("reuse", translator("zh"))).toBe("复用检查");
     expect(localizeCheckName("typecheck", translator("zh"))).toBe("typecheck");
@@ -128,9 +124,9 @@ describe("localizeCheckDetail", () => {
 
 describe("localizeEvidence", () => {
   it("translates persisted main-process evidence", () => {
-    expect(
-      localizeEvidence("Observed updated node fees at src/fees.ts", translator("zh")),
-    ).toBe("已观察到更新后的节点 fees，位于 src/fees.ts");
+    expect(localizeEvidence("Observed updated node fees at src/fees.ts", translator("zh"))).toBe(
+      "已观察到更新后的节点 fees，位于 src/fees.ts",
+    );
     expect(localizeEvidence("Undeclared source node l1:new", translator("en"))).toBe(
       "Undeclared source node l1:new",
     );

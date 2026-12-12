@@ -2,10 +2,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vite-plus/test";
 import type { ImplementationRecord } from "../../../shared/ledger/types";
-import {
-  hasFailedDrift,
-  latestImplementation,
-} from "../../../shared/arch/conformance";
+import { hasFailedDrift, latestImplementation } from "../../../shared/arch/conformance";
 import { formatHlc, HlcClock, parseHlc } from "../time/hlc";
 import { ulid } from "../ids/ulid";
 import { foldWal } from "./fold";

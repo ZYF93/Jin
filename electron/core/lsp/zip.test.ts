@@ -1,10 +1,4 @@
-import {
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  statSync,
-} from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
@@ -105,12 +99,12 @@ describe("extractZip", () => {
       "extension/package.json",
       "extension/server/rust-analyzer",
     ]);
-    expect(
-      readFileSync(join(destination, "extension", "package.json"), "utf8"),
-    ).toBe('{"name":"demo"}');
-    expect(
-      statSync(join(destination, "extension", "server", "rust-analyzer")).mode & 0o777,
-    ).toBe(0o755);
+    expect(readFileSync(join(destination, "extension", "package.json"), "utf8")).toBe(
+      '{"name":"demo"}',
+    );
+    expect(statSync(join(destination, "extension", "server", "rust-analyzer")).mode & 0o777).toBe(
+      0o755,
+    );
   });
 
   it("skips traversal paths and symlink entries", () => {
@@ -128,32 +122,28 @@ describe("extractZip", () => {
     expect(existsSync(join(root, "escaped.txt"))).toBe(false);
     expect(existsSync(join(destination, "escaped.txt"))).toBe(false);
     expect(existsSync(join(destination, "extension", "link"))).toBe(false);
-    expect(readFileSync(join(destination, "extension", "safe.txt"), "utf8")).toBe(
-      "safe",
-    );
+    expect(readFileSync(join(destination, "extension", "safe.txt"), "utf8")).toBe("safe");
   });
 
   it("rejects archives that exceed per-file or total size limits", () => {
     const root = tempRoot();
-    const archive = buildZip([
-      { name: "extension/big.bin", data: "0123456789" },
-    ]);
+    const archive = buildZip([{ name: "extension/big.bin", data: "0123456789" }]);
 
-    expect(() =>
-      extractZip(archive, join(root, "file-limit"), { maxFileBytes: 4 }),
-    ).toThrow(/too large/);
-    expect(() =>
-      extractZip(archive, join(root, "total-limit"), { maxTotalBytes: 4 }),
-    ).toThrow(/size limit/);
-    expect(() =>
-      extractZip(archive, join(root, "entry-limit"), { maxEntries: 0 }),
-    ).toThrow(/too many files/);
+    expect(() => extractZip(archive, join(root, "file-limit"), { maxFileBytes: 4 })).toThrow(
+      /too large/,
+    );
+    expect(() => extractZip(archive, join(root, "total-limit"), { maxTotalBytes: 4 })).toThrow(
+      /size limit/,
+    );
+    expect(() => extractZip(archive, join(root, "entry-limit"), { maxEntries: 0 })).toThrow(
+      /too many files/,
+    );
   });
 
   it("rejects data that is not a ZIP archive", () => {
     const root = tempRoot();
-    expect(() =>
-      extractZip(Buffer.from("not a zip"), join(root, "bad")),
-    ).toThrow(/end-of-central-directory/);
+    expect(() => extractZip(Buffer.from("not a zip"), join(root, "bad"))).toThrow(
+      /end-of-central-directory/,
+    );
   });
 });

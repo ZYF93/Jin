@@ -7,10 +7,7 @@ import {
   type LspFacts,
   type LspServerFacts,
 } from "./client";
-import {
-  languageServerSpecFor,
-  type LanguageServerSpec,
-} from "./registry";
+import { languageServerSpecFor, type LanguageServerSpec } from "./registry";
 
 export interface CollectLspFactsOptions {
   maxFilesPerServer?: number;
@@ -60,16 +57,9 @@ export async function collectLspFacts(
       // Marketplace status.server is a display label (e.g. "Pylance v1"); the
       // actual launcher is the spec command.
       const command =
-        status.source === "marketplace"
-          ? spec.commands[0]
-          : status.server || spec.commands[0];
+        status.source === "marketplace" ? spec.commands[0] : status.server || spec.commands[0];
       if (!command) continue;
-      client = await LspClient.start(
-        root,
-        spec,
-        command,
-        Math.min(8000, remaining),
-      );
+      client = await LspClient.start(root, spec, command, Math.min(8000, remaining));
       for (const path of matching) {
         if (options.signal?.aborted || Date.now() >= deadline) break;
         try {
