@@ -24,6 +24,8 @@ import {
   Layers3,
   LockKeyhole,
   Loader2,
+  Minus,
+  Plus,
   Sparkles,
   X,
 } from "lucide-react";
@@ -941,7 +943,8 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
         });
       }
     : storeToggleExpandedL0;
-  const { getViewport, getInternalNode, getNodes, setCenter, setViewport } = useReactFlow();
+  const { getViewport, getInternalNode, getNodes, setCenter, setViewport, zoomIn, zoomOut } =
+    useReactFlow();
   const canvasRef = useRef<HTMLDivElement>(null);
   const proposal = app?.proposal ?? null;
   const demo = useMemo(
@@ -1255,18 +1258,6 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
           <div className="glass-strong flex items-center gap-1 rounded-full px-2 py-1">
             <button
               className={`btn h-7 gap-1.5 rounded-full border-0 px-2.5 text-[11.5px] ${
-                expandedCount === allL0Ids.length && allL0Ids.length > 0
-                  ? "bg-[var(--control-hover)] text-[var(--text)]"
-                  : "bg-transparent text-[var(--muted)]"
-              }`}
-              onClick={() => applyExpandAll(allL0Ids)}
-              title={t("graph.expandAllTitle")}
-            >
-              <ChevronsUp size={13} />
-              {compact ? null : t("graph.expandAll")}
-            </button>
-            <button
-              className={`btn h-7 gap-1.5 rounded-full border-0 px-2.5 text-[11.5px] ${
                 expandedCount === 0
                   ? "bg-[var(--control-hover)] text-[var(--text)]"
                   : "bg-transparent text-[var(--muted)]"
@@ -1275,7 +1266,19 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
               title={t("graph.collapseAllTitle")}
             >
               <ChevronsDown size={13} />
-              {compact ? null : t("graph.collapseAll")}
+              {compact ? null : t("graph.depthL0")}
+            </button>
+            <button
+              className={`btn h-7 gap-1.5 rounded-full border-0 px-2.5 text-[11.5px] ${
+                expandedCount === allL0Ids.length && allL0Ids.length > 0
+                  ? "bg-[var(--control-hover)] text-[var(--text)]"
+                  : "bg-transparent text-[var(--muted)]"
+              }`}
+              onClick={() => applyExpandAll(allL0Ids)}
+              title={t("graph.expandAllTitle")}
+            >
+              <ChevronsUp size={13} />
+              {compact ? null : t("graph.depthL1")}
             </button>
             <span className="mx-0.5 h-4 w-px bg-[var(--border)]" />
             <button
@@ -1297,6 +1300,32 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
             >
               <Layers3 size={13} />
             </button>
+            {!compact ? (
+              <>
+                <span className="mx-0.5 h-4 w-px bg-[var(--border)]" />
+                <div className="flex items-center gap-0.5">
+                  <button
+                    className="icon-btn h-7 w-7 rounded-full"
+                    onClick={() => void zoomOut({ duration: 160 })}
+                    title={t("graph.zoomOut")}
+                    aria-label={t("graph.zoomOut")}
+                  >
+                    <Minus size={13} />
+                  </button>
+                  <span className="font-mono-ui w-9 text-center text-[11px] text-[var(--muted)]">
+                    {Math.round(getViewport().zoom * 100)}%
+                  </span>
+                  <button
+                    className="icon-btn h-7 w-7 rounded-full"
+                    onClick={() => void zoomIn({ duration: 160 })}
+                    title={t("graph.zoomIn")}
+                    aria-label={t("graph.zoomIn")}
+                  >
+                    <Plus size={13} />
+                  </button>
+                </div>
+              </>
+            ) : null}
           </div>
           {!compact && !reviewing && Object.keys(appliedExpanded).length === 0 ? (
             <div className="hidden rounded-full border border-[var(--border)] bg-[var(--panel-strong)] px-3 py-1.5 text-[11px] text-[var(--muted)] xl:block">

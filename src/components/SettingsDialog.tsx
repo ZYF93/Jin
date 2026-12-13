@@ -756,49 +756,35 @@ function ProviderTab({
       {/* Model Selection & Discovery */}
       <section>
         <div className="label">{t("settings.model")}</div>
-        <div className="mt-1.5 flex items-center gap-2">
-          <div className="flex-1">
-            <ModelField
-              models={models}
-              value={draft.model}
-              loading={modelsLoading}
-              disabled={draft.providerKind === "none"}
-              onRefresh={() => void loadModels()}
-              onChange={(next, found) => {
-                const preset = presetFor(next);
-                setDraft({
-                  model: next,
-                  contextWindow:
-                    found?.contextWindow ?? preset?.contextWindow ?? draft.contextWindow,
-                  inputPrice:
-                    draft.inputPrice > 0 ? draft.inputPrice : (preset?.inputPricePerMillion ?? 0),
-                  outputPrice:
-                    draft.outputPrice > 0
-                      ? draft.outputPrice
-                      : (preset?.outputPricePerMillion ?? 0),
-                  ...(found && !found.reasoningEfforts.includes(draft.reasoningEffort)
-                    ? { reasoningEffort: "auto" as ReasoningEffort }
-                    : {}),
-                });
-              }}
-              hint={
-                modelsMessage
-                  ? modelsMessage
-                  : models.length > 0
-                    ? t("settings.modelsFound", { count: models.length })
-                    : t("settings.modelsHint")
-              }
-            />
-          </div>
-          <button
-            className="btn h-[34px] shrink-0 px-2.5 text-[11px]"
-            onClick={() => void loadModels()}
-            disabled={draft.providerKind === "none" || modelsLoading}
-            title={t("settings.refreshModels")}
-          >
-            {modelsLoading ? <Spinner size={10} /> : <RefreshCw size={10} />}
-            {t("settings.refreshModels")}
-          </button>
+        <div className="mt-1.5">
+          <ModelField
+            models={models}
+            value={draft.model}
+            loading={modelsLoading}
+            disabled={draft.providerKind === "none"}
+            onRefresh={() => void loadModels()}
+            onChange={(next, found) => {
+              const preset = presetFor(next);
+              setDraft({
+                model: next,
+                contextWindow: found?.contextWindow ?? preset?.contextWindow ?? draft.contextWindow,
+                inputPrice:
+                  draft.inputPrice > 0 ? draft.inputPrice : (preset?.inputPricePerMillion ?? 0),
+                outputPrice:
+                  draft.outputPrice > 0 ? draft.outputPrice : (preset?.outputPricePerMillion ?? 0),
+                ...(found && !found.reasoningEfforts.includes(draft.reasoningEffort)
+                  ? { reasoningEffort: "auto" as ReasoningEffort }
+                  : {}),
+              });
+            }}
+            hint={
+              modelsMessage
+                ? modelsMessage
+                : models.length > 0
+                  ? t("settings.modelsFound", { count: models.length })
+                  : t("settings.modelsHint")
+            }
+          />
         </div>
 
         {/* 3-column parameter strip */}
@@ -1514,6 +1500,7 @@ function ToolsTab() {
   const mcpImportSources = useJin((state) => state.mcpImportSources);
   const mcpImport = useJin((state) => state.mcpImport);
   const mcpReadImport = useJin((state) => state.mcpReadImport);
+  const mcpRemove = useJin((state) => state.mcpRemove);
   const notify = useJin((state) => state.notify);
   const [refreshing, setRefreshing] = useState(false);
   const [query, setQuery] = useState("language server");
@@ -1529,6 +1516,7 @@ function ToolsTab() {
   const [importPreview, setImportPreview] = useState<Record<string, McpImportRow[]>>({});
   const [importing, setImporting] = useState(false);
   const [importSource, setImportSource] = useState<McpImportSourceInfo["id"] | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
   const [scope, setScope] = useState<McpConfigScope>(app?.project ? "project" : "user");
   const autoSearch = useRef(false);
   const tools = app?.tools;
@@ -1615,12 +1603,28 @@ function ToolsTab() {
   }, [mcpImportSources, mcpReadImport]);
 
   const previewRows = importPreview[importSource ?? ""] ?? [];
+  const availableImportSources = importSources.filter((item) => item.path);
   const runImport = async (): Promise<void> => {
     if (!importSource) return;
     setImporting(true);
     await mcpImport(importSource, scope);
     setImporting(false);
     setImportSource(null);
+    setImportOpen(false);
+  };
+
+  const toggleImport = (): void => {
+    if (importOpen && importSource) {
+      setImportOpen(false);
+      setImportSource(null);
+      return;
+    }
+    if (availableImportSources.length === 1) {
+      setImportSource(availableImportSources[0].id);
+      setImportOpen(true);
+      return;
+    }
+    setImportOpen(true);
   };
 
   if (!tools)
@@ -1967,12 +1971,13 @@ function ToolsTab() {
               <Plug size={10} /> {t("settings.mcp.add")}
             </button>
             <button
-              className="btn h-8 px-2.5 text-[11px]"
-              onClick={() => setImportSource(importSource ? null : "codex")}
-              disabled={!importSources.some((item) => item.path)}
+              className={`btn h-8 px-2.5 text-[11px] ${importOpen ? "btn-primary" : ""}`}
+              onClick={() => toggleImport()}
+              disabled={availableImportSources.length === 0}
               title={t("settings.mcp.importHint")}
             >
-              <Download size={10} /> {t("settings.mcp.importTitle")}
+              {importOpen ? <Check size={10} /> : <Download size={10} />}{" "}
+              {t("settings.mcp.importTitle")}
             </button>
           </div>
         </div>
@@ -1980,50 +1985,80 @@ function ToolsTab() {
           {t("settings.mcpDetail")}
         </p>
 
-        {/* Import preview (shown when a source is selected). */}
-        {importSource ? (
+        {/* Import panel: source picker + preview. */}
+        {importOpen ? (
           <div className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--panel-soft)] p-2.5">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--muted)]">
               <Download size={10} />
               {t("settings.mcp.importTitle")}
-              <span className="chip ml-auto h-[19px] px-1.5 text-[10px]">{previewRows.length}</span>
+              {importSource ? (
+                <span className="chip ml-auto h-[19px] px-1.5 text-[10px]">
+                  {previewRows.length}
+                </span>
+              ) : null}
             </div>
-            {previewRows.length === 0 ? (
-              <p className="mt-2 text-[11px] text-[var(--faint)]">
-                {t("settings.mcp.importEmpty")}
-              </p>
-            ) : (
-              <div className="mt-2 space-y-1">
-                {previewRows.map((row) => (
-                  <div
-                    key={row.name}
-                    className="flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--panel-soft)] px-2 py-1.5"
+            {availableImportSources.length > 1 ? (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {availableImportSources.map((source) => (
+                  <button
+                    key={source.id}
+                    type="button"
+                    className={`chip h-[20px] cursor-pointer px-2 text-[11px] transition-colors ${
+                      importSource === source.id ? "chip-success" : ""
+                    }`}
+                    onClick={() => setImportSource(source.id)}
                   >
-                    <span className="text-[11px] font-semibold">{row.name}</span>
-                    <span className="chip h-[19px] px-1.5 text-[10px]">
-                      {row.config.transport ?? (row.config.url ? "http" : "stdio")}
-                    </span>
-                    <span className="font-mono-ui min-w-0 flex-1 truncate text-[11px] text-[var(--faint)]">
-                      {row.config.url ?? row.config.command ?? ""}
-                    </span>
-                  </div>
+                    {source.label}
+                  </button>
                 ))}
               </div>
-            )}
-            <div className="mt-2 flex items-center gap-1.5">
-              <button
-                className="btn h-8 px-2.5 text-[11px]"
-                onClick={() => void runImport()}
-                disabled={importing || previewRows.length === 0}
-              >
-                {importing ? <Spinner size={10} /> : <Check size={10} />}
-                {t("settings.mcp.save")} ·{" "}
-                {t(scope === "user" ? "settings.mcp.layer.user" : "settings.mcp.layer.project")}
-              </button>
-              <button className="btn h-8 px-2.5 text-[11px]" onClick={() => setImportSource(null)}>
-                {t("settings.mcp.cancel")}
-              </button>
-            </div>
+            ) : null}
+            {importSource ? (
+              <>
+                {previewRows.length === 0 ? (
+                  <p className="mt-2 text-[11px] text-[var(--faint)]">
+                    {t("settings.mcp.importEmpty")}
+                  </p>
+                ) : (
+                  <div className="mt-2 space-y-1">
+                    {previewRows.map((row) => (
+                      <div
+                        key={row.name}
+                        className="flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--panel-soft)] px-2 py-1.5"
+                      >
+                        <span className="text-[11px] font-semibold">{row.name}</span>
+                        <span className="chip h-[19px] px-1.5 text-[10px]">
+                          {row.config.transport ?? (row.config.url ? "http" : "stdio")}
+                        </span>
+                        <span className="font-mono-ui min-w-0 flex-1 truncate text-[11px] text-[var(--faint)]">
+                          {row.config.url ?? row.config.command ?? ""}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="mt-2 flex items-center gap-1.5">
+                  <button
+                    className="btn h-8 px-2.5 text-[11px]"
+                    onClick={() => void runImport()}
+                    disabled={importing || previewRows.length === 0}
+                  >
+                    {importing ? <Spinner size={10} /> : <Check size={10} />}
+                    {t("settings.mcp.save")} ·{" "}
+                    {t(scope === "user" ? "settings.mcp.layer.user" : "settings.mcp.layer.project")}
+                  </button>
+                  <button
+                    className="btn h-8 px-2.5 text-[11px]"
+                    onClick={() => {
+                      setImportOpen(false);
+                      setImportSource(null);
+                    }}
+                  >
+                    {t("settings.mcp.cancel")}
+                  </button>
+                </div>
+              </>
+            ) : null}
           </div>
         ) : null}
 
@@ -2085,6 +2120,13 @@ function ToolsTab() {
                     }
                   >
                     <Pencil size={10} />
+                  </button>
+                  <button
+                    className="icon-btn h-5 w-5 hover:text-[var(--danger)]"
+                    title={t("settings.mcp.remove")}
+                    onClick={() => void mcpRemove(scope, server.name)}
+                  >
+                    <Trash2 size={10} />
                   </button>
                 </div>
               </div>
