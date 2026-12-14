@@ -813,7 +813,7 @@ select.field {
 }
 
 .arch-node.l0 {
-  border-left: 3px solid var(--accent);
+  border-color: var(--border-strong);
 }
 
 .arch-region {
@@ -831,10 +831,9 @@ select.field {
   z-index: 2;
   display: flex;
   flex-direction: column;
-  height: 96px;
+  min-height: 102px;
   overflow: hidden;
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--accent);
+  border: 1px solid var(--border-strong);
   border-radius: 10px;
   background: var(--panel-strong);
   transition: border-color 150ms cubic-bezier(0.16, 1, 0.3, 1);
@@ -846,7 +845,6 @@ select.field {
 
 .arch-region:hover .arch-region-head {
   border-color: var(--border-strong);
-  border-left-color: var(--accent);
 }
 
 .arch-region.is-selected .arch-region-head {
@@ -901,7 +899,7 @@ select.field {
 }
 
 .arch-node.l1 {
-  border-left: 2px solid var(--border-strong);
+  border-color: var(--border);
 }
 
 .arch-node.facet {
@@ -933,22 +931,26 @@ select.field {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 10px 0;
+  padding: 10px 12px 0;
 }
 
 .arch-node-kind {
-  color: var(--faint);
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--control);
+  color: var(--muted);
   font-family: var(--font-code);
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  text-transform: lowercase;
 }
 
 .arch-node-name {
   overflow: hidden;
-  padding: 2px 10px 0;
-  font-size: 12.5px;
+  padding: 6px 12px 0;
+  font-size: 13px;
   font-weight: 600;
   letter-spacing: -0.015em;
   text-overflow: ellipsis;
@@ -960,8 +962,8 @@ select.field {
 .arch-node-intent {
   display: -webkit-box;
   overflow: hidden;
-  margin: 5px 10px 0;
-  padding: 3px 7px 4px;
+  margin: 6px 12px 0;
+  padding: 4px 8px;
   border-left: 2px solid var(--accent);
   border-radius: 0 5px 5px 0;
   background: var(--accent-soft);
@@ -984,20 +986,66 @@ select.field {
 .arch-node-detail {
   display: -webkit-box;
   overflow: hidden;
-  padding: 3px 10px 8px;
+  padding: 4px 12px 8px;
   color: var(--muted);
-  font-size: 11px;
-  line-height: 1.4;
+  font-size: 11.5px;
+  line-height: 1.45;
   text-overflow: ellipsis;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
+}
+
+.arch-node-facets {
+  margin: 0 12px 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel);
+}
+
+.arch-node-facets-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 5px;
+  color: var(--faint);
+  font-family: var(--font-code);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.arch-facet-row {
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel-strong);
+}
+
+.arch-facet-row.added {
+  border-color: color-mix(in srgb, var(--success) 40%, transparent);
+  background: color-mix(in srgb, var(--success) 5%, var(--panel-strong));
+}
+
+.arch-facet-row.modified {
+  border-color: color-mix(in srgb, var(--warning) 40%, transparent);
+  background: color-mix(in srgb, var(--warning) 5%, var(--panel-strong));
+}
+
+.arch-facet-row.removed {
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+  background: color-mix(in srgb, var(--danger) 5%, var(--panel-strong));
+  opacity: 0.78;
 }
 
 .arch-node-foot {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 0 10px 8px;
+  margin-top: auto;
+  padding: 7px 12px 9px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
   color: var(--faint);
   font-family: var(--font-code);
   font-size: 10.5px;
@@ -1005,11 +1053,11 @@ select.field {
 
 .arch-change-badge {
   display: inline-flex;
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
   align-items: center;
   justify-content: center;
-  margin-left: auto;
+  border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
   border-radius: 999px;
   font-family: var(--font-code);
   font-size: 11px;

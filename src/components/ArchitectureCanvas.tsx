@@ -82,7 +82,14 @@ function ArchitectureNodeView({ data, selected }: NodeProps<ArchGraphNode>) {
   const node = data.node;
   const change = data.change;
   const level = node.level.toLowerCase();
-  const path = node.file || node.path || t("common.unmapped");
+  const files = data.files?.length ? data.files : node.file ? [node.file] : [];
+  const path =
+    files.length > 1
+      ? `${t("graph.fileCount", { count: files.length })} · ${files
+          .slice(0, 2)
+          .map((item) => item.split("/").pop() ?? item)
+          .join(", ")}`
+      : files[0] || node.path || t("common.unmapped");
   const facts = data.factChanges;
   const changeBadge = change ? (
     <span className={`arch-change-badge ${change}`} title={changeLabel(change)}>
@@ -91,12 +98,12 @@ function ArchitectureNodeView({ data, selected }: NodeProps<ArchGraphNode>) {
   ) : null;
 
   if (data.region) {
+    const headerHeight = data.regionHeaderHeight ?? 96;
     return (
       <div
         className={[
           "arch-region",
           level,
-          change ?? "",
           selected ? "is-selected" : "",
           data.expanded ? "is-expanded" : "",
         ]
@@ -109,7 +116,7 @@ function ArchitectureNodeView({ data, selected }: NodeProps<ArchGraphNode>) {
         }`}
       >
         <Handle type="target" position={Position.Top} />
-        <div className="arch-region-head">
+        <div className="arch-region-head" style={{ height: headerHeight }}>
           <div className="arch-node-head">
             <span className={dotClass(node)} />
             <span className="arch-node-kind">{kindLabel(node.kind)}</span>
@@ -117,14 +124,6 @@ function ArchitectureNodeView({ data, selected }: NodeProps<ArchGraphNode>) {
             {changeBadge}
           </div>
           <div className="arch-node-name">{node.name}</div>
-          {data.intentStatement ? (
-            <div
-              className="arch-node-intent arch-node-intent--region"
-              title={t("graph.intentStatement", { node: node.name })}
-            >
-              {data.intentStatement}
-            </div>
-          ) : null}
           <div className="arch-node-foot">
             <span className="truncate">{path}</span>
             <span className="ml-auto flex shrink-0 items-center gap-1.5">
@@ -144,9 +143,6 @@ function ArchitectureNodeView({ data, selected }: NodeProps<ArchGraphNode>) {
                   })}
                 </span>
               ) : null}
-              {data.change ? (
-                <span className="text-[var(--faint)]">{changeLabel(data.change)}</span>
-              ) : null}
               {data.expandable ? (
                 data.expanded ? (
                   <ChevronDown size={11} />
@@ -159,6 +155,7 @@ function ArchitectureNodeView({ data, selected }: NodeProps<ArchGraphNode>) {
         </div>
         <div
           className="arch-region-body"
+          style={{ top: headerHeight - 8 }}
           onClick={(event) => event.stopPropagation()}
           aria-hidden="true"
         />
@@ -172,7 +169,6 @@ function ArchitectureNodeView({ data, selected }: NodeProps<ArchGraphNode>) {
       className={[
         "arch-node",
         level,
-        change ?? "",
         selected ? "is-selected" : "",
         data.expanded ? "is-expanded" : "",
       ]
@@ -194,14 +190,46 @@ function ArchitectureNodeView({ data, selected }: NodeProps<ArchGraphNode>) {
         {changeBadge}
       </div>
       <div className="arch-node-name">{node.name}</div>
-      {data.intentStatement ? (
-        <div className="arch-node-intent" title={t("graph.intentStatement", { node: node.name })}>
-          {data.intentStatement}
+      <div className="arch-node-detail">{node.responsibility || t("graph.noResponsibility")}</div>
+      {data.showFacets && node.level === "L1" && data.facets.length > 0 ? (
+        <div className="arch-node-facets">
+          <div className="arch-node-facets-head">
+            <span>{t("graph.facetsCount", { count: data.facets.length })}</span>
+          </div>
+          <div className="space-y-1">
+            {data.facets.slice(0, 4).map((facet) => (
+              <div
+                key={facet.id}
+                className={`arch-facet-row ${facet.change ?? ""}`}
+                title={facet.statement || facet.responsibility || facet.name}
+              >
+                <div className="flex items-center gap-1.5">
+                  <span className="font-mono-ui min-w-0 flex-1 truncate text-[10.5px] font-semibold text-[var(--text)]">
+                    {facet.name}
+                  </span>
+                  <span className="font-mono-ui shrink-0 text-[9.5px] uppercase text-[var(--faint)]">
+                    {kindLabel(facet.kind)}
+                  </span>
+                  {facet.change ? (
+                    <span className={`arch-change-badge h-4 w-4 text-[10px] ${facet.change}`}>
+                      {changeGlyph(facet.change)}
+                    </span>
+                  ) : null}
+                </div>
+                {facet.statement || facet.responsibility ? (
+                  <div className="truncate text-[10px] text-[var(--muted)]">
+                    {facet.statement || facet.responsibility}
+                  </div>
+                ) : null}
+              </div>
+            ))}
+          </div>
         </div>
       ) : null}
-      <div className="arch-node-detail">{node.responsibility || t("graph.noResponsibility")}</div>
       <div className="arch-node-foot">
-        <span className="truncate">{path}</span>
+        <span className="truncate" title={files.length > 1 ? files.join("\n") : path}>
+          {path}
+        </span>
         {node.level === "L0" && data.childCount > 0 ? (
           <span className="ml-auto flex shrink-0 items-center gap-1">
             {t("graph.units", {
@@ -453,15 +481,29 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
     setSelectedNode(id);
   };
 
-  // L1 nodes always map to a source file. Facet nodes inherit it too. L0
-  // directories deliberately do not open as files.
-  const filePath = detail.file || (detail.level !== "L0" ? detail.path : "");
+  // L1 nodes may map to one or multiple source files. Facet nodes inherit their parent file.
+  const mappedFiles = useMemo(() => {
+    const set = new Set<string>();
+    const metaFiles = Array.isArray(detail.metadata?.files)
+      ? (detail.metadata.files as unknown[]).filter(
+          (item): item is string => typeof item === "string",
+        )
+      : [];
+    for (const item of metaFiles) {
+      if (item) set.add(item);
+    }
+    if (detail.file) set.add(detail.file);
+    else if (detail.level !== "L0" && detail.path) set.add(detail.path);
+    return [...set];
+  }, [detail.file, detail.level, detail.metadata?.files, detail.path]);
+  const filePath = mappedFiles[0] ?? "";
 
-  const revealFile = (line?: number): void => {
-    if (!filePath) return;
+  const revealFile = (line?: number, targetFile?: string): void => {
+    const resolved = targetFile || filePath;
+    if (!resolved) return;
     setIntentsCollapsed(false);
     setLeftTab("files");
-    void openFile(filePath, line);
+    void openFile(resolved, line);
   };
 
   return (
@@ -536,17 +578,27 @@ function NodeInspector({ node, onClose, context, focused, onToggleFocus }: Inspe
               </div>
             </div>
           </div>
-          {filePath ? (
-            <button
-              className="flex w-full items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--panel)] p-2.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--control)]"
-              onClick={() => revealFile()}
-            >
-              <FileCode2 size={14} className="shrink-0 text-[var(--accent)]" />
-              <span className="font-mono-ui min-w-0 flex-1 truncate text-[11.5px] text-[var(--muted)]">
-                {filePath}
-              </span>
-              <ArrowUpRight size={12} className="shrink-0 text-[var(--faint)]" />
-            </button>
+          {mappedFiles.length > 0 ? (
+            <div className="space-y-1.5">
+              {mappedFiles.length > 1 ? (
+                <div className="panel-title">
+                  {t("graph.mappedFiles", { count: mappedFiles.length })}
+                </div>
+              ) : null}
+              {mappedFiles.map((file) => (
+                <button
+                  key={file}
+                  className="flex w-full items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--panel)] p-2.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--control)]"
+                  onClick={() => revealFile(undefined, file)}
+                >
+                  <FileCode2 size={14} className="shrink-0 text-[var(--accent)]" />
+                  <span className="font-mono-ui min-w-0 flex-1 truncate text-[11.5px] text-[var(--muted)]">
+                    {file}
+                  </span>
+                  <ArrowUpRight size={12} className="shrink-0 text-[var(--faint)]" />
+                </button>
+              ))}
+            </div>
           ) : null}
 
           <div className="rounded-lg border border-[var(--border)] bg-[var(--panel)] p-2.5">
@@ -943,6 +995,7 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
         });
       }
     : storeToggleExpandedL0;
+  const [showFacets, setShowFacets] = useState(false);
   const { getViewport, getInternalNode, getNodes, setCenter, setViewport, zoomIn, zoomOut } =
     useReactFlow();
   const canvasRef = useRef<HTMLDivElement>(null);
@@ -971,8 +1024,18 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
         selectedNodeId,
         replayGraph,
         focusNodeId,
+        showFacets,
       ),
-    [app?.snapshot, demo, proposal, expandedL0, selectedNodeId, replayGraph, focusNodeId],
+    [
+      app?.snapshot,
+      demo,
+      proposal,
+      expandedL0,
+      selectedNodeId,
+      replayGraph,
+      focusNodeId,
+      showFacets,
+    ],
   );
 
   // Drop a stale focus when the node left the snapshot (project switch, WAL reset).
@@ -1258,11 +1321,14 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
           <div className="glass-strong flex items-center gap-1 rounded-full px-2 py-1">
             <button
               className={`btn h-7 gap-1.5 rounded-full border-0 px-2.5 text-[11.5px] ${
-                expandedCount === 0
+                expandedCount === 0 && !showFacets
                   ? "bg-[var(--control-hover)] text-[var(--text)]"
                   : "bg-transparent text-[var(--muted)]"
               }`}
-              onClick={applyCollapseAll}
+              onClick={() => {
+                setShowFacets(false);
+                applyCollapseAll();
+              }}
               title={t("graph.collapseAllTitle")}
             >
               <ChevronsDown size={13} />
@@ -1270,15 +1336,34 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
             </button>
             <button
               className={`btn h-7 gap-1.5 rounded-full border-0 px-2.5 text-[11.5px] ${
-                expandedCount === allL0Ids.length && allL0Ids.length > 0
+                expandedCount === allL0Ids.length && allL0Ids.length > 0 && !showFacets
                   ? "bg-[var(--control-hover)] text-[var(--text)]"
                   : "bg-transparent text-[var(--muted)]"
               }`}
-              onClick={() => applyExpandAll(allL0Ids)}
+              onClick={() => {
+                setShowFacets(false);
+                applyExpandAll(allL0Ids);
+              }}
               title={t("graph.expandAllTitle")}
             >
               <ChevronsUp size={13} />
               {compact ? null : t("graph.depthL1")}
+            </button>
+            <button
+              className={`btn h-7 gap-1.5 rounded-full border-0 px-2.5 text-[11.5px] ${
+                showFacets
+                  ? "bg-[var(--control-hover)] text-[var(--accent)]"
+                  : "bg-transparent text-[var(--muted)]"
+              }`}
+              onClick={() => {
+                const next = !showFacets;
+                setShowFacets(next);
+                if (next) applyExpandAll(allL0Ids);
+              }}
+              title={t("graph.depthFacetsTitle")}
+            >
+              <Sparkles size={12} />
+              {compact ? null : t("graph.depthFacets")}
             </button>
             <span className="mx-0.5 h-4 w-px bg-[var(--border)]" />
             <button

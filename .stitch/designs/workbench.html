@@ -475,140 +475,320 @@
                 <path d="M 0 1 L 10 5 L 0 9 z" fill="#879391"></path>
               </marker>
             </defs>
+            <!-- AuthLoginRoute -> OAuthSessionService (calls) -->
             <path
-              d="M 344 130 C 420 130, 420 295, 480 295"
+              d="M 412 190 C 385 190, 385 330, 358 330"
               fill="none"
               marker-end="url(#arrow-teal)"
               stroke="#70d8cb"
               stroke-dasharray="4 3"
               stroke-width="1.5"
             ></path>
+            <!-- OAuthSessionService -> PKCEVerifier (uses) -->
             <path
-              d="M 184 256 C 184 320, 160 350, 160 400"
+              d="M 358 312 C 378 312, 378 165, 358 165"
+              fill="none"
+              marker-end="url(#arrow-teal)"
+              opacity="0.8"
+              stroke="#70d8cb"
+              stroke-width="1.25"
+            ></path>
+            <!-- OAuthSessionService -> TokenStore (writes) -->
+            <path
+              d="M 358 352 C 378 352, 378 445, 358 445"
               fill="none"
               marker-end="url(#arrow-muted)"
               stroke="#879391"
-              stroke-width="1.5"
+              stroke-width="1.25"
             ></path>
           </svg>
-          <!-- L0 Module 1: Auth Module (Expanded) -->
+          <!-- Edge Labels -->
           <div
-            class="absolute w-80 rounded-[10px] bg-surface-container/95 border border-primary/60 z-10 top-6 left-6"
+            class="absolute top-[248px] left-[366px] px-1.5 py-0.5 rounded bg-surface-container-lowest/90 border border-primary/40 font-label text-[10px] text-primary pointer-events-none z-10"
           >
+            calls
+          </div>
+          <div
+            class="absolute top-[224px] left-[364px] px-1.5 py-0.5 rounded bg-surface-container-lowest/90 border border-primary/30 font-label text-[10px] text-primary/90 pointer-events-none z-10 hidden"
+          >
+            uses
+          </div>
+          <div
+            class="absolute top-[390px] left-[364px] px-1.5 py-0.5 rounded bg-surface-container-lowest/90 border border-outline-variant/70 font-label text-[10px] text-on-surface-variant pointer-events-none z-10"
+          >
+            writes
+          </div>
+          <!-- 1. L0 Module Region: Auth Module -->
+          <div
+            class="absolute w-[348px] rounded-[10px] bg-surface-container/95 border border-primary/50 z-10 top-5 left-5 shadow-lg shadow-black/20"
+          >
+            <!-- L0 Header -->
             <div
-              class="px-3.5 py-2.5 border-b border-outline-variant/70 flex items-center justify-between bg-surface-container-high/40 rounded-t-[10px]"
+              class="px-3.5 py-2.5 border-b border-outline-variant/70 bg-surface-container-high/40 rounded-t-[10px] space-y-1"
             >
-              <div class="flex items-center gap-2">
-                <span
-                  class="material-symbols-outlined text-primary"
-                  data-icon="shield_lock"
-                  style="font-size: 16px"
-                  >shield_lock</span
-                >
-                <span class="text-xs font-semibold text-on-surface">Auth Module</span>
+              <div class="flex items-center justify-between">
+                <div class="flex items-center gap-2">
+                  <span
+                    class="material-symbols-outlined text-primary"
+                    data-icon="shield_lock"
+                    style="font-size: 16px"
+                    >shield_lock</span
+                  >
+                  <span class="text-xs font-semibold text-on-surface">Auth Module</span>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <span
+                    class="font-label text-[10px] px-1.5 py-0.5 rounded bg-surface-container-lowest text-on-surface-variant border border-outline-variant/60"
+                    >module</span
+                  >
+                  <span
+                    class="font-label text-[10px] px-1.5 py-0.5 rounded bg-primary/15 text-primary border border-primary/30"
+                    >L0</span
+                  >
+                </div>
               </div>
-              <span class="font-label text-[11px] text-primary">L0 · 3 files</span>
+              <p class="text-[11px] text-on-surface-variant leading-snug">
+                Enforce PKCE S256 verification and automatic refresh-token rotation
+              </p>
             </div>
-            <div class="p-3 space-y-2">
-              <!-- L1 File: pkce.ts (+ Added) -->
+            <!-- L1 Semantic Units Container -->
+            <div class="p-2.5 space-y-2">
+              <!-- L1 Unit 1: PKCEVerifier (Expanded with Facets) -->
               <div
-                class="p-2.5 rounded-lg bg-surface-container-lowest border border-secondary/40 flex items-center justify-between"
+                class="rounded-lg bg-surface-container-lowest border border-secondary/45 p-2.5 space-y-2"
               >
-                <div class="flex items-center gap-2 min-w-0">
+                <div class="flex items-start justify-between gap-2">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span
+                      class="font-label text-[10px] px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant border border-outline-variant/60"
+                      >service</span
+                    >
+                    <span
+                      class="font-label text-[10px] px-1 py-0.5 rounded bg-primary/10 text-primary"
+                      >L1</span
+                    >
+                    <span class="text-xs font-semibold text-on-surface truncate">PKCEVerifier</span>
+                  </div>
+                  <span
+                    class="font-label text-[10px] px-1.5 py-0.5 rounded bg-secondary/15 text-secondary border border-secondary/30 shrink-0"
+                    >+ Added</span
+                  >
+                </div>
+                <p class="text-[11px] text-on-surface-variant leading-snug">
+                  Generate &amp; verify S256 code challenges
+                </p>
+                <div
+                  class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-surface-container text-[10px] font-label text-on-surface-variant border border-outline-variant/50"
+                >
                   <span
                     class="material-symbols-outlined text-secondary"
                     data-icon="description"
-                    style="font-size: 15px"
+                    style="font-size: 12px"
                     >description</span
                   >
-                  <span class="font-label text-xs text-on-surface truncate">pkce.ts</span>
+                  <span>2 files · pkce.ts, pkce.types.ts</span>
                 </div>
-                <span
-                  class="font-label text-[11px] px-1.5 py-0.5 rounded bg-secondary/15 text-secondary shrink-0"
-                  >+ Added</span
-                >
+                <!-- Expanded Facets Sub-section -->
+                <div class="pt-1.5 border-t border-outline-variant/50 space-y-1.5">
+                  <div
+                    class="flex items-center justify-between text-[10px] font-label text-outline uppercase tracking-wider"
+                  >
+                    <span>Facets (2)</span>
+                    <span class="text-secondary">expanded</span>
+                  </div>
+                  <div
+                    class="p-1.5 rounded bg-surface-container/80 border border-secondary/30 space-y-0.5"
+                  >
+                    <div class="flex items-center justify-between gap-1">
+                      <span class="font-label text-[11px] text-on-surface font-medium"
+                        >generateChallenge()</span
+                      >
+                      <div class="flex items-center gap-1 shrink-0">
+                        <span class="font-label text-[9px] text-outline">method</span>
+                        <span
+                          class="font-label text-[9px] px-1 rounded bg-secondary/15 text-secondary"
+                          >+ Added</span
+                        >
+                      </div>
+                    </div>
+                    <p class="text-[10px] text-on-surface-variant leading-tight">
+                      Create cryptographic verifier &amp; S256 digest
+                    </p>
+                  </div>
+                  <div
+                    class="p-1.5 rounded bg-surface-container/80 border border-secondary/30 space-y-0.5"
+                  >
+                    <div class="flex items-center justify-between gap-1">
+                      <span class="font-label text-[11px] text-on-surface font-medium"
+                        >verifyChallenge()</span
+                      >
+                      <div class="flex items-center gap-1 shrink-0">
+                        <span class="font-label text-[9px] text-outline">method</span>
+                        <span
+                          class="font-label text-[9px] px-1 rounded bg-secondary/15 text-secondary"
+                          >+ Added</span
+                        >
+                      </div>
+                    </div>
+                    <p class="text-[10px] text-on-surface-variant leading-tight">
+                      Validate verifier against stored challenge
+                    </p>
+                  </div>
+                </div>
               </div>
-              <!-- L1 File: session.ts (~ Modified) -->
+              <!-- L1 Unit 2: OAuthSessionService (Collapsed, Multi-file, Selected) -->
               <div
-                class="p-2.5 rounded-lg bg-surface-container-lowest border border-tertiary/40 flex items-center justify-between"
+                class="rounded-lg bg-surface-container-lowest border-2 border-[#34A398] p-2.5 space-y-1.5 shadow-sm shadow-[#34A398]/20"
               >
-                <div class="flex items-center gap-2 min-w-0">
+                <div class="flex items-start justify-between gap-2">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span
+                      class="font-label text-[10px] px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant border border-outline-variant/60"
+                      >service</span
+                    >
+                    <span
+                      class="font-label text-[10px] px-1 py-0.5 rounded bg-primary/10 text-primary"
+                      >L1</span
+                    >
+                    <span class="text-xs font-semibold text-on-surface truncate"
+                      >OAuthSessionService</span
+                    >
+                  </div>
                   <span
-                    class="material-symbols-outlined text-tertiary"
-                    data-icon="description"
-                    style="font-size: 15px"
-                    >description</span
+                    class="font-label text-[10px] px-1.5 py-0.5 rounded bg-tertiary/15 text-tertiary border border-tertiary/30 shrink-0"
+                    >~ Modified</span
                   >
-                  <span class="font-label text-xs text-on-surface truncate">session.ts</span>
                 </div>
-                <span
-                  class="font-label text-[11px] px-1.5 py-0.5 rounded bg-tertiary/15 text-tertiary shrink-0"
-                  >~ Modified</span
-                >
+                <p class="text-[11px] text-on-surface-variant leading-snug">
+                  Invalidate prior refresh tokens on reuse
+                </p>
+                <div class="flex items-center justify-between pt-0.5">
+                  <span
+                    class="font-label text-[10px] px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant border border-outline-variant/50 truncate"
+                    title="session.ts, session.types.ts, session.test.ts"
+                    >3 files</span
+                  >
+                  <div class="flex items-center gap-1 font-label text-[10px] text-tertiary">
+                    <span>4 facets · ~2</span>
+                    <span
+                      class="material-symbols-outlined text-on-surface-variant"
+                      data-icon="chevron_right"
+                      style="font-size: 14px"
+                      >chevron_right</span
+                    >
+                  </div>
+                </div>
               </div>
-              <!-- L1 File: token-store.ts -->
+              <!-- L1 Unit 3: TokenStore (Collapsed, Single-file) -->
               <div
-                class="p-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant/70 flex items-center justify-between"
+                class="rounded-lg bg-surface-container-lowest border border-outline-variant/70 p-2.5 space-y-1.5"
               >
-                <div class="flex items-center gap-2 min-w-0">
+                <div class="flex items-start justify-between gap-2">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span
+                      class="font-label text-[10px] px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant border border-outline-variant/60"
+                      >repository</span
+                    >
+                    <span
+                      class="font-label text-[10px] px-1 py-0.5 rounded bg-primary/10 text-primary"
+                      >L1</span
+                    >
+                    <span class="text-xs font-semibold text-on-surface truncate">TokenStore</span>
+                  </div>
+                  <span class="font-label text-[10px] text-outline shrink-0">unchanged</span>
+                </div>
+                <p class="text-[11px] text-on-surface-variant leading-snug">
+                  Persist hashed refresh tokens with TTL
+                </p>
+                <div class="flex items-center justify-between pt-0.5">
+                  <span class="font-label text-[10px] text-outline">token-store.ts</span>
+                  <span class="font-label text-[10px] text-outline">3 facets</span>
+                </div>
+              </div>
+            </div>
+            <!-- L0 Footer -->
+            <div
+              class="px-3.5 py-1.5 border-t border-outline-variant/60 bg-surface-container-high/20 rounded-b-[10px] flex items-center justify-between font-label text-[10px] text-outline"
+            >
+              <span>src/auth</span>
+              <span>3 L1 units</span>
+            </div>
+          </div>
+          <!-- 2. L0 Region: API Gateway -->
+          <div
+            class="absolute w-[272px] rounded-[10px] bg-surface-container/95 border border-outline-variant z-10 top-10 right-5 shadow-lg shadow-black/20"
+          >
+            <div
+              class="px-3.5 py-2.5 border-b border-outline-variant/70 bg-surface-container-high/40 rounded-t-[10px] space-y-1"
+            >
+              <div class="flex items-center justify-between">
+                <div class="flex items-center gap-2">
                   <span
                     class="material-symbols-outlined text-on-surface-variant"
-                    data-icon="description"
-                    style="font-size: 15px"
-                    >description</span
+                    data-icon="hub"
+                    style="font-size: 16px"
+                    >hub</span
                   >
-                  <span class="font-label text-xs text-on-surface-variant truncate"
-                    >token-store.ts</span
-                  >
+                  <span class="text-xs font-semibold text-on-surface">API Gateway</span>
                 </div>
-                <span class="font-label text-[11px] text-outline shrink-0">unchanged</span>
-              </div>
-            </div>
-          </div>
-          <!-- L0 Module 2: API Gateway -->
-          <div
-            class="absolute w-64 rounded-[10px] bg-surface-container/95 border border-outline-variant z-10 top-64 right-6"
-          >
-            <div
-              class="px-3.5 py-2.5 border-b border-outline-variant/70 flex items-center justify-between bg-surface-container-high/40 rounded-t-[10px]"
-            >
-              <div class="flex items-center gap-2">
-                <span
-                  class="material-symbols-outlined text-on-surface-variant"
-                  data-icon="hub"
-                  style="font-size: 16px"
-                  >hub</span
-                >
-                <span class="text-xs font-semibold text-on-surface">API Gateway</span>
-              </div>
-              <span class="font-label text-[11px] text-outline">L0</span>
-            </div>
-            <div class="p-3">
-              <div
-                class="p-2.5 rounded-lg bg-surface-container-lowest border border-tertiary/40 flex items-center justify-between"
-              >
-                <div class="flex items-center gap-2 min-w-0">
+                <div class="flex items-center gap-1.5">
                   <span
-                    class="material-symbols-outlined text-tertiary"
-                    data-icon="description"
-                    style="font-size: 15px"
-                    >description</span
+                    class="font-label text-[10px] px-1.5 py-0.5 rounded bg-surface-container-lowest text-on-surface-variant border border-outline-variant/60"
+                    >layer</span
                   >
-                  <span class="font-label text-xs text-on-surface truncate">login.ts</span>
+                  <span
+                    class="font-label text-[10px] px-1.5 py-0.5 rounded bg-surface-container-high text-outline border border-outline-variant/60"
+                    >L0</span
+                  >
                 </div>
-                <span
-                  class="font-label text-[11px] px-1.5 py-0.5 rounded bg-tertiary/15 text-tertiary shrink-0"
-                  >~ Modified</span
-                >
+              </div>
+              <p class="text-[11px] text-on-surface-variant leading-snug">
+                Enforce OAuth state &amp; PKCE handoff at edge
+              </p>
+            </div>
+            <div class="p-2.5">
+              <div
+                class="rounded-lg bg-surface-container-lowest border border-tertiary/40 p-2.5 space-y-1.5"
+              >
+                <div class="flex items-start justify-between gap-2">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span
+                      class="font-label text-[10px] px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant border border-outline-variant/60"
+                      >route</span
+                    >
+                    <span
+                      class="font-label text-[10px] px-1 py-0.5 rounded bg-primary/10 text-primary"
+                      >L1</span
+                    >
+                    <span class="text-xs font-semibold text-on-surface truncate"
+                      >AuthLoginRoute</span
+                    >
+                  </div>
+                  <span
+                    class="font-label text-[10px] px-1.5 py-0.5 rounded bg-tertiary/15 text-tertiary shrink-0"
+                    >~ Modified</span
+                  >
+                </div>
+                <p class="text-[11px] text-on-surface-variant leading-snug">
+                  Validate PKCE state parameter on callback
+                </p>
+                <div class="flex items-center justify-between pt-0.5">
+                  <span class="font-label text-[10px] text-outline truncate"
+                    >src/gateway/login.ts</span
+                  >
+                  <span class="font-label text-[10px] text-tertiary shrink-0 ml-2"
+                    >2 facets · ~1</span
+                  >
+                </div>
               </div>
             </div>
           </div>
-          <!-- L0 Module 3: Session Ledger -->
+          <!-- 3. L0 Node: Session Ledger -->
           <div
-            class="absolute w-64 rounded-[10px] bg-surface-container/95 border border-outline-variant z-10 bottom-28 left-8"
+            class="absolute w-[300px] rounded-[10px] bg-surface-container/95 border border-outline-variant z-10 bottom-[68px] left-5 shadow-lg shadow-black/20"
           >
             <div
-              class="px-3.5 py-2.5 border-b border-outline-variant/70 flex items-center justify-between bg-surface-container-high/40 rounded-t-[10px]"
+              class="px-3.5 py-2 border-b border-outline-variant/70 flex items-center justify-between bg-surface-container-high/40 rounded-t-[10px]"
             >
               <div class="flex items-center gap-2">
                 <span
@@ -619,16 +799,28 @@
                 >
                 <span class="text-xs font-semibold text-on-surface">Session Ledger</span>
               </div>
-              <span class="font-label text-[11px] text-outline">L0</span>
+              <div class="flex items-center gap-1.5">
+                <span
+                  class="font-label text-[10px] px-1.5 py-0.5 rounded bg-surface-container-lowest text-on-surface-variant border border-outline-variant/60"
+                  >module</span
+                >
+                <span
+                  class="font-label text-[10px] px-1.5 py-0.5 rounded bg-surface-container-high text-outline border border-outline-variant/60"
+                  >L0</span
+                >
+              </div>
             </div>
-            <div
-              class="px-3.5 py-2.5 flex items-center justify-between text-[11px] text-on-surface-variant"
-            >
-              <span>WAL Persistence</span>
-              <span class="font-label text-secondary">Ready</span>
+            <div class="px-3.5 py-2 space-y-1">
+              <p class="text-[11px] text-on-surface-variant leading-snug">
+                WAL persistence for auth &amp; architecture ops
+              </p>
+              <div class="flex items-center justify-between text-[10px] font-label">
+                <span class="text-outline">2 L1 units</span>
+                <span class="text-secondary">Ready</span>
+              </div>
             </div>
           </div>
-          <!-- Centered Bottom Floating Pill Toolbar -->
+          <!-- 5a. Centered/Left-Aligned Bottom Floating Pill Toolbar -->
           <div
             class="absolute bottom-4 flex items-center gap-1.5 px-2 py-1.5 rounded-full bg-surface-container border border-outline-variant z-20 left-4"
           >
@@ -643,13 +835,13 @@
                 L0
               </button>
               <button
-                class="depth-btn px-2.5 py-1 rounded-full text-[11px] font-medium bg-surface-container-high text-primary transition-colors"
+                class="depth-btn px-2.5 py-1 rounded-full text-[11px] font-medium text-on-surface-variant hover:text-on-surface transition-colors"
                 type="button"
               >
                 L1
               </button>
               <button
-                class="depth-btn px-2.5 py-1 rounded-full text-[11px] font-medium text-on-surface-variant hover:text-on-surface transition-colors"
+                class="depth-btn px-2.5 py-1 rounded-full text-[11px] font-medium bg-surface-container-high text-primary transition-colors"
                 type="button"
               >
                 Facets
@@ -699,6 +891,55 @@
               <span class="material-symbols-outlined" data-icon="add" style="font-size: 16px"
                 >add</span
               >
+            </button>
+          </div>
+          <!-- 5b. Compact Floating Node Inspector (above minimap, bottom-right) -->
+          <div
+            class="absolute bottom-[104px] right-4 w-[272px] rounded-lg bg-surface-container/95 border border-[#34A398]/70 p-3 space-y-2.5 z-20 shadow-xl shadow-black/30 hidden sm:block"
+          >
+            <div class="flex items-start justify-between gap-2">
+              <div>
+                <div class="font-label text-[10px] text-primary">L1 · service</div>
+                <h4 class="text-xs font-semibold text-on-surface">OAuthSessionService</h4>
+              </div>
+              <span
+                class="font-label text-[10px] px-1.5 py-0.5 rounded bg-tertiary/15 text-tertiary border border-tertiary/30"
+                >~ Modified</span
+              >
+            </div>
+            <p class="text-[11px] text-on-surface-variant leading-snug">
+              Invalidate prior refresh tokens on reuse
+            </p>
+            <div class="space-y-1">
+              <div class="text-[10px] font-label text-outline uppercase tracking-wider">
+                Mapped Files (3)
+              </div>
+              <div class="space-y-1">
+                <button
+                  class="w-full text-left px-2 py-1 rounded bg-surface-container-lowest hover:bg-surface-container-high border border-outline-variant/50 font-label text-[10px] text-on-surface truncate transition-colors"
+                  type="button"
+                >
+                  src/auth/session.ts
+                </button>
+                <button
+                  class="w-full text-left px-2 py-1 rounded bg-surface-container-lowest hover:bg-surface-container-high border border-outline-variant/50 font-label text-[10px] text-on-surface-variant truncate transition-colors"
+                  type="button"
+                >
+                  src/auth/session.types.ts
+                </button>
+                <button
+                  class="w-full text-left px-2 py-1 rounded bg-surface-container-lowest hover:bg-surface-container-high border border-outline-variant/50 font-label text-[10px] text-on-surface-variant truncate transition-colors"
+                  type="button"
+                >
+                  src/auth/session.test.ts
+                </button>
+              </div>
+            </div>
+            <button
+              class="w-full py-1.5 px-2.5 rounded-md text-[11px] font-medium bg-surface-container-high hover:bg-primary-container hover:text-on-primary-container text-primary border border-primary/30 transition-colors"
+              type="button"
+            >
+              Focus Relations
             </button>
           </div>
           <!-- Bottom-Right Compact Minimap -->

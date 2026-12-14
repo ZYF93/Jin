@@ -21,9 +21,9 @@
       "screenshotPath": ".stitch/designs/welcome.png"
     },
     {
-      "id": "7299a8e204be4c03811209d270f27cb8",
+      "id": "ad7ef192c69142dc9f5b5208a0d69261",
       "slug": "workbench",
-      "title": "Jin Architecture Workbench - Refined Layout",
+      "title": "Jin Architecture Workbench - Semantic L0/L1/Facets",
       "deviceType": "DESKTOP",
       "htmlPath": ".stitch/designs/workbench.html",
       "screenshotPath": ".stitch/designs/workbench.png"
@@ -43,6 +43,14 @@
       "deviceType": "DESKTOP",
       "htmlPath": ".stitch/designs/settings.html",
       "screenshotPath": ".stitch/designs/settings.png"
+    },
+    {
+      "id": "0181cd9d8ff442af880171276fb54c81",
+      "slug": "settings-mcp",
+      "title": "Jin Settings - Tools & MCP",
+      "deviceType": "DESKTOP",
+      "htmlPath": ".stitch/designs/settings-mcp.html",
+      "screenshotPath": ".stitch/designs/settings-mcp.png"
     }
   ]
 }

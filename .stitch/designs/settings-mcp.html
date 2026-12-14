@@ -1,0 +1,859 @@
+<!doctype html>
+
+<html class="dark" lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta content="width=device-width, initial-scale=1.0" name="viewport" />
+    <title>Jin Architecture Workbench — Settings (Tools &amp; MCP)</title>
+    <link href="https://fonts.googleapis.com" rel="preconnect" />
+    <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap"
+      rel="stylesheet"
+    />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap"
+      rel="stylesheet"
+    />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap"
+      rel="stylesheet"
+    />
+    <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+    <script id="tailwind-config">
+      tailwind.config = {
+        darkMode: "class",
+        theme: {
+          extend: {
+            colors: {
+              "surface-container-high": "#292a2d",
+              surface: "#121316",
+              "surface-container": "#1f1f23",
+              "outline-variant": "#3d4947",
+              "on-tertiary": "#452b00",
+              primary: "#70d8cb",
+              "on-error-container": "#ffdad6",
+              "error-container": "#93000a",
+              error: "#ffb4ab",
+              "on-primary-fixed": "#00201d",
+              "on-secondary-container": "#00311e",
+              "on-secondary-fixed-variant": "#005235",
+              "inverse-primary": "#006a62",
+              "tertiary-container": "#c38826",
+              "inverse-surface": "#e3e2e6",
+              "on-surface-variant": "#bcc9c6",
+              "surface-dim": "#121316",
+              "on-secondary-fixed": "#002113",
+              "secondary-fixed-dim": "#66dca4",
+              "primary-fixed-dim": "#70d8cb",
+              "tertiary-fixed": "#ffddb2",
+              "secondary-container": "#22a471",
+              "on-tertiary-container": "#3f2700",
+              "on-error": "#690005",
+              "surface-bright": "#38393c",
+              "surface-container-lowest": "#0d0e11",
+              "on-primary-fixed-variant": "#00504a",
+              "secondary-fixed": "#83f9bf",
+              "on-secondary": "#003823",
+              background: "#121316",
+              "tertiary-fixed-dim": "#fdba54",
+              "surface-container-low": "#1b1b1f",
+              "on-primary-container": "#00322e",
+              "inverse-on-surface": "#303034",
+              "surface-tint": "#70d8cb",
+              "on-surface": "#e3e2e6",
+              "on-tertiary-fixed-variant": "#624000",
+              "surface-container-highest": "#343538",
+              outline: "#879391",
+              "primary-fixed": "#8df4e8",
+              "on-primary": "#003733",
+              "primary-container": "#34a398",
+              secondary: "#66dca4",
+              "on-tertiary-fixed": "#291800",
+              tertiary: "#fdba54",
+              "on-background": "#e3e2e6",
+              "surface-variant": "#343538",
+            },
+            borderRadius: {
+              DEFAULT: "0.25rem",
+              lg: "0.5rem",
+              xl: "0.75rem",
+              full: "9999px",
+            },
+            spacing: {},
+            fontFamily: {
+              headline: ["Geist"],
+              display: ["Geist"],
+              body: ["Geist"],
+              label: ["JetBrains Mono"],
+            },
+            fontSize: {},
+          },
+        },
+      };
+    </script>
+    <style>
+      .material-symbols-outlined {
+        font-variation-settings:
+          "FILL" 0,
+          "wght" 400,
+          "GRAD" 0,
+          "opsz" 20;
+        font-size: 18px;
+        line-height: 1;
+        user-select: none;
+      }
+      /* Subtle custom scrollbar for workstation feel */
+      ::-webkit-scrollbar {
+        width: 6px;
+        height: 6px;
+      }
+      ::-webkit-scrollbar-track {
+        background: transparent;
+      }
+      ::-webkit-scrollbar-thumb {
+        background: #292a2d;
+        border-radius: 3px;
+      }
+      ::-webkit-scrollbar-thumb:hover {
+        background: #3d4947;
+      }
+    </style>
+  </head>
+  <body
+    class="bg-surface-container-lowest text-on-surface font-body antialiased selection:bg-primary-container/30 selection:text-primary overflow-hidden h-screen w-screen"
+  >
+    <!-- Background Workbench Shell (Dimmed / Blurred behind modal) -->
+    <div
+      aria-hidden="true"
+      class="flex flex-col h-screen w-screen opacity-40 blur-[1.5px] pointer-events-none select-none"
+    >
+      <!-- TopNavBar -->
+      <header
+        class="bg-surface-container-low dark:bg-surface-container-low border-b border-outline-variant dark:border-outline-variant flex items-center justify-between px-3 w-full h-11 shrink-0"
+      >
+        <div class="flex items-center gap-3">
+          <div class="flex items-center gap-2">
+            <div
+              class="w-5 h-5 rounded bg-primary-container/20 border border-primary/40 flex items-center justify-center"
+            >
+              <span class="w-2 h-2 rounded-sm bg-primary"></span>
+            </div>
+            <span
+              class="text-sm font-headline font-semibold tracking-tight text-on-surface dark:text-on-surface"
+              >Jin</span
+            >
+          </div>
+          <span class="text-outline-variant">/</span>
+          <span class="text-xs font-label text-on-surface-variant">jin-core</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <button
+            class="px-2.5 py-1 rounded text-xs font-medium bg-tertiary/10 text-tertiary border border-tertiary/30 flex items-center gap-1.5"
+          >
+            <span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+            Pending Approval
+          </button>
+          <div class="flex items-center gap-0.5 ml-1">
+            <button
+              class="p-1.5 rounded text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high transition-colors duration-150"
+            >
+              <span class="material-symbols-outlined">terminal</span>
+            </button>
+            <button
+              class="p-1.5 rounded text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high transition-colors duration-150"
+            >
+              <span class="material-symbols-outlined">notifications</span>
+            </button>
+            <button
+              class="p-1.5 rounded text-primary dark:text-primary hover:bg-surface-container-high dark:hover:bg-surface-container-high transition-colors duration-150"
+            >
+              <span class="material-symbols-outlined">settings</span>
+            </button>
+          </div>
+        </div>
+      </header>
+      <!-- Workbench Body -->
+      <div class="flex flex-1 overflow-hidden">
+        <!-- SideNavBar -->
+        <aside
+          class="bg-surface-container-low dark:bg-surface-container-low border-r border-outline-variant dark:border-outline-variant flex flex-col items-center justify-between py-2 w-11 h-full shrink-0"
+        >
+          <div class="flex flex-col items-center gap-2 w-full">
+            <button
+              class="w-full py-2 flex items-center justify-center text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high transition-colors duration-150"
+              title="Intents"
+            >
+              <span class="material-symbols-outlined">account_tree</span>
+            </button>
+            <button
+              class="w-full py-2 flex items-center justify-center text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high transition-colors duration-150"
+              title="Files"
+            >
+              <span class="material-symbols-outlined">folder_open</span>
+            </button>
+            <button
+              class="w-full py-2 flex items-center justify-center text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high transition-colors duration-150"
+              title="Git"
+            >
+              <span class="material-symbols-outlined">commit</span>
+            </button>
+            <button
+              class="w-full py-2 flex items-center justify-center text-primary dark:text-primary border-l-2 border-primary dark:border-primary transition-colors duration-150"
+              title="Tools &amp; MCP"
+            >
+              <span class="material-symbols-outlined">build</span>
+            </button>
+          </div>
+          <div class="flex flex-col items-center gap-2 w-full">
+            <button
+              class="w-full py-2 flex items-center justify-center text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high transition-colors duration-150"
+              title="Settings"
+            >
+              <span class="material-symbols-outlined">settings</span>
+            </button>
+          </div>
+        </aside>
+        <!-- Dimmed Canvas -->
+        <main class="flex-1 bg-surface-container-lowest p-6 grid grid-cols-3 gap-6">
+          <div
+            class="bg-surface-container border border-outline-variant/50 rounded-xl p-4 h-44"
+          ></div>
+          <div
+            class="bg-surface-container border border-outline-variant/50 rounded-xl p-4 h-44"
+          ></div>
+          <div
+            class="bg-surface-container border border-outline-variant/50 rounded-xl p-4 h-44"
+          ></div>
+        </main>
+      </div>
+    </div>
+    <!-- Modal Backdrop -->
+    <div
+      aria-labelledby="settings-modal-title"
+      aria-modal="true"
+      class="fixed inset-0 z-40 bg-surface-container-lowest/75 backdrop-blur-sm flex items-center justify-center p-4 md:p-6"
+      role="dialog"
+    >
+      <!-- Settings Modal Dialog -->
+      <div
+        class="w-full max-w-5xl h-[901px] max-h-[840px] bg-surface-container-low border border-outline-variant rounded-xl flex flex-col overflow-hidden shadow-2xl"
+      >
+        <!-- 1. Modal Header -->
+        <div
+          class="flex items-center justify-between px-5 py-3.5 border-b border-outline-variant bg-surface-container-low shrink-0"
+        >
+          <div>
+            <h1
+              class="text-base font-headline font-semibold tracking-tight text-on-surface"
+              id="settings-modal-title"
+            >
+              Settings
+            </h1>
+            <p class="text-xs text-on-surface-variant mt-0.5">
+              Workspace preferences, LLM providers, AGENTS.md rules, and MCP tools
+            </p>
+          </div>
+          <button
+            aria-label="Close settings"
+            class="p-1.5 rounded-lg text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors duration-150"
+            type="button"
+          >
+            <span class="material-symbols-outlined">close</span>
+          </button>
+        </div>
+        <!-- Modal Body -->
+        <div class="flex flex-1 min-h-0 overflow-hidden">
+          <!-- 2. Left Navigation Rail (inside modal) -->
+          <nav
+            aria-label="Settings sections"
+            class="w-56 shrink-0 bg-surface border-r border-outline-variant flex flex-col justify-between p-3"
+          >
+            <ul class="space-y-1">
+              <li>
+                <button
+                  class="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors duration-150 text-left"
+                  type="button"
+                >
+                  <span class="material-symbols-outlined text-[16px]">tune</span>
+                  <span>General</span>
+                </button>
+              </li>
+              <li>
+                <button
+                  class="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors duration-150 text-left"
+                  type="button"
+                >
+                  <span class="material-symbols-outlined text-[16px]">neurology</span>
+                  <span>Provider</span>
+                </button>
+              </li>
+              <li>
+                <button
+                  class="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors duration-150 text-left"
+                  type="button"
+                >
+                  <span class="material-symbols-outlined text-[16px]">description</span>
+                  <span>Team &amp; AGENTS.md</span>
+                </button>
+              </li>
+              <li>
+                <button
+                  class="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium bg-primary-container/15 text-primary border-l-2 border-primary transition-colors duration-150 text-left"
+                  type="button"
+                >
+                  <span class="material-symbols-outlined text-[16px]">build</span>
+                  <span>Tools &amp; MCP</span>
+                </button>
+              </li>
+            </ul>
+            <!-- Bottom Status Indicator -->
+            <div class="pt-3 border-t border-outline-variant/60 px-2">
+              <div
+                class="flex items-center justify-between text-[11px] text-on-surface-variant mb-1"
+              >
+                <span>Active Model</span>
+                <span class="flex items-center gap-1.5 text-secondary font-medium">
+                  <span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+                  Connected
+                </span>
+              </div>
+              <div
+                class="font-label text-xs text-on-surface truncate bg-surface-container px-2 py-1.5 rounded border border-outline-variant/60"
+              >
+                claude-sonnet-4
+              </div>
+            </div>
+          </nav>
+          <!-- 3. Main Content Area ("Tools & MCP") -->
+          <main class="flex-1 overflow-y-auto p-6 space-y-5 bg-surface-container-lowest/50">
+            <!-- MCP Servers Header -->
+            <section class="space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div class="flex items-center gap-2.5">
+                  <h2 class="text-sm font-headline font-semibold tracking-tight text-on-surface">
+                    MCP Servers
+                  </h2>
+                  <span
+                    class="px-2 py-0.5 rounded-full text-[11px] font-label font-medium bg-surface-container-high text-on-surface-variant border border-outline-variant"
+                    >3</span
+                  >
+                </div>
+                <div class="flex items-center gap-2">
+                  <!-- Segmented Scope Switcher -->
+                  <div
+                    aria-label="MCP configuration scope"
+                    class="inline-flex items-center p-0.5 rounded-lg bg-surface-container border border-outline-variant"
+                    role="tablist"
+                  >
+                    <button
+                      class="px-2.5 py-1 rounded-md text-xs font-medium text-on-surface-variant hover:text-on-surface transition-colors duration-150"
+                      type="button"
+                    >
+                      User <span class="font-label text-[11px] opacity-75">(~/.jin/mcp.json)</span>
+                    </button>
+                    <button
+                      class="px-2.5 py-1 rounded-md text-xs font-medium bg-surface-container-high text-on-surface border border-outline-variant/80 transition-colors duration-150"
+                      type="button"
+                    >
+                      Project
+                      <span class="font-label text-[11px] text-primary">(.jin/mcp.json)</span>
+                    </button>
+                  </div>
+                  <!-- Action Buttons -->
+                  <button
+                    class="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-surface-container-high text-on-surface border border-outline-variant hover:border-outline transition-colors duration-150 flex items-center gap-1"
+                    type="button"
+                  >
+                    <span class="material-symbols-outlined text-[15px]">add</span>
+                    <span>+ Add Server</span>
+                  </button>
+                  <button
+                    class="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-surface-container-high text-on-surface border border-outline-variant hover:border-outline transition-colors duration-150 flex items-center gap-1.5"
+                    type="button"
+                  >
+                    <span class="material-symbols-outlined text-[15px]">download</span>
+                    <span>Import</span>
+                  </button>
+                </div>
+              </div>
+              <p class="text-xs text-on-surface-variant leading-relaxed">
+                Project-scoped servers in
+                <span class="font-label text-on-surface">.jin/mcp.json</span> are shared with your
+                repository, while user-scoped servers in
+                <span class="font-label text-on-surface">~/.jin/mcp.json</span> apply across all
+                workspaces.
+              </p>
+            </section>
+            <!-- Inline Import Preview Card -->
+            <section
+              class="bg-surface-container border border-outline-variant rounded-xl p-4 space-y-3.5"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-2">
+                  <span class="material-symbols-outlined text-primary text-[17px]">input</span>
+                  <h3 class="text-xs font-headline font-semibold text-on-surface">
+                    Import from external clients
+                  </h3>
+                </div>
+                <!-- Source Selector Pills -->
+                <div class="flex items-center gap-1.5">
+                  <button
+                    class="px-2.5 py-1 rounded-md text-[11px] font-medium bg-primary-container/15 text-primary border border-primary/40 transition-colors duration-150"
+                    type="button"
+                  >
+                    Claude Code
+                  </button>
+                  <button
+                    class="px-2.5 py-1 rounded-md text-[11px] font-medium bg-surface-container-high text-on-surface-variant border border-outline-variant hover:text-on-surface transition-colors duration-150"
+                    type="button"
+                  >
+                    Cursor
+                  </button>
+                  <button
+                    class="px-2.5 py-1 rounded-md text-[11px] font-medium bg-surface-container-high text-on-surface-variant border border-outline-variant hover:text-on-surface transition-colors duration-150"
+                    type="button"
+                  >
+                    VS Code
+                  </button>
+                </div>
+              </div>
+              <!-- Discovered Servers Preview List -->
+              <div
+                class="divide-y divide-outline-variant/60 border border-outline-variant rounded-lg bg-surface-container-low overflow-hidden"
+              >
+                <div class="flex items-center justify-between px-3 py-2 text-xs">
+                  <div class="flex items-center gap-2.5 min-w-0">
+                    <span class="font-label font-medium text-on-surface">github</span>
+                    <span
+                      class="px-1.5 py-0.5 rounded text-[11px] font-label bg-surface-container-high text-on-surface-variant border border-outline-variant"
+                      >http</span
+                    >
+                    <span class="font-label text-[11px] text-on-surface-variant truncate"
+                      >https://api.githubcopilot.com/mcp/</span
+                    >
+                  </div>
+                  <span class="text-[11px] text-secondary font-medium shrink-0"
+                    >Ready to import</span
+                  >
+                </div>
+                <div class="flex items-center justify-between px-3 py-2 text-xs">
+                  <div class="flex items-center gap-2.5 min-w-0">
+                    <span class="font-label font-medium text-on-surface">postgres</span>
+                    <span
+                      class="px-1.5 py-0.5 rounded text-[11px] font-label bg-surface-container-high text-on-surface-variant border border-outline-variant"
+                      >stdio</span
+                    >
+                    <span class="font-label text-[11px] text-on-surface-variant truncate"
+                      >npx -y @modelcontextprotocol/server-postgres</span
+                    >
+                  </div>
+                  <span class="text-[11px] text-secondary font-medium shrink-0"
+                    >Ready to import</span
+                  >
+                </div>
+              </div>
+              <div class="flex items-center justify-end gap-2 pt-0.5">
+                <button
+                  class="px-3 py-1.5 rounded-lg text-xs font-medium bg-surface-container-high text-on-surface-variant border border-outline-variant hover:text-on-surface transition-colors duration-150"
+                  type="button"
+                >
+                  Cancel
+                </button>
+                <button
+                  class="px-3 py-1.5 rounded-lg text-xs font-medium bg-primary-container text-on-primary-container hover:opacity-90 transition-opacity duration-150"
+                  type="button"
+                >
+                  Save · Project
+                </button>
+              </div>
+            </section>
+            <!-- Inline Add/Edit Server Form -->
+            <section class="bg-surface-container border border-primary/40 rounded-xl p-4 space-y-4">
+              <div class="flex items-center justify-between">
+                <h3 class="text-xs font-headline font-semibold text-on-surface">
+                  Configure MCP Server
+                </h3>
+                <span class="text-[11px] font-label text-primary">Editing: stitch</span>
+              </div>
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                <div>
+                  <label class="block text-[11px] font-medium text-on-surface-variant mb-1.5"
+                    >Server Name</label
+                  >
+                  <input
+                    class="w-full px-3 py-1.5 rounded-lg bg-surface-container-low border border-outline-variant text-xs font-label text-on-surface focus:outline-none focus:border-primary transition-colors"
+                    type="text"
+                    value="stitch"
+                  />
+                </div>
+                <div>
+                  <label class="block text-[11px] font-medium text-on-surface-variant mb-1.5"
+                    >Transport</label
+                  >
+                  <div
+                    class="grid grid-cols-3 p-0.5 rounded-lg bg-surface-container-low border border-outline-variant"
+                  >
+                    <button
+                      class="py-1 rounded-md text-xs font-label font-medium bg-surface-container-high text-primary border border-outline-variant/80"
+                      type="button"
+                    >
+                      stdio
+                    </button>
+                    <button
+                      class="py-1 rounded-md text-xs font-label font-medium text-on-surface-variant hover:text-on-surface"
+                      type="button"
+                    >
+                      http
+                    </button>
+                    <button
+                      class="py-1 rounded-md text-xs font-label font-medium text-on-surface-variant hover:text-on-surface"
+                      type="button"
+                    >
+                      sse
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <label class="block text-[11px] font-medium text-on-surface-variant mb-1.5"
+                    >Command</label
+                  >
+                  <input
+                    class="w-full px-3 py-1.5 rounded-lg bg-surface-container-low border border-outline-variant text-xs font-label text-on-surface focus:outline-none focus:border-primary transition-colors"
+                    type="text"
+                    value="npx"
+                  />
+                </div>
+                <div>
+                  <label class="block text-[11px] font-medium text-on-surface-variant mb-1.5"
+                    >Args</label
+                  >
+                  <input
+                    class="w-full px-3 py-1.5 rounded-lg bg-surface-container-low border border-outline-variant text-xs font-label text-on-surface focus:outline-none focus:border-primary transition-colors"
+                    type="text"
+                    value="-y @stitch/mcp-server"
+                  />
+                </div>
+                <div class="md:col-span-2">
+                  <label class="block text-[11px] font-medium text-on-surface-variant mb-1.5"
+                    >Environment Variables</label
+                  >
+                  <textarea
+                    class="w-full px-3 py-2 rounded-lg bg-surface-container-low border border-outline-variant text-xs font-label text-on-surface focus:outline-none focus:border-primary transition-colors resize-none"
+                    rows="2"
+                  >
+STITCH_API_KEY=...</textarea>
+                </div>
+              </div>
+              <div class="flex items-center justify-between pt-1">
+                <button
+                  class="px-3 py-1.5 rounded-lg text-xs font-medium text-error hover:bg-error/10 transition-colors duration-150"
+                  type="button"
+                >
+                  Remove
+                </button>
+                <div class="flex items-center gap-2">
+                  <button
+                    class="px-3 py-1.5 rounded-lg text-xs font-medium bg-surface-container-high text-on-surface-variant border border-outline-variant hover:text-on-surface transition-colors duration-150"
+                    type="button"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    class="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-primary-container text-on-primary-container hover:opacity-90 transition-opacity duration-150"
+                    type="button"
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+            </section>
+            <!-- Configured MCP Server Cards List -->
+            <section class="space-y-3">
+              <!-- Card 1: filesystem -->
+              <div
+                class="bg-surface-container border border-outline-variant rounded-xl p-4 space-y-3"
+              >
+                <div class="flex items-start justify-between gap-3">
+                  <div class="space-y-1.5 min-w-0">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="text-sm font-headline font-semibold text-on-surface"
+                        >filesystem</span
+                      >
+                      <span
+                        class="px-1.5 py-0.5 rounded text-[11px] font-label bg-surface-container-high text-on-surface-variant border border-outline-variant"
+                        >stdio</span
+                      >
+                      <span
+                        class="px-1.5 py-0.5 rounded text-[11px] font-label bg-primary-container/10 text-primary border border-primary/30"
+                        >project</span
+                      >
+                      <span
+                        class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-secondary/10 text-secondary border border-secondary/30"
+                      >
+                        <span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+                        ready
+                      </span>
+                    </div>
+                    <p class="font-label text-xs text-on-surface-variant truncate">
+                      npx -y @modelcontextprotocol/server-filesystem /workspace/jin-core
+                    </p>
+                  </div>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <button
+                      aria-checked="true"
+                      aria-label="Toggle filesystem server"
+                      class="w-8 h-4.5 rounded-full bg-primary-container p-0.5 flex items-center justify-end transition-colors"
+                      role="switch"
+                      type="button"
+                    >
+                      <span class="w-3.5 h-3.5 rounded-full bg-on-primary-container"></span>
+                    </button>
+                    <button
+                      aria-label="Edit filesystem"
+                      class="p-1.5 rounded-lg text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors"
+                      type="button"
+                    >
+                      <span class="material-symbols-outlined text-[16px]">edit</span>
+                    </button>
+                    <button
+                      aria-label="Remove filesystem"
+                      class="p-1.5 rounded-lg text-on-surface-variant hover:text-error hover:bg-error/10 transition-colors"
+                      type="button"
+                    >
+                      <span class="material-symbols-outlined text-[16px]">delete</span>
+                    </button>
+                  </div>
+                </div>
+                <!-- Tool Chips Row -->
+                <div
+                  class="flex flex-wrap items-center gap-1.5 pt-1 border-t border-outline-variant/50"
+                >
+                  <span
+                    class="px-2 py-0.5 rounded text-[11px] font-label bg-surface-container-low text-on-surface-variant border border-outline-variant/70"
+                    >read_file</span
+                  >
+                  <span
+                    class="px-2 py-0.5 rounded text-[11px] font-label bg-surface-container-low text-on-surface-variant border border-outline-variant/70"
+                    >write_file</span
+                  >
+                  <span
+                    class="px-2 py-0.5 rounded text-[11px] font-label bg-surface-container-low text-on-surface-variant border border-outline-variant/70"
+                    >list_directory</span
+                  >
+                  <span
+                    class="px-2 py-0.5 rounded text-[11px] font-label bg-surface-container-low text-on-surface-variant border border-outline-variant/70"
+                    >search_files</span
+                  >
+                  <span class="px-2 py-0.5 rounded text-[11px] font-label text-primary"
+                    >+4 more</span
+                  >
+                </div>
+              </div>
+              <!-- Card 2: context7 -->
+              <div
+                class="bg-surface-container border border-outline-variant rounded-xl p-4 space-y-3"
+              >
+                <div class="flex items-start justify-between gap-3">
+                  <div class="space-y-1.5 min-w-0">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="text-sm font-headline font-semibold text-on-surface"
+                        >context7</span
+                      >
+                      <span
+                        class="px-1.5 py-0.5 rounded text-[11px] font-label bg-surface-container-high text-on-surface-variant border border-outline-variant"
+                        >http</span
+                      >
+                      <span
+                        class="px-1.5 py-0.5 rounded text-[11px] font-label bg-surface-container-high text-on-surface-variant border border-outline-variant"
+                        >user</span
+                      >
+                      <span
+                        class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-secondary/10 text-secondary border border-secondary/30"
+                      >
+                        <span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+                        ready
+                      </span>
+                    </div>
+                    <p class="font-label text-xs text-on-surface-variant truncate">
+                      https://mcp.context7.com/mcp
+                    </p>
+                  </div>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <button
+                      aria-checked="true"
+                      aria-label="Toggle context7 server"
+                      class="w-8 h-4.5 rounded-full bg-primary-container p-0.5 flex items-center justify-end transition-colors"
+                      role="switch"
+                      type="button"
+                    >
+                      <span class="w-3.5 h-3.5 rounded-full bg-on-primary-container"></span>
+                    </button>
+                    <button
+                      aria-label="Edit context7"
+                      class="p-1.5 rounded-lg text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors"
+                      type="button"
+                    >
+                      <span class="material-symbols-outlined text-[16px]">edit</span>
+                    </button>
+                    <button
+                      aria-label="Remove context7"
+                      class="p-1.5 rounded-lg text-on-surface-variant hover:text-error hover:bg-error/10 transition-colors"
+                      type="button"
+                    >
+                      <span class="material-symbols-outlined text-[16px]">delete</span>
+                    </button>
+                  </div>
+                </div>
+                <div
+                  class="flex flex-wrap items-center gap-1.5 pt-1 border-t border-outline-variant/50"
+                >
+                  <span
+                    class="px-2 py-0.5 rounded text-[11px] font-label bg-surface-container-low text-on-surface-variant border border-outline-variant/70"
+                    >resolve-library-id</span
+                  >
+                  <span
+                    class="px-2 py-0.5 rounded text-[11px] font-label bg-surface-container-low text-on-surface-variant border border-outline-variant/70"
+                    >query-docs</span
+                  >
+                </div>
+              </div>
+              <!-- Card 3: linear -->
+              <div class="bg-surface-container border border-error/40 rounded-xl p-4 space-y-3">
+                <div class="flex items-start justify-between gap-3">
+                  <div class="space-y-1.5 min-w-0">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="text-sm font-headline font-semibold text-on-surface"
+                        >linear</span
+                      >
+                      <span
+                        class="px-1.5 py-0.5 rounded text-[11px] font-label bg-surface-container-high text-on-surface-variant border border-outline-variant"
+                        >sse</span
+                      >
+                      <span
+                        class="px-1.5 py-0.5 rounded text-[11px] font-label bg-primary-container/10 text-primary border border-primary/30"
+                        >project</span
+                      >
+                      <span
+                        class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-error/10 text-error border border-error/30"
+                      >
+                        <span class="w-1.5 h-1.5 rounded-full bg-error"></span>
+                        error
+                      </span>
+                    </div>
+                  </div>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <button
+                      aria-checked="true"
+                      aria-label="Toggle linear server"
+                      class="w-8 h-4.5 rounded-full bg-primary-container p-0.5 flex items-center justify-end transition-colors"
+                      role="switch"
+                      type="button"
+                    >
+                      <span class="w-3.5 h-3.5 rounded-full bg-on-primary-container"></span>
+                    </button>
+                    <button
+                      aria-label="Edit linear"
+                      class="p-1.5 rounded-lg text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors"
+                      type="button"
+                    >
+                      <span class="material-symbols-outlined text-[16px]">edit</span>
+                    </button>
+                    <button
+                      aria-label="Remove linear"
+                      class="p-1.5 rounded-lg text-on-surface-variant hover:text-error hover:bg-error/10 transition-colors"
+                      type="button"
+                    >
+                      <span class="material-symbols-outlined text-[16px]">delete</span>
+                    </button>
+                  </div>
+                </div>
+                <!-- Inline Error Message Banner -->
+                <div
+                  class="flex items-center gap-2 px-3 py-2 rounded-lg bg-error/10 border border-error/30 text-xs text-error"
+                >
+                  <span class="material-symbols-outlined text-[16px] shrink-0">error_outline</span>
+                  <span
+                    >Connection refused: missing <span class="font-label">LINEAR_API_KEY</span> in
+                    environment</span
+                  >
+                </div>
+              </div>
+            </section>
+            <!-- LSP Language Servers Section -->
+            <section class="pt-2 space-y-2.5">
+              <div class="flex items-center justify-between">
+                <h3 class="text-xs font-headline font-semibold text-on-surface">
+                  Language Servers (LSP)
+                </h3>
+                <button
+                  class="px-2.5 py-1 rounded-lg text-xs font-medium bg-surface-container-high text-on-surface-variant border border-outline-variant hover:text-on-surface transition-colors flex items-center gap-1"
+                  type="button"
+                >
+                  <span class="material-symbols-outlined text-[14px]">refresh</span>
+                  <span>Refresh</span>
+                </button>
+              </div>
+              <div
+                class="divide-y divide-outline-variant/60 border border-outline-variant rounded-xl bg-surface-container overflow-hidden"
+              >
+                <div class="flex items-center justify-between px-3.5 py-2.5 text-xs">
+                  <span class="font-label text-on-surface">typescript-language-server</span>
+                  <span class="inline-flex items-center gap-1.5 text-secondary font-medium">
+                    <span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+                    Ready
+                  </span>
+                </div>
+                <div class="flex items-center justify-between px-3.5 py-2.5 text-xs">
+                  <span class="font-label text-on-surface">rust-analyzer</span>
+                  <span class="inline-flex items-center gap-1.5 text-secondary font-medium">
+                    <span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+                    Ready
+                  </span>
+                </div>
+              </div>
+            </section>
+          </main>
+        </div>
+        <!-- 4. Modal Footer -->
+        <footer
+          class="flex items-center justify-between px-5 py-3 border-t border-outline-variant bg-surface-container-low shrink-0"
+        >
+          <span class="text-xs text-on-surface-variant"
+            >Changes saved per workspace and global profile</span
+          >
+          <div class="flex items-center gap-2.5">
+            <button
+              class="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-surface-container-high text-on-surface-variant border border-outline-variant hover:text-on-surface transition-colors duration-150"
+              type="button"
+            >
+              Cancel
+            </button>
+            <button
+              class="px-4 py-1.5 rounded-lg text-xs font-medium bg-primary-container text-on-primary-container hover:opacity-90 transition-opacity duration-150"
+              type="button"
+            >
+              Save Settings
+            </button>
+          </div>
+        </footer>
+      </div>
+    </div>
+    <script>
+      // Lightweight toggle switch micro-interaction
+      document.querySelectorAll('[role="switch"]').forEach((toggle) => {
+        toggle.addEventListener("click", () => {
+          const isChecked = toggle.getAttribute("aria-checked") === "true";
+          toggle.setAttribute("aria-checked", String(!isChecked));
+          if (!isChecked) {
+            toggle.classList.remove("bg-surface-container-highest", "justify-start");
+            toggle.classList.add("bg-primary-container", "justify-end");
+          } else {
+            toggle.classList.remove("bg-primary-container", "justify-end");
+            toggle.classList.add("bg-surface-container-highest", "justify-start");
+          }
+        });
+      });
+    </script>
+  </body>
+</html>

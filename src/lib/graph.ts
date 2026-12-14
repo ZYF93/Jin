@@ -21,6 +21,21 @@ export type ArchGraphNodeData = {
   intentStatement: string | null;
   /** Facet intents beneath an L1 unit, shown when the L1 region is expanded. */
   facetIntents: Array<{ facetId: string; name: string; statement: string }>;
+  /** All facets belonging to this L1 unit (for inline Facets depth mode). */
+  facets: Array<{
+    id: string;
+    name: string;
+    kind: string;
+    change: ChangeKind | null;
+    statement: string | null;
+    responsibility: string;
+  }>;
+  /** All source files mapped to this node (supports 1:N L1-to-file mapping). */
+  files: string[];
+  /** Whether inline facets are currently expanded on L1 cards. */
+  showFacets: boolean;
+  /** Computed header height for expanded L0 region blocks. */
+  regionHeaderHeight: number;
   selected: boolean;
   expanded: boolean;
   expandable: boolean;
@@ -58,25 +73,27 @@ export interface GraphReplay {
 export type ExpandedL0 = Record<string, true>;
 
 const LEAF_WIDTH: Record<"L0" | "L1", number> = {
-  L0: 220,
-  L1: 208,
+  L0: 256,
+  L1: 272,
 };
 
 const LEAF_HEIGHT: Record<"L0" | "L1", number> = {
   L0: 124,
-  L1: 116,
+  L1: 132,
 };
 
 /** L0 nodes with children are blocks: a solid header plus a dashed region. */
-const REGION_HEADER = 88;
-const REGION_MIN_WIDTH = 258;
-const REGION_PAD_X = 16;
-const REGION_PAD_TOP = 10;
-const REGION_PAD_BOTTOM = 16;
-const CONTENT_GAP_X = 18;
-const CONTENT_GAP_Y = 20;
-const MAX_CONTENT_WIDTH = 980;
-const ROOT_MAX_WIDTH = 1800;
+const REGION_HEADER = 96;
+const REGION_MIN_WIDTH = 304;
+const REGION_PAD_X = 24;
+const REGION_PAD_TOP = 18;
+const REGION_PAD_BOTTOM = 22;
+const CONTENT_GAP_X = 32;
+const CONTENT_GAP_Y = 32;
+const ROOT_GAP_X = 48;
+const ROOT_GAP_Y = 44;
+const MAX_CONTENT_WIDTH = 1120;
+const ROOT_MAX_WIDTH = 2200;
 
 const CHANGE_STROKE: Record<ChangeKind, string> = {
   added: "#34d399",
@@ -116,7 +133,7 @@ interface PackedRow {
   height: number;
 }
 
-function packRows(boxes: LayoutBox[], maxWidth: number): PackedRow[] {
+function packRows(boxes: LayoutBox[], maxWidth: number, gapX = CONTENT_GAP_X): PackedRow[] {
   if (boxes.length === 0) return [];
   const rows: PackedRow[] = [];
   let row: LayoutBox[] = [];
@@ -130,9 +147,9 @@ function packRows(boxes: LayoutBox[], maxWidth: number): PackedRow[] {
     height = 0;
   };
   for (const box of boxes) {
-    const nextWidth = row.length === 0 ? box.width : width + CONTENT_GAP_X + box.width;
+    const nextWidth = row.length === 0 ? box.width : width + gapX + box.width;
     if (row.length > 0 && nextWidth > maxWidth) flush();
-    width = row.length === 0 ? box.width : width + CONTENT_GAP_X + box.width;
+    width = row.length === 0 ? box.width : width + gapX + box.width;
     height = Math.max(height, box.height);
     row.push(box);
   }
@@ -155,9 +172,23 @@ function compareNodes(left: ArchNode, right: ArchNode): number {
  * therefore visible regions rather than peer nodes, and expanding a module
  * grows its own block instead of scaling the whole graph down.
  */
+function nodeMappedFiles(node: ArchNode): string[] {
+  const files = new Set<string>();
+  const metaFiles = Array.isArray(node.metadata?.files)
+    ? (node.metadata.files as unknown[]).filter((item): item is string => typeof item === "string")
+    : [];
+  for (const file of metaFiles) {
+    if (file) files.add(file);
+  }
+  if (node.file) files.add(node.file);
+  return [...files];
+}
+
 function layoutRegions(
   visible: Map<string, { node: ArchNode; change: ChangeKind | null }>,
   parentById: Map<string, string | null>,
+  extraHeightById?: Map<string, number>,
+  regionHeaderById?: Map<string, number>,
 ): Map<string, LayoutBox> {
   const childrenByParent = new Map<string, string[]>();
   for (const [id, parentId] of parentById) {
@@ -195,11 +226,12 @@ function layoutRegions(
     const children = childIds.map(measure);
     if (children.length === 0) {
       const level = node.level === "L1" ? "L1" : "L0";
+      const extraHeight = extraHeightById?.get(id) ?? 0;
       return {
         id,
         node,
-        width: LEAF_WIDTH[level],
-        height: LEAF_HEIGHT[level],
+        width: LEAF_WIDTH[level] + (extraHeight > 0 ? 44 : 0),
+        height: LEAF_HEIGHT[level] + extraHeight,
         x: 0,
         y: 0,
         region: false,
@@ -208,12 +240,13 @@ function layoutRegions(
     }
 
     const rows = packRows(children, MAX_CONTENT_WIDTH);
+    const headerHeight = regionHeaderById?.get(id) ?? REGION_HEADER;
     const contentWidth = rows.reduce((max, row) => Math.max(max, row.width), 0);
     const contentHeight =
       rows.reduce((sum, row) => sum + row.height, 0) + Math.max(0, rows.length - 1) * CONTENT_GAP_Y;
     const width = Math.max(REGION_MIN_WIDTH, contentWidth + REGION_PAD_X * 2);
-    const height = REGION_HEADER + REGION_PAD_TOP + contentHeight + REGION_PAD_BOTTOM;
-    let rowTop = REGION_HEADER + REGION_PAD_TOP;
+    const height = headerHeight + REGION_PAD_TOP + contentHeight + REGION_PAD_BOTTOM;
+    let rowTop = headerHeight + REGION_PAD_TOP;
     for (const row of rows) {
       let cursor = (width - row.width) / 2;
       for (const child of row.boxes) {
@@ -239,16 +272,16 @@ function layoutRegions(
     .filter((id) => !parentById.get(id))
     .map((id) => measure(id))
     .sort((left, right) => compareNodes(left.node, right.node));
-  const rootRows = packRows(roots, ROOT_MAX_WIDTH);
+  const rootRows = packRows(roots, ROOT_MAX_WIDTH, ROOT_GAP_X);
   let rowTop = 0;
   for (const row of rootRows) {
     let cursor = 0;
     for (const box of row.boxes) {
       box.x = cursor;
       box.y = rowTop;
-      cursor += box.width + CONTENT_GAP_X;
+      cursor += box.width + ROOT_GAP_X;
     }
-    rowTop += row.height + CONTENT_GAP_Y;
+    rowTop += row.height + ROOT_GAP_Y;
   }
   for (const root of roots) measured.set(root.id, root);
   const remember = (box: LayoutBox): void => {
@@ -277,6 +310,7 @@ export function buildArchitectureGraph(
   selectedNodeId: string | null,
   replay: GraphReplay | null = null,
   focusNodeId: string | null = null,
+  showFacets: boolean = false,
 ): GraphModel {
   const empty = (): GraphModel => ({
     nodes: [],
@@ -441,7 +475,45 @@ export function buildArchitectureGraph(
     );
   }
 
-  const boxes = layoutRegions(visible, parentById);
+  // Precompute facets per L1 unit so both L1 cards and layout sizing can use them.
+  const facetsByL1 = new Map<string, ArchNode[]>();
+  const l1ByName = new Map<string, string>();
+  for (const entry of visible.values()) {
+    if (entry.node.level === "L1") l1ByName.set(entry.node.name, entry.node.id);
+  }
+  const addFacetToL1 = (facet: ArchNode): void => {
+    if (facet.level !== "facet") return;
+    let ownerId: string | null =
+      facet.parentId && visible.has(facet.parentId) ? facet.parentId : null;
+    if (!ownerId && typeof facet.metadata?.parent === "string") {
+      ownerId = l1ByName.get(facet.metadata.parent) ?? null;
+    }
+    if (!ownerId) return;
+    const list = facetsByL1.get(ownerId) ?? [];
+    if (!list.some((item) => item.id === facet.id)) {
+      list.push(facet);
+      facetsByL1.set(ownerId, list);
+    }
+  };
+  for (const node of Object.values(target.nodes)) addFacetToL1(node);
+  if (diff) {
+    for (const change of Object.values(diff.nodes)) {
+      if (change.change === "removed" && change.before) addFacetToL1(change.before);
+    }
+  }
+
+  const extraHeightById = new Map<string, number>();
+  const regionHeaderById = new Map<string, number>();
+  if (showFacets) {
+    for (const [l1Id, list] of facetsByL1) {
+      if (list.length > 0) {
+        const shown = Math.min(list.length, 4);
+        extraHeightById.set(l1Id, 34 + shown * 44);
+      }
+    }
+  }
+
+  const boxes = layoutRegions(visible, parentById, extraHeightById, regionHeaderById);
   const childIdsByParent = new Map<string, string[]>();
   for (const [id, parentId] of parentById) {
     if (!parentId) continue;
@@ -496,6 +568,19 @@ export function buildArchitectureGraph(
               statement: item.statement,
             }))
         : [];
+    const facetIntentById = new Map(facetIntents.map((item) => [item.facetId, item.statement]));
+    const facets =
+      node.level === "L1"
+        ? (facetsByL1.get(node.id) ?? []).map((facet) => ({
+            id: facet.id,
+            name: facet.name,
+            kind: facet.kind,
+            change: diff?.nodes[facet.id]?.change ?? null,
+            statement: facetIntentById.get(facet.id) ?? null,
+            responsibility: facet.responsibility,
+          }))
+        : [];
+    const files = nodeMappedFiles(node);
     const box = boxes.get(node.id);
     const parentId = parentById.get(node.id) ?? null;
     const factCount = node.level === "L1" ? (facts.get(node.id) ?? 0) : 0;
@@ -536,6 +621,10 @@ export function buildArchitectureGraph(
         intentTitle: intent?.title ?? null,
         intentStatement,
         facetIntents,
+        facets,
+        files,
+        showFacets,
+        regionHeaderHeight: regionHeaderById.get(node.id) ?? REGION_HEADER,
         selected: selectedNodeId === node.id,
         expanded: Boolean(expandedL0[node.id]),
         expandable:
@@ -574,7 +663,18 @@ export function buildArchitectureGraph(
   }
 
   const flowEdges: FlowEdge[] = [...edgeSource.values()].map(({ edge, change }) => {
-    const stroke = change ? CHANGE_STROKE[change] : "#64748b";
+    const isConnected =
+      Boolean(selectedNodeId) && (edge.from === selectedNodeId || edge.to === selectedNodeId);
+    const hasSelection = Boolean(selectedNodeId) && !focused;
+    const stroke = isConnected
+      ? change
+        ? CHANGE_STROKE[change]
+        : "#34A398"
+      : change
+        ? CHANGE_STROKE[change]
+        : "#64748b";
+    const strokeOpacity = hasSelection ? (isConnected ? 0.95 : 0.06) : change ? 0.65 : 0.16;
+    const strokeWidth = isConnected ? 1.9 : change ? 1.35 : 0.9;
     return {
       id: edge.id,
       source: edge.from,
@@ -582,17 +682,34 @@ export function buildArchitectureGraph(
       type: "default",
       sourcePosition: Position.Bottom,
       targetPosition: Position.Top,
-      animated: change === "added",
-      zIndex: change ? 3 : 1,
+      animated: isConnected || change === "added",
+      zIndex: isConnected ? 10 : change ? 3 : 1,
+      ...(isConnected || focused
+        ? {
+            label: edge.kind,
+            labelStyle: {
+              fill: "#ECEEF2",
+              fontSize: 10,
+              fontFamily: "var(--font-code)",
+              fontWeight: 500,
+            },
+            labelBgStyle: {
+              fill: "#121419",
+              fillOpacity: 0.92,
+            },
+            labelBgPadding: [4, 2] as [number, number],
+            labelBgBorderRadius: 4,
+          }
+        : {}),
       style: {
         stroke,
-        strokeWidth: change ? 1.6 : 1.05,
-        strokeOpacity: change ? 0.92 : 0.42,
+        strokeWidth,
+        strokeOpacity,
       },
       markerEnd: {
         type: MarkerType.ArrowClosed,
-        width: 10,
-        height: 10,
+        width: isConnected ? 12 : 9,
+        height: isConnected ? 12 : 9,
         color: stroke,
       },
     };
@@ -603,11 +720,13 @@ export function buildArchitectureGraph(
   const signature = [
     replay ? `replay:${replay.id}` : mode === "proposal" ? (proposal?.id ?? "review") : "live",
     expandedIds,
+    showFacets ? "facets" : "l1",
     proposal?.ops.length ?? 0,
     target.recordCount,
     visible.size,
     edgeSource.size,
     focusNodeId ?? "",
+    selectedNodeId ?? "",
   ].join(":");
   const layoutKey = [
     replay ? `replay:${replay.id}` : mode === "proposal" ? (proposal?.id ?? "review") : "live",
