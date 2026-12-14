@@ -379,4 +379,202 @@ describe("runArchitectureDesignAgent (layered L0/L1/facets)", () => {
     );
     expect(billing?.responsibility).toMatch(/[\u4e00-\u9fff]/);
   });
+
+  it("supports multi-directory L0 modules/layers and wires L1 entities to them", async () => {
+    const scan = scanFixture();
+    scan.files.push(
+      {
+        path: "src/ui/Card.tsx",
+        absolute: "/tmp/p/src/ui/Card.tsx",
+        language: "typescript",
+        lines: 20,
+        symbolLocations: {},
+        bytes: 120,
+        imports: [],
+        exports: ["Card"],
+        members: [{ name: "Card", kind: "method" }],
+        kind: "component",
+        title: "Card",
+        responsibility: "",
+      },
+      {
+        path: "src/hooks/useCard.ts",
+        absolute: "/tmp/p/src/hooks/useCard.ts",
+        language: "typescript",
+        lines: 15,
+        symbolLocations: {},
+        bytes: 90,
+        imports: [],
+        exports: ["useCard"],
+        members: [{ name: "useCard", kind: "method" }],
+        kind: "hook",
+        title: "useCard",
+        responsibility: "",
+      },
+    );
+    const complete = completeStub({
+      modules: [
+        {
+          name: "Presentation",
+          kind: "layer",
+          paths: ["src/ui", "src/hooks"],
+          responsibility: "UI components and React hooks.",
+        },
+      ],
+      entities: [
+        {
+          name: "CardFeature",
+          kind: "component",
+          module: "Presentation",
+          responsibility: "Renders card and manages card state.",
+          files: ["src/ui/Card.tsx", "src/hooks/useCard.ts"],
+        },
+      ],
+    });
+    const result = await runArchitectureDesignAgent({ ...baseInput(complete), scan });
+    expect(result.applied).toBe(true);
+    const l0 = result.scan.nodes.find((n) => n.level === "L0" && n.name === "Presentation");
+    expect(l0?.kind).toBe("layer");
+    expect(l0?.metadata.paths).toEqual(["src/ui", "src/hooks"]);
+    const l1 = result.scan.nodes.find((n) => n.level === "L1" && n.name === "CardFeature");
+    expect(l1?.parentId).toBe(l0?.id);
+    expect(l1?.metadata.files).toEqual(["src/ui/Card.tsx", "src/hooks/useCard.ts"]);
+  });
+
+  it("attaches facets with case-insensitive parent names and preserves structural facets", async () => {
+    const scan = scanFixture();
+    scan.nodes.push({
+      id: "struct-facet-route",
+      level: "facet",
+      kind: "method",
+      parentId: "file-router",
+      name: "route",
+      path: "src/router.ts",
+      file: "src/router.ts",
+      symbol: "#route",
+      responsibility: "",
+      intentId: null,
+      status: "active",
+      metadata: { origin: "scan", scanned: true },
+    });
+    const complete = completeStub({
+      modules: [{ name: "src", path: "src", kind: "module", responsibility: "Core module." }],
+      entities: [
+        {
+          name: "BillingService",
+          kind: "service",
+          responsibility: "Charges cards.",
+          files: ["src/billing.ts"],
+        },
+        {
+          name: "Router",
+          kind: "route",
+          responsibility: "Routes requests.",
+          files: ["src/router.ts"],
+        },
+      ],
+      facets: [
+        // Lowercase parent name drift should still mount under BillingService.
+        {
+          parent: "billingservice",
+          name: "charge",
+          kind: "method",
+          file: "src/billing.ts",
+          responsibility: "Issues a charge.",
+        },
+      ],
+    });
+    const result = await runArchitectureDesignAgent({ ...baseInput(complete), scan });
+    expect(result.applied).toBe(true);
+    const billing = result.scan.nodes.find((n) => n.level === "L1" && n.name === "BillingService");
+    const router = result.scan.nodes.find((n) => n.level === "L1" && n.name === "Router");
+    const chargeFacet = result.scan.nodes.find((n) => n.level === "facet" && n.name === "charge");
+    const routeFacet = result.scan.nodes.find((n) => n.level === "facet" && n.name === "route");
+    expect(chargeFacet?.parentId).toBe(billing?.id);
+    expect(routeFacet?.parentId).toBe(router?.id);
+  });
+
+  it("feeds LSP symbols to L0/L1/facets and batches small projects into 3 calls", async () => {
+    const calls: Array<{ system: string; user: string }> = [];
+    const complete = async (system: string, user: string): Promise<Record<string, unknown>> => {
+      calls.push({ system, user });
+      if (/L0 module layer/i.test(system)) {
+        return {
+          modules: [
+            {
+              name: "src",
+              paths: ["src"],
+              kind: "module",
+              responsibility: "Core billing & routing.",
+            },
+          ],
+        };
+      }
+      if (/L1 entity layer/i.test(system)) {
+        return {
+          entities: [
+            {
+              name: "BillingService",
+              kind: "service",
+              module: "src",
+              responsibility: "Charges cards.",
+              files: ["src/billing.ts"],
+            },
+            {
+              name: "Router",
+              kind: "route",
+              module: "src",
+              responsibility: "Routes requests.",
+              files: ["src/router.ts"],
+            },
+          ],
+        };
+      }
+      if (/design facets/i.test(system)) {
+        return {
+          facets: [
+            {
+              parent: "BillingService",
+              name: "charge",
+              kind: "method",
+              file: "src/billing.ts",
+              responsibility: "Charges a card.",
+            },
+            {
+              parent: "Router",
+              name: "route",
+              kind: "method",
+              file: "src/router.ts",
+              responsibility: "Dispatches request.",
+            },
+          ],
+        };
+      }
+      return {};
+    };
+
+    const input = baseInput(complete);
+    input.lspFacts = {
+      servers: [{ id: "ts", server: "typescript-language-server", symbols: 2, diagnostics: 0 }],
+      symbols: [
+        {
+          path: "src/billing.ts",
+          name: "chargeCardLsp",
+          kind: "method",
+          detail: "(amount: number)",
+        },
+        { path: "src/router.ts", name: "handleRouteLsp", kind: "method", detail: "(req)" },
+      ],
+      diagnostics: [],
+      collectedAt: "2026-01-01T00:00:00Z",
+    };
+    const result = await runArchitectureDesignAgent(input);
+    expect(result.applied).toBe(true);
+    expect(result.complete).toBe(true);
+    // Exactly 3 sequential calls: L0 -> L1 (batched) -> Facets (batched).
+    expect(calls).toHaveLength(3);
+    expect(calls[0].user).toContain("chargeCardLsp");
+    expect(calls[1].user).toContain("chargeCardLsp");
+    expect(calls[2].user).toContain("chargeCardLsp");
+  });
 });
