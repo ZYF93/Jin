@@ -411,6 +411,10 @@ export async function runEkoCoder(
 
   const workspace = new StagedWorkspace(input.root);
   const warnings: string[] = [];
+  // Write-tool failures from this run, kept so an empty result can explain
+  // itself (and feed the continuation prompt) instead of surfacing as a
+  // generic "no changes" error.
+  const writeErrors: string[] = [];
   const todos = new TodoList();
   const architecture = architectureSummary(input.snapshot, input.intent);
   const reuse = input.reusePlan
@@ -1025,6 +1029,18 @@ export async function runEkoCoder(
       if (pre.blocked) return toolResult(`Error: ${pre.message}`, true);
       const result = await tool.execute?.(args, undefined as never, undefined as never);
       if (result === undefined) return toolResult("Error: tool produced no result", true);
+      if (
+        (tool.name === "write_file" ||
+          tool.name === "apply_patch" ||
+          tool.name === "delete_file") &&
+        (result as { isError?: unknown }).isError
+      ) {
+        const text = ((result as { content?: Array<{ text?: unknown }> }).content ?? [])
+          .map((part) => (typeof part?.text === "string" ? part.text : ""))
+          .join("\n")
+          .trim();
+        if (text && writeErrors.length < 8) writeErrors.push(`${tool.name}: ${clip(text, 300)}`);
+      }
       const post = await runHooks({
         root: input.root,
         event: "postToolUse",
@@ -1056,107 +1072,151 @@ export async function runEkoCoder(
       return system;
     }
   }
-  const agent = new JinAgent({
-    name: "jin_coder",
-    description:
-      "Implements one approved Jin architecture version by staging complete source files. It never commits and never edits the ledger.",
-    tools,
-    planDescription: "Implementation of an approved architecture diff.",
-  });
-  const taskId = `jin-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  const workflow = module.buildSimpleAgentWorkflow({
-    taskId,
-    name: "Implement approved architecture",
-    agentName: "jin_coder",
-    task: input.task,
-  });
-  const eko = new module.Eko({
-    llms: {
-      default: {
-        ...ekoLlmConfig(input),
-        fetch: withImageFetch(resilientProviderFetch, input.images ?? []),
+  const runOnce = async (taskText: string): Promise<string> => {
+    const agent = new JinAgent({
+      name: "jin_coder",
+      description:
+        "Implements one approved Jin architecture version by staging complete source files. It never commits and never edits the ledger.",
+      tools,
+      planDescription: "Implementation of an approved architecture diff.",
+    });
+    const taskId = `jin-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const workflow = module.buildSimpleAgentWorkflow({
+      taskId,
+      name: "Implement approved architecture",
+      agentName: "jin_coder",
+      task: taskText,
+    });
+    const eko = new module.Eko({
+      llms: {
+        default: {
+          ...ekoLlmConfig(input),
+          fetch: withImageFetch(resilientProviderFetch, input.images ?? []),
+        },
       },
-    },
-    agents: [agent],
-    callback: {
-      async onMessage(message) {
-        if (
-          (message.type === "text" || message.type === "thinking") &&
-          typeof message.text === "string"
-        ) {
-          if (message.type === "thinking") {
-            input.onThinking?.(message.text, Boolean(message.streamDone));
-          } else {
-            input.onText?.(message.text, Boolean(message.streamDone));
+      agents: [agent],
+      callback: {
+        async onMessage(message) {
+          if (
+            (message.type === "text" || message.type === "thinking") &&
+            typeof message.text === "string"
+          ) {
+            if (message.type === "thinking") {
+              input.onThinking?.(message.text, Boolean(message.streamDone));
+            } else {
+              input.onText?.(message.text, Boolean(message.streamDone));
+            }
+          } else if (message.type === "tool_use" && typeof message.toolName === "string") {
+            input.onProgress?.(`Eko: ${message.toolName}`);
+            input.onActivity?.({
+              tool: message.toolName,
+              detail: toolArgsPreview(message.params),
+            });
+          } else if (message.type === "tool_result" && typeof message.toolName === "string") {
+            input.onActivity?.({
+              tool: message.toolName,
+              detail: toolResultPreview(message.toolResult),
+              isError: Boolean((message.toolResult as { isError?: unknown } | undefined)?.isError),
+            });
+          } else if (message.type === "error") {
+            input.onActivity?.({
+              tool: "error",
+              detail: clip(
+                message.error instanceof Error ? message.error.message : String(message.error),
+                220,
+              ),
+              isError: true,
+            });
+          } else if (message.type === "agent_start") {
+            input.onProgress?.("Eko: agent started");
+          } else if (message.type === "finish" && "usage" in message && message.usage) {
+            input.onUsage?.({
+              promptTokens: Number(message.usage.promptTokens ?? 0),
+              completionTokens: Number(message.usage.completionTokens ?? 0),
+            });
           }
-        } else if (message.type === "tool_use" && typeof message.toolName === "string") {
-          input.onProgress?.(`Eko: ${message.toolName}`);
-          input.onActivity?.({
-            tool: message.toolName,
-            detail: toolArgsPreview(message.params),
-          });
-        } else if (message.type === "tool_result" && typeof message.toolName === "string") {
-          input.onActivity?.({
-            tool: message.toolName,
-            detail: toolResultPreview(message.toolResult),
-            isError: Boolean((message.toolResult as { isError?: unknown } | undefined)?.isError),
-          });
-        } else if (message.type === "error") {
-          input.onActivity?.({
-            tool: "error",
-            detail: clip(
-              message.error instanceof Error ? message.error.message : String(message.error),
-              220,
-            ),
-            isError: true,
-          });
-        } else if (message.type === "agent_start") {
-          input.onProgress?.("Eko: agent started");
-        } else if (message.type === "finish" && "usage" in message && message.usage) {
-          input.onUsage?.({
-            promptTokens: Number(message.usage.promptTokens ?? 0),
-            completionTokens: Number(message.usage.completionTokens ?? 0),
-          });
-        }
+        },
       },
-    },
-  });
-
-  try {
-    await eko.initContext(workflow, { datetime: new Date().toISOString() });
-    const onAbort = (): void => {
-      eko.abortTask(taskId, "Implementation cancelled");
-    };
-    input.signal.addEventListener("abort", onAbort, { once: true });
+    });
     try {
-      if (input.signal.aborted) throw new Error("Implementation cancelled");
-      const result = await eko.execute(taskId);
-      if (input.signal.aborted || result.stopReason === "abort") {
-        throw new Error("Implementation cancelled");
-      }
-      if (!result.success) {
-        throw new Error(`Eko failed: ${clip(result.result || "unknown error", 1200)}`);
-      }
-      const edits = workspace.toEdits();
-      if (edits.length === 0) {
-        warnings.push("Eko completed without staging any file changes.");
-      }
-      return {
-        edits,
-        summary:
-          result.result.trim() || `${edits.length} file${edits.length === 1 ? "" : "s"} staged.`,
-        notes: [],
-        warnings,
-        todos: todos.read().startsWith("No todos") ? [] : todos.read().split("\n"),
+      await eko.initContext(workflow, { datetime: new Date().toISOString() });
+      const onAbort = (): void => {
+        eko.abortTask(taskId, "Implementation cancelled");
       };
+      input.signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        if (input.signal.aborted) throw new Error("Implementation cancelled");
+        const result = await eko.execute(taskId);
+        if (input.signal.aborted || result.stopReason === "abort") {
+          throw new Error("Implementation cancelled");
+        }
+        if (!result.success) {
+          throw new Error(`Eko failed: ${clip(result.result || "unknown error", 1200)}`);
+        }
+        return result.result;
+      } finally {
+        input.signal.removeEventListener("abort", onAbort);
+      }
     } finally {
-      input.signal.removeEventListener("abort", onAbort);
+      try {
+        eko.deleteTask(taskId);
+      } catch {
+        // Task cleanup is best effort.
+      }
     }
-  } finally {
-    try {
-      eko.deleteTask(taskId);
-    } catch {
-      // Task cleanup is best effort.
-    }
+  };
+
+  // A run can end "successfully" with nothing staged: the model answers in
+  // plain text instead of calling the staging tools, its write calls keep
+  // failing and it gives up, or the 32-step budget is spent exploring a new
+  // feature before any edit lands (Eko then returns the literal "Unfinished").
+  // Failing the whole implementation at that point wastes the run, so give
+  // the agent one continuation with the failure spelled out. The staged
+  // workspace is shared, so partial progress from the first run is kept.
+  let summary = await runOnce(input.task);
+  const unfinished = summary.trim() === "Unfinished";
+  if (!input.signal.aborted && (unfinished || workspace.toEdits().length === 0)) {
+    warnings.push(
+      unfinished
+        ? "Eko exhausted its step budget before finishing; continuing once with a fresh budget."
+        : "Eko completed without staging any file changes; continuing once with explicit feedback.",
+    );
+    input.onProgress?.("Eko: no staged changes yet, continuing");
+    const feedback = [
+      "CONTINUATION REQUIRED: the previous run ended without completing the implementation.",
+      workspace.toEdits().length === 0
+        ? "No file changes have been staged so far. Describing the change in text does not count; you must stage it with the write_file / apply_patch / delete_file tools."
+        : `Files staged so far: ${workspace
+            .toEdits()
+            .map((edit) => edit.path)
+            .join(
+              ", ",
+            )}. Finish the remaining work; do not redo staged files unless they are wrong.`,
+      writeErrors.length > 0
+        ? `Write attempts that failed in the previous run (fix these instead of repeating them):\n${writeErrors.join("\n")}`
+        : "",
+      summary.trim() && !unfinished
+        ? `Your previous summary was:\n${clip(summary.trim(), 1_000)}`
+        : "",
+      "Do not restart exploration from scratch. Go straight to staging the remaining edits, then run run_checks, then finish with a short summary.",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    summary = await runOnce(`${input.task}\n\n${feedback}`);
   }
+  const edits = workspace.toEdits();
+  if (edits.length === 0) {
+    warnings.push(
+      writeErrors.length > 0
+        ? `Eko staged no file changes. Write attempts failed with:\n${writeErrors.join("\n")}`
+        : "Eko completed without staging any file changes.",
+    );
+  }
+  return {
+    edits,
+    summary: summary.trim() || `${edits.length} file${edits.length === 1 ? "" : "s"} staged.`,
+    notes: [],
+    warnings,
+    todos: todos.read().startsWith("No todos") ? [] : todos.read().split("\n"),
+  };
 }

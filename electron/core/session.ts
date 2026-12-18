@@ -2975,7 +2975,13 @@ Rules:
               },
             });
             if (eko.edits.length === 0) {
-              throw new Error(this.t("session.taskNoStagedChanges", { index: index + 1 }));
+              const detail = [eko.summary.trim(), ...eko.warnings]
+                .filter(Boolean)
+                .join("\n")
+                .slice(0, 1_200);
+              throw new Error(
+                `${this.t("session.taskNoStagedChanges", { index: index + 1 })}${detail ? `\n${detail}` : ""}`,
+              );
             }
             return { worker, eko };
           } finally {

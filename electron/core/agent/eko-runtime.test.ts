@@ -307,6 +307,165 @@ describe("runEkoCoder callbacks", () => {
   });
 });
 
+describe("runEkoCoder empty-run continuation", () => {
+  function coderInput(root: string) {
+    return {
+      root,
+      provider: {
+        kind: "openai-compatible" as const,
+        baseUrl: "http://127.0.0.1:8787/v1",
+        model: "mock-model",
+        apiKey: null,
+      },
+      system: "",
+      task: "Add a reset feature in a new file.",
+      temperature: 0,
+      maxTokens: 100,
+      signal: new AbortController().signal,
+      snapshot: emptySnapshot(),
+      intent: {
+        id: "intent",
+        versionId: "version",
+        title: "Add reset",
+        goal: "Let the counter reset.",
+        tasks: [],
+        nodeIntents: [],
+        author: { id: "actor", kind: "user" as const, name: "Tester", email: "" },
+        createdAt: new Date().toISOString(),
+      },
+      ops: [],
+      reusePlan: null,
+      searchCode: () => [],
+    };
+  }
+
+  it("continues once when the first run stages nothing, then returns the staged edits", async () => {
+    const root = fixture();
+    const tasks: string[] = [];
+    let tools: Array<{
+      name: string;
+      execute: (a: Record<string, unknown>) => Promise<unknown>;
+    }> = [];
+    let runs = 0;
+    const fakeModule = {
+      config: {},
+      Agent: class {
+        constructor(options: { tools: typeof tools }) {
+          tools = options.tools;
+        }
+      },
+      buildSimpleAgentWorkflow: (input: { taskId: string; task: string }) => {
+        tasks.push(input.task);
+        return { taskId: input.taskId };
+      },
+      Eko: class {
+        async initContext(): Promise<void> {}
+        async execute(): Promise<{ success: boolean; stopReason: string; result: string }> {
+          runs += 1;
+          if (runs === 1) {
+            // Model narrates instead of calling staging tools (or burns its
+            // step budget exploring): success, but nothing staged.
+            return { success: true, stopReason: "complete", result: "I will add reset.ts." };
+          }
+          const write = tools.find((tool) => tool.name === "write_file");
+          await write?.execute({
+            path: "src/reset.ts",
+            content: "export const reset = () => 0;\n",
+          });
+          return { success: true, stopReason: "complete", result: "Added src/reset.ts." };
+        }
+        abortTask(): void {}
+        deleteTask(): void {}
+      },
+    };
+    const result = await runEkoCoder(coderInput(root), {
+      load: async () => fakeModule as unknown as EkoModule,
+    });
+    expect(runs).toBe(2);
+    expect(tasks[1]).toContain("CONTINUATION REQUIRED");
+    expect(tasks[1]).toContain("No file changes have been staged");
+    expect(result.edits).toEqual([
+      { path: "src/reset.ts", content: "export const reset = () => 0;\n" },
+    ]);
+    expect(result.summary).toBe("Added src/reset.ts.");
+  });
+
+  it("feeds failed write attempts into the continuation and the final warning", async () => {
+    const root = fixture();
+    const tasks: string[] = [];
+    let tools: Array<{
+      name: string;
+      execute: (a: Record<string, unknown>) => Promise<unknown>;
+    }> = [];
+    const fakeModule = {
+      config: {},
+      Agent: class {
+        constructor(options: { tools: typeof tools }) {
+          tools = options.tools;
+        }
+      },
+      buildSimpleAgentWorkflow: (input: { taskId: string; task: string }) => {
+        tasks.push(input.task);
+        return { taskId: input.taskId };
+      },
+      Eko: class {
+        async initContext(): Promise<void> {}
+        async execute(): Promise<{ success: boolean; stopReason: string; result: string }> {
+          const patch = tools.find((tool) => tool.name === "apply_patch");
+          await patch?.execute({
+            patch: "--- a/src/missing.ts\n+++ b/src/missing.ts\n@@ -1 +1 @@\n-old\n+new\n",
+          });
+          return { success: true, stopReason: "complete", result: "Done." };
+        }
+        abortTask(): void {}
+        deleteTask(): void {}
+      },
+    };
+    const result = await runEkoCoder(coderInput(root), {
+      load: async () => fakeModule as unknown as EkoModule,
+    });
+    expect(tasks).toHaveLength(2);
+    expect(tasks[1]).toContain("Write attempts that failed");
+    expect(tasks[1]).toContain("src/missing.ts");
+    expect(result.edits).toEqual([]);
+    expect(result.warnings.join("\n")).toContain("src/missing.ts");
+  });
+
+  it("does not continue when the first run already staged edits", async () => {
+    const root = fixture();
+    let tools: Array<{
+      name: string;
+      execute: (a: Record<string, unknown>) => Promise<unknown>;
+    }> = [];
+    let runs = 0;
+    const fakeModule = {
+      config: {},
+      Agent: class {
+        constructor(options: { tools: typeof tools }) {
+          tools = options.tools;
+        }
+      },
+      buildSimpleAgentWorkflow: (input: { taskId: string }) => ({ taskId: input.taskId }),
+      Eko: class {
+        async initContext(): Promise<void> {}
+        async execute(): Promise<{ success: boolean; stopReason: string; result: string }> {
+          runs += 1;
+          const write = tools.find((tool) => tool.name === "write_file");
+          await write?.execute({ path: "src/counter.ts", content: "export const count = 1;\n" });
+          return { success: true, stopReason: "complete", result: "Updated counter." };
+        }
+        abortTask(): void {}
+        deleteTask(): void {}
+      },
+    };
+    const result = await runEkoCoder(coderInput(root), {
+      load: async () => fakeModule as unknown as EkoModule,
+    });
+    expect(runs).toBe(1);
+    expect(result.edits).toHaveLength(1);
+  });
+});
+
 describe("lsp tool callbacks", () => {
   it("exposes lsp_symbols and lsp_diagnostics wired to the provided callbacks", async () => {
     const root = fixture();
