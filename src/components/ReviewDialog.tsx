@@ -862,10 +862,11 @@ export function ReviewDialog() {
                 {busy === t("busy.replanning") ? <Spinner size={13} /> : <RefreshCw size={14} />}
                 {t("review.replan")}
               </button>
-            ) : !proposal.architectureOnly ? (
+            ) : (
               // Request-changes channel: the note field doubles as the
               // feedback input; the plan is revised incrementally and the
               // original stays in review until a revision lands.
+              // Architecture-only proposals revise the same way.
               <button
                 className="btn h-9 px-4"
                 disabled={Boolean(busy) || !note.trim()}
@@ -875,7 +876,7 @@ export function ReviewDialog() {
                 {busy === t("busy.revising") ? <Spinner size={13} /> : <Pencil size={14} />}
                 {t("review.requestChanges")}
               </button>
-            ) : null}
+            )}
             <button
               className="btn btn-primary h-9 px-4"
               disabled={!canApprove || Boolean(busy)}

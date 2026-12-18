@@ -1363,8 +1363,6 @@ const en = {
   "error.proposalNotStale": "Only a stale proposal can be re-planned this way.",
   "error.proposalNotRevisable": "Only a proposal in review can be revised this way.",
   "error.revisionFeedbackRequired": "Write the requested changes first, then request a revision.",
-  "error.revisionArchitectureOnly":
-    "Architecture-only proposals cannot be revised by feedback; approve, reject, or rescan instead.",
   "error.staleProposal": "The proposal is stale: {conflicts}",
   "error.intentTargetMissing": "Intent target missing",
   "error.targetChanged": "The target snapshot changed since review; rescan before approving.",
@@ -2766,7 +2764,6 @@ const zh: Record<MessageKey, string> = {
   "error.proposalNotStale": "只有已过期的提案才能这样重新规划。",
   "error.proposalNotRevisable": "只有审阅中的提案才能这样请求修改。",
   "error.revisionFeedbackRequired": "请先写明修改意见，再请求修订。",
-  "error.revisionArchitectureOnly": "仅架构提案不能按意见修订；请批准、拒绝或重新扫描。",
   "error.staleProposal": "提案已过期：{conflicts}",
   "error.intentTargetMissing": "找不到意图目标",
   "error.targetChanged": "审阅后目标快照发生变化；批准前请重新扫描。",

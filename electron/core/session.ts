@@ -2272,6 +2272,30 @@ export class ProjectSession {
           this.emitState();
           return this.getState();
         }
+        const intent = this.makeIntent(plan, versionId, normalized.nodeIntents);
+        const touches = this.touchesForIntent(normalized.nodeIntents, normalized.ops, intent);
+        // Revising an architecture-only proposal (scan sync/import, merge
+        // intent, semantic refinement): a revised plan whose tasks carry
+        // no files stays architecture-only — approving it applies the WAL
+        // bundle and runs no code, and the empty-scope/acceptance blockers
+        // stay exempt, exactly like the original. A revision that does
+        // authorize files becomes an ordinary implementation proposal and
+        // the blockers apply in full.
+        const previousArchitectureOnly = Boolean(
+          options.replanOf &&
+          (options.replanOf.architectureOnly || options.replanOf.intent.mode === "architecture"),
+        );
+        const stayArchitectureOnly =
+          previousArchitectureOnly &&
+          intent.tasks.every((task) => !(task.files ?? []).some((file) => file.trim()));
+        if (stayArchitectureOnly) {
+          intent.mode = "architecture";
+          // A revised merge intent still resolves the same conflicted
+          // versions; the planner schema cannot express that, so carry it.
+          if (options.replanOf?.intent.resolves?.length) {
+            intent.resolves = [...options.replanOf.intent.resolves];
+          }
+        }
         if (options.replanOf && this.proposal === options.replanOf) {
           // The fresh plan exists; only now retire the previous proposal
           // in the WAL (rejected/superseded) BEFORE basing the new one on
@@ -2298,10 +2322,17 @@ export class ProjectSession {
             );
           }
         }
-        const intent = this.makeIntent(plan, versionId, normalized.nodeIntents);
-        const touches = this.touchesForIntent(normalized.nodeIntents, normalized.ops, intent);
         const proposal = this.makeProposal(intent, normalized.ops, touches, reusePlan);
-        proposal.warnings = normalized.warnings;
+        if (stayArchitectureOnly) proposal.architectureOnly = true;
+        proposal.warnings = stayArchitectureOnly
+          ? normalized.warnings.filter(
+              (warning) =>
+                !planApprovalBlockers(
+                  { scopeEmpty: true, acceptanceEmpty: true },
+                  this.deps.settings.get().language,
+                ).includes(warning),
+            )
+          : normalized.warnings;
         if (options.replanOf) {
           const previous = options.replanOf;
           proposal.revisionDiff = diffProposalRevision(
@@ -2336,7 +2367,7 @@ export class ProjectSession {
         // awaiting injection; the proposal message below persists the clear.
         this.pendingPlanFeedback = "";
         this.finishStream();
-        const notes = [...normalized.warnings];
+        const notes = [...(proposal.warnings ?? normalized.warnings)];
         const reuseText =
           reusePlan.candidates.length > 0
             ? this.t("session.reuseFound", {
@@ -2445,8 +2476,11 @@ export class ProjectSession {
    * retired in the WAL as rejected/superseded. Failure, Stop, or a
    * chat-only degradation keeps the original reviewable — same semantics
    * as the stale re-plan. A stale proposal may also be revised this way
-   * (the stale reason rides along); architecture-only proposals have no
-   * planner plan to revise and are refused.
+   * (the stale reason rides along). Architecture-only proposals (scan
+   * sync/import, merge intent, semantic refinement) revise the same way:
+   * their ops ride into the planner prompt as architecture facts to
+   * preserve, and a revision whose tasks carry no files stays
+   * architecture-only (see sendMessageInternal).
    */
   async requestProposalChanges(id: string, feedback = ""): Promise<AppState> {
     // Mutual exclusion first: while an implementation (or any operation)
@@ -2462,9 +2496,6 @@ export class ProjectSession {
     }
     const requested = feedback.trim();
     if (!requested) throw new Error(this.t("error.revisionFeedbackRequired"));
-    if (proposal.architectureOnly || proposal.intent.mode === "architecture") {
-      throw new Error(this.t("error.revisionArchitectureOnly"));
-    }
     const drifted =
       proposal.staleReason === "code"
         ? this.proposalCodeDrift(true)
@@ -2478,6 +2509,9 @@ export class ProjectSession {
       driftedPaths: drifted,
       feedback: requested,
       originalRequest: proposal.originalRequest,
+      architectureOnly: Boolean(
+        proposal.architectureOnly || proposal.intent.mode === "architecture",
+      ),
     });
     return this.sendMessageInternal(proposal.originalRequest ?? proposal.intent.goal, [], {
       displayText: this.t("session.revisionDisplay", {

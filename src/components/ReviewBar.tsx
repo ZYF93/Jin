@@ -94,9 +94,10 @@ export function ReviewBar() {
             <RefreshCw size={12} />
             {t("reviewbar.replan")}
           </button>
-        ) : !proposal.architectureOnly ? (
+        ) : (
           // Entry point only: the feedback input lives in the review
           // dialog (and the composer draft can be sent as feedback too).
+          // Architecture-only proposals revise the same way.
           <button
             className="btn h-8 px-3 text-[11.5px]"
             disabled={Boolean(busy)}
@@ -106,7 +107,7 @@ export function ReviewBar() {
             <Pencil size={12} />
             {t("reviewbar.requestChanges")}
           </button>
-        ) : null}
+        )}
         <button
           className={`${stale ? "btn" : "btn btn-primary"} h-8 px-3 text-[11.5px]`}
           onClick={() => setReviewOpen(true)}

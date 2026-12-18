@@ -212,6 +212,12 @@ export function buildReplanContext(input: ReplanContextInput): string {
 export interface RevisionContextInput extends ReplanContextInput {
   /** The user's requested changes (review feedback), verbatim. */
   feedback: string;
+  /**
+   * The previous proposal is architecture-only (scan sync/import, merge
+   * intent, semantic refinement): its ops are architecture facts, not a
+   * planner-authored implementation plan.
+   */
+  architectureOnly?: boolean;
 }
 
 /**
@@ -225,6 +231,9 @@ export interface RevisionContextInput extends ReplanContextInput {
 export function buildRevisionContext(input: RevisionContextInput): string {
   return contextSections(input, [
     "The user reviewed the plan below and requested changes instead of approving or rejecting it. Produce a revised plan: apply the requested changes, and keep every part the feedback does not mention as unchanged as possible (same tasks, files, acceptance criteria, ops and touches unless the feedback requires touching them). Do not restart from a blank slate and do not silently drop parts of the plan the user did not object to.",
+    input.architectureOnly
+      ? "The previous proposal is architecture-only (a scan sync/import, merge intent, or semantic refinement): its ops record architecture facts, not code to write. Preserve every op and node intent the feedback does not mention — dropping one silently loses that part of the sync. Keep the revised plan architecture-only (ops and node intents, tasks without files) unless the feedback explicitly asks for code changes."
+      : "",
     input.staleReason ? staleReasonLine(input) : "",
     `Requested changes (user feedback — this overrides the previous plan wherever they conflict):\n${input.feedback.trim()}`,
   ]);

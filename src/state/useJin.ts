@@ -731,7 +731,7 @@ export const useJin = create<JinStore>((set, get) => {
     requestProposalChanges: async (feedback) => {
       const proposal = get().app?.proposal;
       const requested = feedback.trim();
-      if (!proposal || !isReviewing(proposal) || proposal.architectureOnly || !requested) {
+      if (!proposal || !isReviewing(proposal) || !requested) {
         notify("info", t("toast.noProposalReject"));
         return false;
       }

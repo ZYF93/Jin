@@ -664,11 +664,7 @@ export function ChatComposer({
             }
           }}
         />
-        {reviewing &&
-        text.trim() &&
-        app?.proposal &&
-        app.proposal.status === "in_review" &&
-        !app.proposal.architectureOnly ? (
+        {reviewing && text.trim() && app?.proposal && app.proposal.status === "in_review" ? (
           // The review-time draft doubles as requested-changes feedback:
           // one click revises the pending plan incrementally instead of
           // the draft waiting for a reject-and-redescribe round. The draft

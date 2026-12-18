@@ -99,6 +99,8 @@ interface SessionInternals {
     driftedPaths?: string[];
     codeBaseline?: Record<string, string | null>;
     architectureOnly?: boolean;
+    intent?: { mode?: string; resolves?: string[] };
+    warnings?: string[];
   } | null;
   pendingPlanFeedback: string;
   retainedImplementations: Map<string, unknown>;
@@ -858,7 +860,7 @@ describe("compaction + proposal persistence (mid-change 15/16)", () => {
     expect(thirdHistory).not.toContain("Rejection reason (user feedback");
   });
 
-  it("request changes is refused while implementing, without feedback, or architecture-only", async () => {
+  it("request changes is refused while implementing or without feedback", async () => {
     const { session, proposalId } = await sessionWithProposal();
     const inner = internals(session);
 
@@ -877,12 +879,165 @@ describe("compaction + proposal persistence (mid-change 15/16)", () => {
     await expect(session.requestProposalChanges("nope", "change it")).rejects.toThrow(
       /No matching proposal/,
     );
-
-    if (inner.proposal) inner.proposal.architectureOnly = true;
-    await expect(session.requestProposalChanges(proposalId, "change it")).rejects.toThrow(
-      /Architecture-only proposals cannot be revised/,
-    );
     expect(inner.proposal?.id).toBe(proposalId);
+    expect(inner.proposal?.status).toBe("in_review");
+  });
+
+  it("request changes revises an architecture-only proposal and stays architecture-only", async () => {
+    const { session, proposalId } = await sessionWithProposal();
+    const inner = internals(session);
+    // Simulate a scan-sync proposal: architecture-only, mode architecture,
+    // carrying merge-style resolves to prove they survive the revision.
+    if (inner.proposal) {
+      inner.proposal.architectureOnly = true;
+      inner.proposal.intent!.mode = "architecture";
+      inner.proposal.intent!.resolves = ["01ARZ3NDEKTSV4RRFFQ69G5FAV"];
+    }
+    const captured: Array<{ history: Array<{ content: string }> }> = [];
+    plannerMock.plan.mockReset();
+    plannerMock.plan.mockImplementation(
+      async (
+        _config: unknown,
+        _request: string,
+        context: { history: Array<{ content: string }> },
+      ) => {
+        captured.push({ history: context.history });
+        return {
+          kind: "plan",
+          title: "Sync architecture revised",
+          goal: "Sync architecture revised goal",
+          // No files: the revision stays architecture-only.
+          tasks: [
+            { title: "Sync modules", acceptance: ["architecture matches feedback"], files: [] },
+          ],
+          nodeIntents: [],
+          ops: [
+            {
+              op: "node.add",
+              node: {
+                level: "L0",
+                kind: "module",
+                parentId: null,
+                name: "SyncedModule",
+                path: "src",
+                file: "src/a.ts",
+                symbol: "",
+                responsibility: "synced module",
+              },
+            },
+          ],
+          reuseQuery: "",
+          assistantMessage: "Plan: Sync architecture revised",
+        };
+      },
+    );
+
+    const feedback = "group the synced modules under one domain";
+    const state = await session.requestProposalChanges(proposalId, feedback);
+
+    // Fresh proposal replaces the original, still architecture-only, with
+    // the revision diff legible and no blocking scope/acceptance warnings.
+    expect(state.proposal?.status).toBe("in_review");
+    expect(state.proposal?.id).not.toBe(proposalId);
+    expect(state.proposal?.architectureOnly).toBe(true);
+    expect(state.proposal?.intent.mode).toBe("architecture");
+    expect(state.proposal?.intent.resolves).toEqual(["01ARZ3NDEKTSV4RRFFQ69G5FAV"]);
+    expect(state.proposal?.revisionDiff?.feedback).toBe(feedback);
+    expect((state.proposal?.warnings ?? []).some((warning) => warning.includes("[Blocking]"))).toBe(
+      false,
+    );
+    // The planner was told the previous ops are architecture facts to
+    // preserve, not a code plan to regenerate.
+    const historyText = (captured[0]?.history ?? []).map((message) => message.content).join("\n");
+    expect(historyText).toContain("architecture-only");
+    expect(historyText).toContain("Preserve every op");
+    expect(historyText).toContain(feedback);
+    // Original retired in the WAL only once the revision existed.
+    expect(inner.snapshot.versions[proposalId]?.status).toBe("rejected");
+    // Approving the revised architecture-only proposal applies the WAL
+    // bundle without implementation and without the empty-scope blocker.
+    const approved = await session.approveProposal(state.proposal?.id as string);
+    expect(approved.proposal?.status).toBe("approved");
+    expect(
+      approved.messages.some((message) =>
+        message.content.includes("no code implementation is needed"),
+      ),
+    ).toBe(true);
+  });
+
+  it("a failed architecture-only revision keeps the original proposal", async () => {
+    const { session, proposalId } = await sessionWithProposal();
+    const inner = internals(session);
+    if (inner.proposal) {
+      inner.proposal.architectureOnly = true;
+      inner.proposal.intent!.mode = "architecture";
+    }
+    plannerMock.plan.mockReset();
+    plannerMock.plan.mockResolvedValue({
+      kind: "chat",
+      title: "hmm",
+      goal: "",
+      tasks: [],
+      nodeIntents: [],
+      ops: [],
+      reuseQuery: "",
+      assistantMessage: "which modules should merge?",
+    });
+
+    const state = await session.requestProposalChanges(proposalId, "merge the small modules");
+
+    expect(state.proposal?.id).toBe(proposalId);
+    expect(state.proposal?.status).toBe("in_review");
+    expect(state.proposal?.architectureOnly).toBe(true);
+    expect(inner.snapshot.versions[proposalId]?.status).not.toBe("rejected");
+  });
+
+  it("revising architecture-only into a code plan re-enables the approval blockers", async () => {
+    const { session, proposalId } = await sessionWithProposal();
+    const inner = internals(session);
+    if (inner.proposal) {
+      inner.proposal.architectureOnly = true;
+      inner.proposal.intent!.mode = "architecture";
+    }
+    plannerMock.plan.mockReset();
+    plannerMock.plan.mockResolvedValue({
+      kind: "plan",
+      title: "Now also change code",
+      goal: "Now also change code goal",
+      // Files authorized but no acceptance: an ordinary code proposal,
+      // so the deterministic-dead-loop blocker must apply in full.
+      tasks: [{ title: "Edit a", acceptance: [], files: ["src/a.ts"] }],
+      nodeIntents: [],
+      ops: [
+        {
+          op: "node.add",
+          node: {
+            level: "L0",
+            kind: "module",
+            parentId: null,
+            name: "CodeModule",
+            path: "src",
+            file: "src/a.ts",
+            symbol: "",
+            responsibility: "code module",
+          },
+        },
+      ],
+      reuseQuery: "",
+      assistantMessage: "Plan: Now also change code",
+    });
+
+    const state = await session.requestProposalChanges(proposalId, "also fix the code in src/a.ts");
+
+    expect(state.proposal?.id).not.toBe(proposalId);
+    expect(state.proposal?.architectureOnly).toBe(false);
+    expect(state.proposal?.intent.mode).toBe("code");
+    expect((state.proposal?.warnings ?? []).some((warning) => warning.includes("[Blocking]"))).toBe(
+      true,
+    );
+    await expect(session.approveProposal(state.proposal?.id as string)).rejects.toThrow(
+      /\[Blocking\]/,
+    );
     expect(inner.proposal?.status).toBe("in_review");
   });
 

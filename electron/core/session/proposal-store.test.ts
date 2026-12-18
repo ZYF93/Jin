@@ -208,6 +208,23 @@ describe("buildRevisionContext / buildRejectedContext (mid-change 13)", () => {
     expect(context).toContain("add a reset button please");
   });
 
+  it("architecture-only revision context tells the planner to preserve the sync ops", () => {
+    const context = buildRevisionContext({
+      intent,
+      ops: [],
+      touches: [],
+      feedback: "group the synced modules under one domain",
+      architectureOnly: true,
+    });
+    expect(context).toContain("architecture-only");
+    expect(context).toContain("Preserve every op");
+    expect(context).toContain("tasks without files");
+    expect(context).toContain("group the synced modules under one domain");
+    // Ordinary revisions do not carry the architecture-only instruction.
+    const ordinary = buildRevisionContext({ intent, ops: [], touches: [], feedback: "x" });
+    expect(ordinary).not.toContain("Preserve every op");
+  });
+
   it("rejected context carries the reason and forbids regenerating the same plan", () => {
     const context = buildRejectedContext({
       intent,
