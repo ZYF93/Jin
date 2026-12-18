@@ -210,7 +210,8 @@ const en = {
   "chat.emptyTitle": "Architecture is the interface",
   "chat.emptyDetail":
     "Ask for a change. Jin proposes Intent and architecture first; approval unlocks code.",
-  "chat.reviewPrompt": "Approve or reject {ordinal} before starting another turn.",
+  "chat.reviewPrompt":
+    "Approve, request changes to, or reject {ordinal} before starting another turn. A draft below can be sent as requested changes.",
   "chat.providerRequiredShort": "no provider",
   "chat.providerRequired":
     "No AI provider is configured yet. Add one in Settings to chat, plan, or implement.",
@@ -230,13 +231,21 @@ const en = {
   "chat.modelsList": "Choose from remote models",
   "chat.modelsRefresh": "Refresh remote models",
   "chat.modelsFound": "{count} remote models available",
-  "chat.placeholder.review": "Resolve the current architecture review first…",
+  "chat.placeholder.review":
+    "Draft requested changes or your next message — sending unlocks after the review…",
+  "chat.requestChangesWithDraft": "Request changes with this draft",
   "chat.placeholder.working": "Jin is working — press Enter to queue the next message…",
   "chat.placeholder.project": "Describe an Intent, change, or refactor…",
   "chat.placeholder.none": "Open a project first…",
   "chat.queued":
-    "1 turn queued — sends when the current turn settles, or right after Stop.|{count} turns queued — sends when the current turn settles, or right after Stop.",
-  "chat.queued.note": "Auto-send once the current turn settles (or right after Stop).",
+    "1 turn queued — sends when the current turn settles.|{count} turns queued — sends when the current turn settles.",
+  "chat.queued.note": "Auto-send once the current turn settles. Stop holds the queue instead.",
+  "chat.queueHeldNote":
+    "Held after Stop — queued turns will not auto-send. Resume or clear them when ready.",
+  "chat.resumeQueue": "Send queued turns",
+  "chat.cancelling": "Cancelling…",
+  "toast.queueHeldAfterStop":
+    "{count} queued turn held — it will not auto-send after Stop. Resume it from the queue when ready.|{count} queued turns held — they will not auto-send after Stop. Resume them from the queue when ready.",
   "chat.clearQueue": "Clear queued turns",
   "chat.queueMoveUp": "Send earlier",
   "chat.queueMoveDown": "Send later",
@@ -261,12 +270,14 @@ const en = {
   "chat.context": "Context",
   "chat.contextUsage": "{used} / {limit} tokens · {percent}%",
   "chat.contextCompact": "compact at {ratio}% ({tokens})",
+  "chat.contextCompacted": "compacted ×{count}",
+  "chat.contextTruncated": "context truncated",
   "chat.contextWindow": "Max context window",
   "chat.contextWindowHint":
     "Tokens the model can accept. Used by the composer meter and planner budget.",
   "chat.compactionRatio": "Compaction ratio",
   "chat.compactionHint":
-    "At this share of the window, Jin compresses architecture context before planning.",
+    "Share of the window Jin may fill; conversation compaction triggers at 45% of this budget (architecture context takes the rest), as shown on the usage bar.",
   "chat.composerConfig": "Model & context",
   "chat.composerConfigDetail":
     "These values are saved to app settings and applied to the next provider call.",
@@ -283,6 +294,10 @@ const en = {
   "chat.retryingImplementation": "Retrying implementation…",
   "chat.retryHint":
     "The implementation did not complete. Retry it — the approved architecture is unchanged.",
+  "chat.reacceptImplementation": "Re-run acceptance only",
+  "chat.reacceptingImplementation": "Re-running acceptance…",
+  "chat.reacceptHint":
+    "The acceptance call itself failed, so the staged edits were kept. Re-run acceptance against them without re-implementing, or retry the implementation with the failure evidence.",
   "chat.continuePendingImplementation": "Continue implementation",
   "chat.keepTurn": "The architecture, code, and verification stay in one turn.",
   "chat.reviewDiff": "Open Review Gate",
@@ -300,6 +315,21 @@ const en = {
   "chat.removeAttachment": "Remove attachment",
   "session.compacted":
     "Conversation compacted: {turns} older turns summarized to fit the context window ({before} → {after} tokens).",
+  "session.compacting":
+    "Compacting conversation… (Stop cancels; nothing is deleted until it finishes)",
+  "session.compactionCancelled":
+    "Compaction cancelled — no messages were deleted and the turn did not run. Send again when ready.",
+  "session.replanDisplay":
+    "Re-plan the stale proposal “{title}” with its original plan as context.",
+  "session.replanSupersededNote": "Superseded by one-click re-plan of the stale proposal.",
+  "session.replanFailed":
+    "Re-planning did not produce a new proposal, so the stale proposal was kept for review. {message}",
+  "session.revisionDisplay": "Request changes to the proposal \u201c{title}\u201d: {feedback}",
+  "session.revisionSupersededNote": "Superseded by a revised proposal after requested changes:",
+  "session.revisionSupersededChat":
+    "The previous proposal \u201c{title}\u201d was superseded by the revised proposal below (recorded rejected/superseded in the WAL).",
+  "session.revisionFailed":
+    "The revision did not produce a new proposal, so the original proposal was kept for review. {message}",
   "session.checkpointRestored":
     "Restored {files} file(s) from the pre-implementation checkpoint {hash}. HEAD was not moved — review the working tree and commit or discard.",
   "error.noCheckpoint":
@@ -312,6 +342,13 @@ const en = {
   "chat.messageRecalled": "Message recalled",
   "chat.nothingToRestore":
     "No checkpoint to restore for this message; it has been recalled instead.",
+  "chat.retryTurn": "Retry this turn",
+  "chat.retryingTurn": "Retrying…",
+  "chat.undoConfirm":
+    "Withdraw this message? It and every later message are truncated from history, and the working tree rolls back to before this turn. This cannot be undone.",
+  "chat.undoConfirmAction": "Withdraw",
+  "chat.undoBlockedReview": "Cannot withdraw while a review is pending",
+  "chat.undoBlockedWorking": "Cannot withdraw while the agent is working",
 
   "reviewbar.oneApproval": "One approval required",
   "reviewbar.pendingText":
@@ -319,14 +356,26 @@ const en = {
   "reviewbar.staleTitle": "Architecture changed during review",
   "reviewbar.risks": "{count} risk|{count} risks",
   "reviewbar.reuse": "{count} reuse candidate|{count} reuse candidates",
-  "reviewbar.staleNote": "Reject this version, then rescan to continue.",
+  "reviewbar.staleNote": "Re-plan with the original plan as context, or reject to start over.",
+  "reviewbar.staleCodeTitle": "Code changed during review",
+  "reviewbar.replan": "Re-plan",
+  "reviewbar.requestChanges": "Request changes",
 
   "review.title": "Architecture review",
   "review.subtitle": "Intent, graph diff, and risks. Never a code diff.",
   "review.pending": "{ordinal} pending approval",
   "review.staleBannerStrong": "This review is stale.",
   "review.staleBanner":
-    "The approved architecture changed while you were reviewing. Reject it and create a fresh turn; never approve against an old target.",
+    "The approved architecture changed while you were reviewing. Re-plan with the original plan as context, or reject and create a fresh turn; never approve against an old target.",
+  "review.staleCodeBanner":
+    "Source code in this plan's scope changed while you were reviewing ({paths}). Approving would silently implement against the new code. Re-plan with the original plan as context, or reject.",
+  "review.replan": "Re-plan with context",
+  "review.replanHint":
+    "Draft a fresh proposal from the original plan structure against the current base",
+  "review.requestChanges": "Request changes",
+  "review.requestChangesHint":
+    "Revise this plan incrementally from your feedback — unmentioned parts stay as they are. Write the feedback in the note field first.",
+  "review.feedbackPlaceholder": "Review note, or feedback for requested changes…",
   "review.stale": "stale",
   "review.inReview": "in review",
   "review.tasks": "Tasks",
@@ -366,7 +415,7 @@ const en = {
   "review.notePlaceholder": "Optional review note…",
   "review.approveArchitecture": "Approve architecture",
   "review.approveImplement": "Approve & implement",
-  "review.staleApproveHint": "Reject this stale review, then rescan",
+  "review.staleApproveHint": "This plan is stale — re-plan with context or reject it",
   "review.approveArchitectureHint": "Approve the Intent and architecture diff. No code will run.",
   "review.approveHint": "Approve the Intent and architecture diff",
   "review.added": "added",
@@ -383,9 +432,38 @@ const en = {
   "review.nodeField.after": "now: {value}",
   "review.collapse": "Collapse",
   "review.expand": "Expand",
-  "review.moreChanges": "… {count} more change(s) in the graph view →",
+  "review.moreChanges": "… {count} more change(s) hidden",
   "review.expandToView": "{count} change(s) — expand to view field-level diff",
   "review.moreFields": "+{count} more fields",
+  "review.revisionTitle": "What changed vs the previous proposal",
+  "review.revisionFeedback": "Your requested changes: {feedback}",
+  "review.revisionEmpty":
+    "Nothing visible moved: tasks, authorized files, graph ops, and node intents are identical to the previous proposal.",
+  "review.revisionTitleGoal": "Title/goal wording changed",
+  "review.revisionTaskAdded": "+ task: {title}",
+  "review.revisionTaskRemoved": "\u2212 task: {title}",
+  "review.revisionTaskChanged": "~ task: {title} ({changes})",
+  "review.revisionChangeFiles": "files",
+  "review.revisionChangeAcceptance": "acceptance",
+  "review.revisionTasksUnchanged": "{count} task(s) unchanged",
+  "review.revisionFilesAdded": "+ authorized files: {paths}",
+  "review.revisionFilesRemoved": "\u2212 authorized files: {paths}",
+  "review.revisionOpsAdded": "+ graph ops: {ops}",
+  "review.revisionOpsRemoved": "\u2212 graph ops: {ops}",
+  "review.revisionNodeIntents":
+    "node intents changed: {changed}; added: {added}; removed: {removed}",
+  "review.warningsTitle": "Plan warnings ({count})",
+  "review.warningsHint":
+    "Parts of the generated plan were dropped or adjusted before review. Check them before approving — you are approving the trimmed plan.",
+  "review.planIncomplete": "This plan is incomplete and cannot be approved yet:",
+  "review.planNoTasks": "The plan has no tasks.",
+  "review.taskMissingFiles": "No authorized files — implementation would have no writable scope.",
+  "review.taskMissingAcceptance": "No acceptance criteria — verification cannot pass.",
+  "review.approveBlocked": "Plan incomplete",
+  "review.approveBlockedHint":
+    "Reject this plan and describe the change again — a task is missing authorized files or acceptance criteria.",
+  "review.staleApprove": "Plan expired",
+  "review.expandAll": "Show all {count} changes",
 
   "file.explorer": "Explorer",
   "file.readOnly": "read-only",
@@ -925,6 +1003,8 @@ const en = {
   "toast.noProposalReject": "There is no proposal to reject.",
   "toast.notRejectable": "This proposal is no longer rejectable.",
   "toast.rejected": "Proposal rejected. It remains in the audit history.",
+  "toast.revised": "Revised proposal ready for review; the previous one was superseded.",
+  "toast.revisionKept": "No revised proposal was produced; the original is still in review.",
   "toast.settingsSaved": "Settings saved.",
   "toast.cancellationRequested": "Cancellation requested.",
   "toast.checkpointRestored": "Restored the working tree to the pre-implementation checkpoint.",
@@ -943,7 +1023,10 @@ const en = {
   "busy.thinking": "Thinking…",
   "busy.approving": "Applying approval…",
   "busy.rejecting": "Rejecting proposal…",
+  "busy.replanning": "Re-planning stale proposal…",
+  "busy.revising": "Revising proposal from your feedback…",
   "busy.startingImplementation": "Starting implementation…",
+  "busy.reaccepting": "Re-running acceptance…",
   "busy.restoring": "Restoring checkpoint…",
   "git.title": "Git",
   "git.changes": "Changes",
@@ -1028,6 +1111,74 @@ const en = {
   "scan.indexRebuild": "SQLite index could not be rebuilt: {message}",
   "scan.manifestWrite": "Scan manifest could not be written: {message}",
   "scan.lspCacheWrite": "LSP cache could not be written: {message}",
+  "wait.elapsed": "Elapsed {time}",
+  "wait.cancellable": "Stop cancels this step",
+  "wait.scanFiles": "Scanning source files…",
+  "wait.scanLsp": "Collecting language-server facts…",
+  "wait.designL0": "Designing L0 modules…",
+  "wait.designL1": "Designing L1 entities (batch {current}/{total})…",
+  "wait.designFacets": "Designing facets (batch {current}/{total})…",
+  "wait.designDone": "Architecture designed: {count} nodes",
+  "wait.planning": "Planning the turn…",
+  "wait.planningRepair":
+    "Model reply did not match the schema — asking it to repair the JSON (extra call)…",
+  "wait.compacting": "Compacting conversation history…",
+  "wait.implementingStep": "Implementing (step {current}/{total})…",
+  "wait.projectChecks": "Running project checks ({current}/{total}: {name})…",
+  "wait.repair": "Repairing failing checks (round {current}/{total})…",
+  "wait.acceptance": "Acceptance review against {count} criteria…",
+  "wait.verifying": "Verifying the implementation…",
+  "chat.imageAlt": "Attached image {index}",
+  "chat.imageMissing": "Image unavailable (file missing or unreadable): {ref}",
+  "chat.imageOnlyTurn": "(image only — describe what you see and what to do next)",
+  "chat.attachmentRejectedCount":
+    "Not attached: {names}. At most {max} images per turn — remove one first.",
+  "chat.attachmentRejectedSize":
+    "Not attached: {names}. Each image must be at most {maxMb} MB — shrink it and retry.",
+  "chat.attachmentRejectedType": "Not attached: {names}. Only image files can be attached.",
+  "chat.attachmentReadFailed":
+    "Could not read {names}; nothing was sent. Your text and attachments are kept — try again.",
+  "chat.sendFailedKept": "Send failed; your text and attachments are kept in the composer.",
+  "chat.historyTruncated":
+    "Chat history keeps the latest {max} messages; {count} older message(s) were trimmed and are no longer shown.",
+  "chat.cacheCorrupt":
+    "The saved chat file was corrupt, so it was backed up to {backup} and history starts empty. The architecture ledger (WAL) is untouched.",
+  "chat.checkpointMissingNoRollback":
+    "History was withdrawn, but no pre-implementation checkpoint exists in this session (checkpoints live in memory and do not survive a restart), so the code was NOT rolled back. Review the working tree and revert manually if needed.",
+  "chat.mentionReadsContent": "Content is read and sent with the turn",
+  "intent.checksHidden": "{count} more check(s) hidden",
+  "intent.checksHiddenFailures": "{count} more check(s) hidden, including {failures} failure(s)",
+  "error.planNoScope":
+    "[Blocking] This plan authorizes no source paths (task files are empty and no op or node intent points at a file), so implementation can only fail and it cannot be approved. Reject it and re-describe the request, naming the files to change.",
+  "error.planNoAcceptance":
+    "[Blocking] This plan has no acceptance criteria (task acceptance and node-intent invariants/acceptance are all empty), so acceptance can only fail and it cannot be approved. Reject it and re-describe the request, asking for checkable criteria per task.",
+  "error.planNoScopeImplement":
+    "This plan authorizes no source paths, so it cannot be implemented. Reject this version and re-describe the request, naming the files to change.",
+  "error.planNoAcceptanceImplement":
+    "This plan has no acceptance criteria, so acceptance would fail after a full run; stopped early. Reject this version and re-describe the request, asking for checkable criteria per task.",
+  "error.acceptanceNoCriteria":
+    "The approved plan has no verifiable acceptance criteria, so acceptance cannot pass. Reject the plan and re-describe the request, asking for checkable criteria per task before approving.",
+  "session.skippedChecks": "Skipped checks (not run, not a pass): {checks}",
+  "session.noPlanDowngrade":
+    "[No plan generated] This reply carried no architecture ops or node intents, so no reviewable plan was created and no code was changed. To change code, name the files and the expected result, then send again.",
+  "planner.droppedOps":
+    "Dropped {count} invalid architecture op(s) while parsing; the plan may be incomplete — check the review and reject/re-describe if needed.",
+  "planner.droppedTasks":
+    "Dropped {count} invalid task(s) while parsing; the plan may be incomplete — check the review and reject/re-describe if needed.",
+  "planner.droppedNodeIntents":
+    "Dropped {count} invalid node intent(s) while parsing; the plan may be incomplete — check the review and reject/re-describe if needed.",
+  "planner.droppedFields":
+    "Dropped {count} invalid field(s) while parsing; the plan may be incomplete — check the review and reject/re-describe if needed.",
+  "planner.chatDiscardedPlan":
+    "The model replied as chat but attached {count} plan item(s) (ops/tasks/node intents); they were discarded and no plan was generated. To change code, ask explicitly and send again.",
+  "planner.noPlanPrefix": "[No plan generated] ",
+  "planner.missingTitleGoal":
+    "The model did not give a complete plan (missing title or goal), so this was treated as a chat reply and no plan was generated. Add detail and send again, or explicitly ask for a plan.",
+  "planner.emptyPlan":
+    "[No plan generated] The model gave only a title and goal — no tasks, ops, or node intents — so there is nothing reviewable. Name the files to change and the expected result, then send again.",
+  "session.semanticWarnings":
+    "Semantic refinement warnings (why parts are undescribed): {warnings}",
+  "session.imageRejected": "Some images were not sent: {details}. The rest of the turn continued.",
 
   "session.openedEmpty":
     "Opened {name}. The WAL is empty; scanning the repository to create the first import proposal.",
@@ -1101,7 +1252,23 @@ const en = {
   "session.implementationIncomplete":
     "Implementation recorded for {title}, but verification is incomplete because some checks were skipped. Review the details before committing.",
   "session.implementationFailed": "Implementation failed: {message}",
+  "session.acceptanceFailed": "The approved proposal acceptance review failed: {detail}",
+  "session.projectChecksFailed":
+    "Project checks failed ({names}) after {rounds} repair round(s). Nothing was written to the project.",
+  "session.retainedStaged":
+    "{count} staged file retained with the failure evidence; retrying will seed it back and inject the failure reason.|{count} staged files retained with the failure evidence; retrying will seed them back and inject the failure reason.",
+  "session.retainedEvidenceOnly":
+    "The failure evidence was retained; retrying will inject the failure reason instead of re-running blind.",
   "session.implementationCancelled": "Implementation cancelled.",
+  "session.implementationCommittedCancelled":
+    "Cancellation arrived after the changes had already landed on disk ({count} file written), so this was not a clean cancel: the files are changed, but no implementation record was written to the WAL for this version. Check the working tree (git status / diff) and use undo if you want the checkpoint restored.|Cancellation arrived after the changes had already landed on disk ({count} files written), so this was not a clean cancel: the files are changed, but no implementation record was written to the WAL for this version. Check the working tree (git status / diff) and use undo if you want the checkpoint restored.",
+  "session.implementationCommittedWalRecorded":
+    "Cancellation arrived after the changes had landed on disk ({count} file written) and the implementation record was already written to the WAL; only the final report was cut short. The implementation stands — use undo if you want the checkpoint restored.|Cancellation arrived after the changes had landed on disk ({count} files written) and the implementation record was already written to the WAL; only the final report was cut short. The implementation stands — use undo if you want the checkpoint restored.",
+  "session.implementationCommittedFailed":
+    "The changes had already landed on disk ({count} file written) before this failure, and no implementation record was written to the WAL for this version. The files are changed even though the run failed — check the working tree (git status / diff) before retrying.|The changes had already landed on disk ({count} files written) before this failure, and no implementation record was written to the WAL for this version. The files are changed even though the run failed — check the working tree (git status / diff) before retrying.",
+  "session.cancelling": "Cancelling…",
+  "session.providerRetryWait":
+    "Provider rate-limited; waiting {seconds}s before retrying (capped). Press Stop to cancel the wait.",
   "session.turnStopped": "Turn stopped — partial response kept.",
   "session.cancellationRequested": "Cancellation requested.",
   "session.noProvider": "No usable AI provider configured.",
@@ -1171,10 +1338,33 @@ const en = {
     "The first scan is not complete, so chat and proposals are blocked. Finish the scan first (see the message above).",
   "error.rescanBlocked": "Approve or reject the current proposal before rescanning.",
   "error.agentWorking": "The agent is already working. Wait or cancel the current run.",
+  "error.operationBusy":
+    "Cannot start {requested} while {current} is running. Wait for it to finish, or press Stop to cancel it first — the running operation was left untouched.",
+  "operation.planning": "planning",
+  "operation.scan": "a scan",
+  "operation.retry-semantic": "a semantic retry",
+  "operation.merge": "a merge-intent draft",
+  "operation.implement": "an implementation",
+  "operation.reaccept": "an acceptance re-run",
+  "operation.undo": "an undo",
+  "operation.recall": "a message recall",
+  "operation.approve": "an approval",
+  "operation.reject": "a rejection",
+  "error.providerIdleTimeout":
+    "The provider sent no data for {seconds} seconds, so the request was stopped as idle (this is not your Stop press). Long silent thinking can trigger this — retry, or switch to a model/endpoint that streams.",
+  "error.providerRateLimitWait":
+    "The provider is rate-limited (429) and asked to wait {seconds} seconds. Wait, then retry, or check the provider limits.",
   "error.noMatchingProposal": "No matching proposal is in review.",
   "error.proposalNotInReview": "This proposal is no longer in review.",
   "error.architectureChanged":
-    "The architecture changed while you were reviewing. Rescan and create a fresh proposal.",
+    "The architecture changed while you were reviewing. Re-plan with context or reject and create a fresh proposal.",
+  "error.codeChanged":
+    "Source code changed during review ({paths}), so this proposal is stale and was not approved. Re-plan with context to draft against the current code, or reject it.",
+  "error.proposalNotStale": "Only a stale proposal can be re-planned this way.",
+  "error.proposalNotRevisable": "Only a proposal in review can be revised this way.",
+  "error.revisionFeedbackRequired": "Write the requested changes first, then request a revision.",
+  "error.revisionArchitectureOnly":
+    "Architecture-only proposals cannot be revised by feedback; approve, reject, or rescan instead.",
   "error.staleProposal": "The proposal is stale: {conflicts}",
   "error.intentTargetMissing": "Intent target missing",
   "error.targetChanged": "The target snapshot changed since review; rescan before approving.",
@@ -1208,6 +1398,8 @@ const en = {
   "error.proposalIdString": "Proposal id must be a string.",
   "error.messageTextString": "Message text must be a string.",
   "error.versionIdString": "Version id must be a string.",
+  "error.noRetainedAcceptance":
+    "No retained staged edits are waiting for an acceptance-only re-run for this version. Retry the implementation instead.",
   "error.filePathRequired": "A file path is required.",
   "error.settingsObject": "Settings patch must be an object.",
   "error.logsUnavailable": "The diagnostics log is not initialized yet.",
@@ -1500,7 +1692,8 @@ const zh: Record<MessageKey, string> = {
   "chat.error": "错误",
   "chat.emptyTitle": "架构就是界面",
   "chat.emptyDetail": "提出一个变更。Jin 会先给出意图与架构，批准之后才解锁代码。",
-  "chat.reviewPrompt": "开始下一轮之前，请先批准或拒绝 {ordinal}。",
+  "chat.reviewPrompt":
+    "开始下一轮之前，请先批准、请求修改或拒绝 {ordinal}。下方草稿可作为修改意见发送。",
   "chat.providerRequiredShort": "未配置 Provider",
   "chat.providerRequired": "尚未配置 AI Provider。请在设置中添加一个，以便聊天、规划或实现。",
   "chat.firstScanFailed": "首次扫描尚未完成，聊天已锁定。自动重试未能完成架构描述。",
@@ -1518,12 +1711,18 @@ const zh: Record<MessageKey, string> = {
   "chat.modelsList": "从远端模型中选择",
   "chat.modelsRefresh": "刷新远端模型",
   "chat.modelsFound": "已获取 {count} 个远端模型",
-  "chat.placeholder.review": "请先处理当前架构审阅…",
+  "chat.placeholder.review": "可先写修改意见或下一条消息草稿，处理审阅后即可发送…",
+  "chat.requestChangesWithDraft": "用这份草稿请求修改",
   "chat.placeholder.working": "Jin 正在工作——按 Enter 排队下一条消息…",
   "chat.placeholder.project": "描述一个意图、变更或重构…",
   "chat.placeholder.none": "请先打开项目…",
   "chat.queued": "已排队 1 条。|已排队 {count} 条。",
-  "chat.queued.note": "当前任务结束或点击停止后自动发送。",
+  "chat.queued.note": "当前任务结束后自动发送；点击停止则暂停队列。",
+  "chat.queueHeldNote": "已因停止而暂停——排队消息不会自动发送，准备好后可继续发送或清空。",
+  "chat.resumeQueue": "发送排队消息",
+  "chat.cancelling": "取消中…",
+  "toast.queueHeldAfterStop":
+    "已暂停 {count} 条排队消息——停止后不会自动发送，准备好后可在队列中继续发送。",
   "chat.clearQueue": "清空排队消息",
   "chat.queueMoveUp": "提前发送",
   "chat.queueMoveDown": "延后发送",
@@ -1545,10 +1744,13 @@ const zh: Record<MessageKey, string> = {
   "chat.context": "上下文",
   "chat.contextUsage": "{used} / {limit} tokens · {percent}%",
   "chat.contextCompact": "压缩阈值 {ratio}%（{tokens}）",
+  "chat.contextCompacted": "已压缩 ×{count}",
+  "chat.contextTruncated": "上下文已截断",
   "chat.contextWindow": "最大上下文窗口",
   "chat.contextWindowHint": "模型可接受的 token 数，用于输入区用量条与规划器预算。",
   "chat.compactionRatio": "压缩比",
-  "chat.compactionHint": "达到窗口的这一比例时，Jin 会在规划前压缩架构上下文。",
+  "chat.compactionHint":
+    "Jin 可使用的窗口比例；会话压缩在该预算的 45% 处触发（其余留给架构上下文），与用量条标记一致。",
   "chat.composerConfig": "模型与上下文",
   "chat.composerConfigDetail": "这些值会保存到应用设置，并作用于下一次 Provider 调用。",
   "chat.mentionFiles": "引用项目文件",
@@ -1563,6 +1765,10 @@ const zh: Record<MessageKey, string> = {
   "chat.retryImplementation": "重试实现",
   "chat.retryingImplementation": "正在重试实现…",
   "chat.retryHint": "实现未完成，请重试 — 已批准的架构保持不变。",
+  "chat.reacceptImplementation": "仅重新验收",
+  "chat.reacceptingImplementation": "正在重新验收…",
+  "chat.reacceptHint":
+    "验收调用本身失败，暂存编辑已保留。可只对暂存编辑重新验收、不重跑实现；也可以带着失败证据重试实现。",
   "chat.continuePendingImplementation": "继续实现",
   "chat.keepTurn": "架构、代码与验证始终在同一轮中完成。",
   "chat.reviewDiff": "打开审阅门",
@@ -1579,6 +1785,17 @@ const zh: Record<MessageKey, string> = {
   "chat.removeAttachment": "移除附件",
   "session.compacted":
     "会话已压缩：较早的 {turns} 轮对话已汇总为摘要以适应上下文窗口（{before} → {after} tokens）。",
+  "session.compacting": "正在压缩会话…（点停止可取消；完成前不会删除任何消息）",
+  "session.compactionCancelled":
+    "压缩已取消——没有删除任何消息，本轮也未执行。准备好后重新发送即可。",
+  "session.replanDisplay": "带原计划上下文重新规划已过期的提案「{title}」。",
+  "session.replanSupersededNote": "已被过期提案的一键重规划取代。",
+  "session.replanFailed": "重新规划未生成新提案，已保留过期提案供审阅。{message}",
+  "session.revisionDisplay": "请求修改提案「{title}」：{feedback}",
+  "session.revisionSupersededNote": "已被按修改意见生成的修订提案取代：",
+  "session.revisionSupersededChat":
+    "原提案「{title}」已被下方修订提案取代（已在 WAL 中记为 rejected/superseded）。",
+  "session.revisionFailed": "修订未生成新提案，已保留原提案供审阅。{message}",
   "session.checkpointRestored":
     "已从实现前检查点 {hash} 恢复 {files} 个文件。HEAD 未移动——请检查工作区后自行提交或丢弃。",
   "error.noCheckpoint": "当前会话没有可用检查点。项目为 Git 仓库时，每次实现前都会自动创建检查点。",
@@ -1589,19 +1806,38 @@ const zh: Record<MessageKey, string> = {
   "chat.streamWaiting": "等待第一个 token…",
   "chat.messageRecalled": "消息已撤回",
   "chat.nothingToRestore": "该消息没有可恢复的检查点，已直接撤回。",
+  "chat.retryTurn": "重试本轮",
+  "chat.retryingTurn": "正在重试…",
+  "chat.undoConfirm":
+    "撤回这条消息？它及之后全部历史会被截断，工作区代码会回滚到本轮之前，且不可恢复。",
+  "chat.undoConfirmAction": "确认撤回",
+  "chat.undoBlockedReview": "审阅期间不能撤回",
+  "chat.undoBlockedWorking": "Agent 工作期间不能撤回",
 
   "reviewbar.oneApproval": "需要一次批准",
   "reviewbar.pendingText": "提案 {ordinal} 待批准——新增 {added}，更新 {updated}，删除 {removed}",
   "reviewbar.staleTitle": "审阅期间架构已变更",
   "reviewbar.risks": "{count} 个风险|{count} 个风险",
   "reviewbar.reuse": "{count} 个复用候选|{count} 个复用候选",
-  "reviewbar.staleNote": "拒绝此版本后重新扫描以继续。",
+  "reviewbar.staleNote": "可带原计划上下文重新规划，或拒绝后重来。",
+  "reviewbar.staleCodeTitle": "审阅期间代码已变更",
+  "reviewbar.replan": "重新规划",
+  "reviewbar.requestChanges": "请求修改",
 
   "review.title": "架构审阅",
   "review.subtitle": "意图、图差异与风险，不展示代码差异。",
   "review.pending": "{ordinal} 待批准",
   "review.staleBannerStrong": "此审阅已过期。",
-  "review.staleBanner": "审阅期间已批准的架构发生了变化。请拒绝并创建新一轮；不要基于旧目标批准。",
+  "review.staleBanner":
+    "审阅期间已批准的架构发生了变化。可带原计划上下文重新规划，或拒绝并创建新一轮；不要基于旧目标批准。",
+  "review.staleCodeBanner":
+    "审阅期间本计划范围内的源代码发生了变化（{paths}）。直接批准会静默按新代码实现。可带原计划上下文重新规划，或拒绝。",
+  "review.replan": "带上下文重新规划",
+  "review.replanHint": "以原计划结构为上下文，基于当前基线生成新提案",
+  "review.requestChanges": "请求修改",
+  "review.requestChangesHint":
+    "按你的意见增量修订此计划——未提及的部分保持不变。先在备注框里写修改意见。",
+  "review.feedbackPlaceholder": "审阅备注，或请求修改的意见…",
   "review.stale": "已过期",
   "review.inReview": "审阅中",
   "review.tasks": "任务",
@@ -1638,7 +1874,7 @@ const zh: Record<MessageKey, string> = {
   "review.notePlaceholder": "可选的审阅备注…",
   "review.approveArchitecture": "批准架构",
   "review.approveImplement": "批准并实现",
-  "review.staleApproveHint": "拒绝此过期审阅后重新扫描",
+  "review.staleApproveHint": "此计划已过期——请带上下文重新规划或拒绝",
   "review.approveArchitectureHint": "批准意图与架构差异。不会运行代码。",
   "review.approveHint": "批准意图与架构差异",
   "review.added": "新增",
@@ -1654,9 +1890,36 @@ const zh: Record<MessageKey, string> = {
   "review.nodeField.after": "新值: {value}",
   "review.collapse": "收起",
   "review.expand": "展开",
-  "review.moreChanges": "… 图谱中还有 {count} 项变更 →",
+  "review.moreChanges": "… 还有 {count} 项变更未显示",
   "review.expandToView": "{count} 项变更 — 展开以查看字段级差异",
   "review.moreFields": "+{count} 个字段",
+  "review.revisionTitle": "与上一版提案相比改了什么",
+  "review.revisionFeedback": "你的修改意见：{feedback}",
+  "review.revisionEmpty":
+    "可见内容没有变化：任务、授权文件、图操作与节点意图与上一版提案完全相同。",
+  "review.revisionTitleGoal": "标题/目标措辞已改",
+  "review.revisionTaskAdded": "+ 任务：{title}",
+  "review.revisionTaskRemoved": "\u2212 任务：{title}",
+  "review.revisionTaskChanged": "~ 任务：{title}（{changes}）",
+  "review.revisionChangeFiles": "文件",
+  "review.revisionChangeAcceptance": "验收标准",
+  "review.revisionTasksUnchanged": "{count} 个任务未变",
+  "review.revisionFilesAdded": "+ 授权文件：{paths}",
+  "review.revisionFilesRemoved": "\u2212 授权文件：{paths}",
+  "review.revisionOpsAdded": "+ 图操作：{ops}",
+  "review.revisionOpsRemoved": "\u2212 图操作：{ops}",
+  "review.revisionNodeIntents": "节点意图已改：{changed}；新增：{added}；移除：{removed}",
+  "review.warningsTitle": "计划警告（{count}）",
+  "review.warningsHint":
+    "生成的计划在审阅前有部分被丢弃或调整。批准前请确认——你批准的是削减后的计划。",
+  "review.planIncomplete": "此计划不完整，暂时无法批准：",
+  "review.planNoTasks": "计划没有任何任务。",
+  "review.taskMissingFiles": "未授权任何文件——实现时没有可写范围。",
+  "review.taskMissingAcceptance": "缺少验收标准——验证无法通过。",
+  "review.approveBlocked": "计划不完整，无法批准",
+  "review.approveBlockedHint": "请拒绝后重新描述——有任务缺少授权文件或验收标准。",
+  "review.staleApprove": "计划已过期",
+  "review.expandAll": "展开全部 {count} 项变更",
 
   "file.explorer": "资源管理器",
   "file.readOnly": "只读",
@@ -2169,6 +2432,8 @@ const zh: Record<MessageKey, string> = {
   "toast.noProposalReject": "没有可拒绝的提案。",
   "toast.notRejectable": "此提案已不可拒绝。",
   "toast.rejected": "提案已拒绝，仍保留在审计历史中。",
+  "toast.revised": "修订提案已生成待审阅；原提案已被取代。",
+  "toast.revisionKept": "未生成修订提案；原提案仍在审阅中。",
   "toast.settingsSaved": "设置已保存。",
   "toast.cancellationRequested": "已请求取消。",
   "toast.checkpointRestored": "已把项目工作区恢复到实现前的检查点。",
@@ -2187,7 +2452,10 @@ const zh: Record<MessageKey, string> = {
   "busy.thinking": "思考中…",
   "busy.approving": "正在应用批准…",
   "busy.rejecting": "正在拒绝提案…",
+  "busy.replanning": "正在重新规划过期提案…",
+  "busy.revising": "正在按修改意见修订提案…",
   "busy.startingImplementation": "正在开始实现…",
+  "busy.reaccepting": "正在重新验收…",
   "busy.restoring": "正在恢复检查点…",
   "git.title": "Git",
   "git.changes": "变更",
@@ -2270,6 +2538,69 @@ const zh: Record<MessageKey, string> = {
   "scan.indexRebuild": "SQLite 索引无法重建：{message}",
   "scan.manifestWrite": "扫描清单无法写入：{message}",
   "scan.lspCacheWrite": "LSP 缓存无法写入：{message}",
+  "wait.elapsed": "已用时 {time}",
+  "wait.cancellable": "点停止可取消这一步",
+  "wait.scanFiles": "正在扫描源码文件…",
+  "wait.scanLsp": "正在收集语言服务器事实…",
+  "wait.designL0": "正在设计 L0 模块…",
+  "wait.designL1": "正在设计 L1 实体（批次 {current}/{total}）…",
+  "wait.designFacets": "正在设计 facet（批次 {current}/{total}）…",
+  "wait.designDone": "架构设计完成：{count} 个节点",
+  "wait.planning": "正在规划本轮…",
+  "wait.planningRepair": "模型回复不符合 schema，正在让它修复 JSON（额外一次调用）…",
+  "wait.compacting": "正在压缩对话历史…",
+  "wait.implementingStep": "正在实现（第 {current}/{total} 步）…",
+  "wait.projectChecks": "正在跑项目检查（{current}/{total}：{name}）…",
+  "wait.repair": "正在修复失败的检查（第 {current}/{total} 轮）…",
+  "wait.acceptance": "正在按 {count} 条验收标准做验收审查…",
+  "wait.verifying": "正在验证实现…",
+  "chat.imageAlt": "附件图片 {index}",
+  "chat.imageMissing": "图片不可用（文件缺失或无法读取）：{ref}",
+  "chat.imageOnlyTurn": "（仅图片——请描述图中内容并说明下一步）",
+  "chat.attachmentRejectedCount": "未附加：{names}。每轮最多 {max} 张图片，请先移除一张。",
+  "chat.attachmentRejectedSize": "未附加：{names}。每张图片最多 {maxMb} MB，请缩小后重试。",
+  "chat.attachmentRejectedType": "未附加：{names}。只能附加图片文件。",
+  "chat.attachmentReadFailed": "无法读取 {names}，未发送任何内容。文本与附件已保留，请重试。",
+  "chat.sendFailedKept": "发送失败；文本与附件已保留在输入框中。",
+  "chat.historyTruncated":
+    "聊天记录只保留最近 {max} 条；已有 {count} 条更早的消息被截断，不再显示。",
+  "chat.cacheCorrupt":
+    "保存的聊天文件已损坏，已备份为 {backup}，历史从空开始。架构账本（WAL）未受影响。",
+  "chat.checkpointMissingNoRollback":
+    "历史已撤回，但本会话没有实现前检查点（检查点只在内存中，重启后不保留），所以代码没有回滚。请检查工作区，必要时手动还原。",
+  "chat.mentionReadsContent": "文件内容会随本轮一起发送",
+  "intent.checksHidden": "另有 {count} 条检查未显示",
+  "intent.checksHiddenFailures": "另有 {count} 条检查未显示，其中 {failures} 条失败",
+  "error.planNoScope":
+    "【阻断】该计划没有授权任何源文件路径（任务 files 为空，架构操作与节点意图也没有指向具体文件），批准后实现阶段必然失败，无法批准。请拒绝该计划并重新描述需求，明确要修改的文件路径后再生成计划。",
+  "error.planNoAcceptance":
+    "【阻断】该计划没有任何验收标准（任务 acceptance 与节点意图的 invariants/acceptance 均为空），实现跑完后验收必然失败，无法批准。请拒绝该计划并重新描述需求，要求每个任务写明可检查的验收标准后再生成计划。",
+  "error.planNoScopeImplement":
+    "该计划没有授权任何源文件路径，无法实现。请拒绝该版本并重新描述需求，明确要修改的文件路径后再生成计划。",
+  "error.planNoAcceptanceImplement":
+    "该计划没有任何验收标准，实现跑完后验收必然失败，已提前中止。请拒绝该版本并重新描述需求，要求每个任务写明可检查的验收标准后再生成计划。",
+  "error.acceptanceNoCriteria":
+    "已批准的计划没有任何可验证的验收标准，验收无法通过。请拒绝该计划并重新描述需求，要求每个任务写明可检查的验收标准后再批准。",
+  "session.skippedChecks": "跳过的检查（未运行，不代表通过）：{checks}",
+  "session.noPlanDowngrade":
+    "【未生成计划】该回复没有包含架构操作或节点意图，未生成可审阅的计划，代码未做任何修改。如需改代码，请明确要改的文件与预期结果后重新发送。",
+  "planner.droppedOps":
+    "解析时丢弃了 {count} 条不合法的架构操作，计划可能不完整；请核对审阅内容，必要时拒绝并重新描述需求。",
+  "planner.droppedTasks":
+    "解析时丢弃了 {count} 条不合法的任务，计划可能不完整；请核对审阅内容，必要时拒绝并重新描述需求。",
+  "planner.droppedNodeIntents":
+    "解析时丢弃了 {count} 条不合法的节点意图，计划可能不完整；请核对审阅内容，必要时拒绝并重新描述需求。",
+  "planner.droppedFields":
+    "解析时丢弃了 {count} 个不合法的字段，计划可能不完整；请核对审阅内容，必要时拒绝并重新描述需求。",
+  "planner.chatDiscardedPlan":
+    "模型以聊天回复返回，但附带了 {count} 条计划内容（架构操作/任务/节点意图），已丢弃，未生成计划。如需改代码，请明确要求修改并重新发送。",
+  "planner.noPlanPrefix": "【未生成计划】",
+  "planner.missingTitleGoal":
+    "模型没有给出完整的计划（缺少标题或目标），已按聊天回复处理，未生成计划。请补充需求细节后重新发送，或明确要求生成计划。",
+  "planner.emptyPlan":
+    "【未生成计划】模型只给出了标题和目标，没有任务、架构操作或节点意图，没有可审阅的计划内容。请补充要改的文件与预期结果后重新发送。",
+  "session.semanticWarnings": "语义精修警告（未描述部分的原因）：{warnings}",
+  "session.imageRejected": "部分图片未发送：{details}。本轮其余内容已继续。",
 
   "session.openedEmpty": "已打开 {name}。WAL 为空；正在扫描仓库以创建第一份导入提案。",
   "session.openedLoaded": "已打开 {name}。已加载 {records} 条 WAL 记录与 {nodes} 个架构节点。",
@@ -2334,7 +2665,22 @@ const zh: Record<MessageKey, string> = {
   "session.implementationIncomplete":
     "{title} 的实现已记录，但部分检查被跳过，验证不完整。提交前请查看详情。",
   "session.implementationFailed": "实现失败：{message}",
+  "session.acceptanceFailed": "已批准提案的验收未通过：{detail}",
+  "session.projectChecksFailed":
+    "项目检查失败（{names}），已进行 {rounds} 轮修复。未向项目写入任何文件。",
+  "session.retainedStaged":
+    "已保留 {count} 个暂存文件与失败证据；重试时会把暂存种子回去并注入失败原因。",
+  "session.retainedEvidenceOnly": "已保留失败证据；重试时会注入失败原因，不再盲重跑。",
   "session.implementationCancelled": "实现已取消。",
+  "session.implementationCommittedCancelled":
+    "取消到达时改动已经落盘（已写入 {count} 个文件），这不是一次干净的取消：文件已经改了，但该版本没有向 WAL 写入实现记录。请检查工作区（git status / diff），如需恢复检查点请使用撤回。",
+  "session.implementationCommittedWalRecorded":
+    "取消到达时改动已经落盘（已写入 {count} 个文件），且实现记录已经写入 WAL，只是最后的报告被截断。实现已生效——如需恢复检查点请使用撤回。",
+  "session.implementationCommittedFailed":
+    "本次失败发生前改动已经落盘（已写入 {count} 个文件），且该版本没有向 WAL 写入实现记录。尽管运行失败，文件已经改了——重试前请先检查工作区（git status / diff）。",
+  "session.cancelling": "取消中…",
+  "session.providerRetryWait":
+    "Provider 限流中；等待 {seconds} 秒后重试（已封顶）。可点停止取消等待。",
   "session.turnStopped": "本轮已停止——保留了部分响应。",
   "session.cancellationRequested": "已请求取消。",
   "session.noProvider": "未配置可用的 AI Provider。",
@@ -2396,9 +2742,31 @@ const zh: Record<MessageKey, string> = {
   "error.firstScanRequired": "首次扫描尚未完成，聊天与提案被锁定。请先完成扫描（见上方提示）。",
   "error.rescanBlocked": "重新扫描前，请先批准或拒绝当前提案。",
   "error.agentWorking": "Agent 正在工作。请等待或取消当前运行。",
+  "error.operationBusy":
+    "无法在{current}运行期间开始{requested}。请等待其完成，或先点停止取消它——正在运行的操作未受影响。",
+  "operation.planning": "规划",
+  "operation.scan": "扫描",
+  "operation.retry-semantic": "语义重试",
+  "operation.merge": "合并意图起草",
+  "operation.implement": "实现",
+  "operation.reaccept": "仅重新验收",
+  "operation.undo": "撤回实现",
+  "operation.recall": "撤回消息",
+  "operation.approve": "批准",
+  "operation.reject": "拒绝",
+  "error.providerIdleTimeout":
+    "Provider 已 {seconds} 秒没有发送任何数据，请求按空闲超时停止（这不是你按了停止）。长时间静默思考可能触发——请重试，或换用支持流式输出的模型/端点。",
+  "error.providerRateLimitWait":
+    "Provider 触发限流（429），要求等待 {seconds} 秒。请等待后重试，或检查 Provider 限额。",
   "error.noMatchingProposal": "没有匹配的审阅中提案。",
   "error.proposalNotInReview": "此提案已不在审阅中。",
-  "error.architectureChanged": "审阅期间架构已变化。请重新扫描并创建新的提案。",
+  "error.architectureChanged": "审阅期间架构已变化。请带上下文重新规划，或拒绝后创建新的提案。",
+  "error.codeChanged":
+    "审阅期间源代码已变化（{paths}），此提案已过期且未被批准。请带上下文重新规划以基于当前代码生成新提案，或拒绝它。",
+  "error.proposalNotStale": "只有已过期的提案才能这样重新规划。",
+  "error.proposalNotRevisable": "只有审阅中的提案才能这样请求修改。",
+  "error.revisionFeedbackRequired": "请先写明修改意见，再请求修订。",
+  "error.revisionArchitectureOnly": "仅架构提案不能按意见修订；请批准、拒绝或重新扫描。",
   "error.staleProposal": "提案已过期：{conflicts}",
   "error.intentTargetMissing": "找不到意图目标",
   "error.targetChanged": "审阅后目标快照发生变化；批准前请重新扫描。",
@@ -2430,6 +2798,7 @@ const zh: Record<MessageKey, string> = {
   "error.proposalIdString": "提案 ID 必须是字符串。",
   "error.messageTextString": "消息文本必须是字符串。",
   "error.versionIdString": "版本 ID 必须是字符串。",
+  "error.noRetainedAcceptance": "该版本没有等待仅重新验收的暂存编辑，请改为重试实现。",
   "error.filePathRequired": "需要文件路径。",
   "error.settingsObject": "设置补丁必须是对象。",
   "error.logsUnavailable": "诊断日志尚未初始化。",

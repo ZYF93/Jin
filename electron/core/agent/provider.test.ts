@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
+  IdleTimeout,
+  MAX_RETRY_AFTER_MS,
   ProviderError,
+  cappedRetryAfterMs,
+  createIdleTimeoutFetch,
   completeJson,
   completeText,
   consumeToolsUnsupportedHint,
@@ -259,6 +263,87 @@ describe("provider request options", () => {
     const recovered = expect(recovery).resolves.toBe("recovered");
     await vi.advanceTimersByTimeAsync(1_100);
     await recovered;
+  });
+
+  it("releases the half-open probe slot when the probe request is aborted", async () => {
+    vi.useFakeTimers();
+    const url = "https://circuit-abort.provider.test/v1/chat/completions";
+    const body = JSON.stringify({ model: "probe-model", messages: [] });
+    globalThis.fetch = (async () => {
+      throw new TypeError("network unavailable");
+    }) as typeof fetch;
+    for (let request = 0; request < 3; request += 1) {
+      const result = resilientProviderFetch(url, { method: "POST", body });
+      const rejected = expect(result).rejects.toThrow(/network unavailable/);
+      await vi.advanceTimersByTimeAsync(1_100);
+      await rejected;
+    }
+
+    vi.advanceTimersByTime(30_000);
+    // The half-open probe hangs until the user cancels it.
+    let probeStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      probeStarted = resolve;
+    });
+    globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit): Promise<Response> =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("probe aborted")), {
+          once: true,
+        });
+        probeStarted();
+      })) as typeof fetch;
+    const controller = new AbortController();
+    const probe = resilientProviderFetch(url, {
+      method: "POST",
+      body,
+      signal: controller.signal,
+    });
+    const probeRejected = expect(probe).rejects.toThrow("probe aborted");
+    await started;
+    controller.abort();
+    await probeRejected;
+
+    // The next request becomes a fresh probe instead of failing forever
+    // with "checking recovery".
+    globalThis.fetch = (async () => new Response("ok", { status: 200 })) as typeof fetch;
+    const recovered = await resilientProviderFetch(url, { method: "POST", body });
+    expect(recovered.status).toBe(200);
+  });
+
+  it("keys the circuit by model so another model on the same URL is not blocked", async () => {
+    vi.useFakeTimers();
+    const url = "https://circuit-model.provider.test/v1/chat/completions";
+    // Bodies larger than the log-preview cap, like implementation requests:
+    // the model must still be identified for the circuit key.
+    const bodyFor = (model: string): string =>
+      JSON.stringify({ model, messages: [{ role: "user", content: "x".repeat(70_000) }] });
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      throw new TypeError("model down");
+    }) as typeof fetch;
+    for (let request = 0; request < 3; request += 1) {
+      const result = resilientProviderFetch(url, { method: "POST", body: bodyFor("model-a") });
+      const rejected = expect(result).rejects.toThrow(/model down/);
+      await vi.advanceTimersByTimeAsync(1_100);
+      await rejected;
+    }
+    expect(calls).toBe(9);
+
+    globalThis.fetch = (async () => {
+      calls += 1;
+      return new Response("ok", { status: 200 });
+    }) as typeof fetch;
+    const otherModel = await resilientProviderFetch(url, {
+      method: "POST",
+      body: bodyFor("model-b"),
+    });
+    expect(otherModel.status).toBe(200);
+
+    await expect(
+      resilientProviderFetch(url, { method: "POST", body: bodyFor("model-a") }),
+    ).rejects.toThrow(/circuit is open/);
+    expect(calls).toBe(10);
   });
 });
 
@@ -911,5 +996,176 @@ describe("parseRetryAfterSeconds", () => {
     expect(parseRetryAfterSeconds(future)).toBeGreaterThan(0);
     const past = new Date(Date.now() - 10_000).toUTCString();
     expect(parseRetryAfterSeconds(past)).toBeNull();
+  });
+});
+
+describe("idle timeout and Retry-After cap (mid-change 17)", () => {
+  it("caps Retry-After waits", () => {
+    expect(cappedRetryAfterMs(600)).toBe(MAX_RETRY_AFTER_MS);
+    expect(cappedRetryAfterMs(5)).toBe(5_000);
+    expect(cappedRetryAfterMs(0)).toBe(0);
+    expect(cappedRetryAfterMs(Number.NaN)).toBe(0);
+  });
+
+  it("IdleTimeout only fires after a full silence budget", async () => {
+    let fired = 0;
+    const idle = new IdleTimeout(50, () => {
+      fired += 1;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    idle.touch();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(fired).toBe(0);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(fired).toBe(1);
+    expect(idle.timedOut).toBe(true);
+    idle.dispose();
+  });
+
+  it("does not kill a long-thinking stream that keeps sending deltas", async () => {
+    const encoder = new TextEncoder();
+    globalThis.fetch = (async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          // Five reasoning deltas 25ms apart: 125ms total, well over the
+          // 70ms idle budget, but never silent for 70ms.
+          for (let i = 0; i < 5; i += 1) {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            controller.enqueue(
+              encoder.encode('data: {"choices":[{"delta":{"reasoning_content":"thinking "}}]}\n\n'),
+            );
+          }
+          controller.enqueue(
+            encoder.encode('data: {"choices":[{"delta":{"content":"done"}}]}\n\n'),
+          );
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }) as typeof fetch;
+
+    const reasoning: string[] = [];
+    const text = await completeText(
+      config({ model: "idle-stream-model", baseUrl: "https://idle-stream.test/v1" }),
+      "system",
+      "user",
+      { timeoutMs: 70, onDelta: () => undefined, onReasoning: (d) => reasoning.push(d) },
+    );
+    expect(text).toBe("done");
+    expect(reasoning.length).toBeGreaterThan(0);
+  });
+
+  it("stops a silent provider as idle-timeout, distinct from user cancellation", async () => {
+    globalThis.fetch = ((_input: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("aborted", "AbortError")),
+          { once: true },
+        );
+      })) as typeof fetch;
+
+    const failure = await completeText(
+      config({ model: "idle-silent-model", baseUrl: "https://idle-silent.test/v1" }),
+      "system",
+      "user",
+      { timeoutMs: 40 },
+    ).catch((error: unknown) => error as ProviderError);
+    expect(failure).toBeInstanceOf(ProviderError);
+    expect((failure as ProviderError).code).toBe("idle-timeout");
+    expect((failure as ProviderError).message).toMatch(/idle timeout/i);
+    expect((failure as ProviderError).message).not.toMatch(/was cancelled$/);
+  });
+
+  it("reports a user Stop as cancelled, not as a timeout", async () => {
+    globalThis.fetch = ((_input: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("aborted", "AbortError")),
+          { once: true },
+        );
+      })) as typeof fetch;
+    const controller = new AbortController();
+    const pending = completeText(
+      config({ model: "user-cancel-model", baseUrl: "https://user-cancel.test/v1" }),
+      "system",
+      "user",
+      { timeoutMs: 10_000, signal: controller.signal },
+    ).catch((error: unknown) => error as ProviderError);
+    setTimeout(() => controller.abort(), 10);
+    const failure = await pending;
+    expect((failure as ProviderError).code).toBe("cancelled");
+  });
+
+  it("caps a huge Retry-After and announces the wait", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response("rate limited", {
+          status: 429,
+          headers: { "retry-after": "600" },
+        });
+      }
+      return success("recovered");
+    }) as typeof fetch;
+    const waits: Array<{ waitMs: number; retryAfterSeconds: number; capped: boolean }> = [];
+    const pending = completeText(
+      config({ model: "retry-after-model", baseUrl: "https://retry-after.test/v1" }),
+      "system",
+      "user",
+      { onRetryWait: (wait) => waits.push(wait) },
+    );
+    await vi.advanceTimersByTimeAsync(MAX_RETRY_AFTER_MS + 100);
+    await expect(pending).resolves.toBe("recovered");
+    expect(calls).toBe(2);
+    expect(waits).toEqual([
+      { waitMs: MAX_RETRY_AFTER_MS, status: 429, retryAfterSeconds: 600, capped: true },
+    ]);
+    vi.useRealTimers();
+  });
+
+  it("eko fetch wrapper times out a hung request instead of hanging forever", async () => {
+    const hanging = ((_input: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("aborted", "AbortError")),
+          { once: true },
+        );
+      })) as typeof fetch;
+    const fetchWithIdle = createIdleTimeoutFetch(hanging, 40);
+    const failure = await fetchWithIdle("https://eko.test/v1/chat/completions", {
+      method: "POST",
+    }).catch((error: unknown) => error as ProviderError);
+    expect((failure as ProviderError).code).toBe("idle-timeout");
+  });
+
+  it("eko fetch wrapper keeps a steadily streaming body alive past the idle budget", async () => {
+    const encoder = new TextEncoder();
+    const streaming = (async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          async start(controller) {
+            for (let i = 0; i < 4; i += 1) {
+              await new Promise((resolve) => setTimeout(resolve, 25));
+              controller.enqueue(encoder.encode(`chunk-${i} `));
+            }
+            controller.close();
+          },
+        }),
+        { status: 200 },
+      )) as typeof fetch;
+    const fetchWithIdle = createIdleTimeoutFetch(streaming, 60);
+    const response = await fetchWithIdle("https://eko.test/v1/chat/completions", {
+      method: "POST",
+    });
+    await expect(response.text()).resolves.toBe("chunk-0 chunk-1 chunk-2 chunk-3 ");
   });
 });

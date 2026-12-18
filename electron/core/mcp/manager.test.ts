@@ -136,3 +136,44 @@ rl.on("line", (line) => {
     expect(result.durationMs).toBeGreaterThanOrEqual(0);
   });
 });
+
+describe("McpManager cancellation", () => {
+  it("aborting kills an in-flight stdio tools/call instead of waiting out the timeout", async () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-mcp-cancel-"));
+    roots.push(root);
+    mkdirSync(join(root, ".jin"), { recursive: true });
+    writeFileSync(
+      join(root, "slow-mcp.cjs"),
+      `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  let message;
+  try { message = JSON.parse(line); } catch { return; }
+  if (message.id === undefined) return;
+  const respond = (result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\n");
+  if (message.method === "initialize") respond({ capabilities: {}, serverInfo: { name: "slow" } });
+  else if (message.method === "tools/call") setTimeout(() => respond({ content: [{ type: "text", text: "late" }], isError: false }), 5000);
+  else respond({});
+});
+`,
+      "utf8",
+    );
+    writeFileSync(
+      join(root, ".jin", "mcp.json"),
+      JSON.stringify(
+        { mcpServers: { slow: { command: process.execPath, args: [join(root, "slow-mcp.cjs")] } } },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    const manager = isolatedManager(root);
+    const controller = new AbortController();
+    const started = Date.now();
+    const pending = manager.call("slow", "wait", {}, 30_000, controller.signal);
+    setTimeout(() => controller.abort(), 100);
+    await expect(pending).rejects.toThrow(/cancel/i);
+    expect(Date.now() - started).toBeLessThan(3_000);
+  });
+});

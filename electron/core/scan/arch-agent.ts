@@ -1,7 +1,8 @@
 import type { ArchEdgeDraft, ArchNodeDraft, L1Kind, NodeKind } from "../../../shared/arch/types";
 import type { LspFacts } from "../lsp/client";
-import type { ProviderConfig, ProviderTokenUsage } from "../agent/provider";
-import { completeJson } from "../agent/provider";
+import type { CompletionOptions, ProviderConfig, ProviderTokenUsage } from "../agent/provider";
+import { cappedRetryAfterMs, completeJson } from "../agent/provider";
+import { sleepWithSignal } from "../agent/operation";
 import type { ScanResult } from "./scanner";
 import { stableIds } from "../ids/stable";
 
@@ -51,7 +52,9 @@ export interface ArchitectureDesignInput {
   existingNodes?: ArchNodeDraft[];
   signal: AbortSignal;
   onUsage?: (usage: ProviderTokenUsage) => void;
-  onProgress?: (message: string) => void;
+  onProgress?: (progress: ArchDesignProgress) => void;
+  /** Provider Retry-After wait (capped) so the UI can announce it. */
+  onRetryWait?: CompletionOptions["onRetryWait"];
   /**
    * Incremental commit hook. Fired after the L0 layer is designed and again
    * after each L1 module round completes, delivering the design built *so far*
@@ -79,6 +82,14 @@ export interface ArchitectureDesignInput {
   ) => Promise<Record<string, unknown>>;
 }
 
+/** Structured design progress: stage + batch x/y for the waiting UI. */
+export interface ArchDesignProgress {
+  stage: "l0" | "l1" | "facets" | "done";
+  current: number;
+  total: number;
+  detail?: string;
+}
+
 export interface ArchitectureDesignResult {
   /** The structural scan with the LLM-authored design as its nodes. */
   scan: ScanResult;
@@ -87,8 +98,16 @@ export interface ArchitectureDesignResult {
   warnings: string[];
   /** True when at least the L0 layer was designed (partial L1/facets allowed). */
   applied: boolean;
-  /** True when the design finished (all L1 modules + facets), not just partial. */
+  /**
+   * True only when every round that ran succeeded and nothing was cut by a
+   * round/file cap. A failed batch or a truncated round list makes the
+   * design partial (retryable), never "complete" (issue 10).
+   */
   complete: boolean;
+  /** Labels of rounds that failed after retries (empty when complete). */
+  failedRounds: string[];
+  /** True when a cap (rounds/files/entities) cut work that remains. */
+  truncated: boolean;
   summary: string;
 }
 
@@ -653,6 +672,12 @@ export async function runArchitectureDesignAgent(
   input: ArchitectureDesignInput,
 ): Promise<ArchitectureDesignResult> {
   const warnings: string[] = [];
+  const failedRounds: string[] = [];
+  let truncated = false;
+  const markTruncated = (what: string): void => {
+    truncated = true;
+    warnings.push(`${what} was truncated by a design cap; the remainder needs another pass.`);
+  };
   const fileSet = new Set(input.scan.files.map((file) => file.path));
   const dirSet = new Set<string>();
   for (const file of input.scan.files) {
@@ -677,6 +702,7 @@ export async function runArchitectureDesignAgent(
         json: true,
         phase: "scan",
         onUsage: options?.onUsage ?? input.onUsage,
+        onRetryWait: input.onRetryWait,
       }));
 
   const systemBase = input.rules?.trim() ? `${input.rules.trim()}\n\n` : "";
@@ -704,6 +730,7 @@ export async function runArchitectureDesignAgent(
       } catch (error) {
         if (input.signal.aborted) return null;
         if (attempt === ROUND_ATTEMPTS - 1) {
+          failedRounds.push(label);
           warnings.push(
             `${label} round failed after ${attempt + 1} attempt(s): ${error instanceof Error ? error.message : String(error)}`,
           );
@@ -711,13 +738,27 @@ export async function runArchitectureDesignAgent(
         }
         // Back off before the next attempt. Honor the provider's retry hint on
         // 429 / circuit-open errors so a burst of per-module calls does not
-        // keep hammering a rate-limited endpoint and trip the circuit.
+        // keep hammering a rate-limited endpoint and trip the circuit. The
+        // wait is capped and cancellable: Stop must wake it immediately
+        // instead of after the full backoff.
         const providerError = error as { retryAfterSeconds?: number };
-        const waitSeconds =
+        const waitMs =
           typeof providerError.retryAfterSeconds === "number"
-            ? Math.min(providerError.retryAfterSeconds, 35)
-            : 2 + attempt * 2;
-        await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
+            ? cappedRetryAfterMs(providerError.retryAfterSeconds)
+            : (2 + attempt * 2) * 1000;
+        if (typeof providerError.retryAfterSeconds === "number" && waitMs > 0) {
+          input.onRetryWait?.({
+            waitMs,
+            status: 429,
+            retryAfterSeconds: providerError.retryAfterSeconds,
+            capped: waitMs < providerError.retryAfterSeconds * 1000,
+          });
+        }
+        try {
+          await sleepWithSignal(waitMs, input.signal);
+        } catch {
+          return null;
+        }
       }
     }
     return null;
@@ -749,27 +790,52 @@ export async function runArchitectureDesignAgent(
     return results;
   };
 
-  // Round 1 — L0 logical modules/layers/domains (each may span one or more directories).
-  input.onProgress?.("designing L0 modules");
-  const l0Raw = await runRound(
-    "L0",
-    systemPrompt(
-      `You design the L0 module layer of a project's architecture. Using the directory layout, exports, imports, and LSP symbols, group the code into logical L0 modules, layers, or domains. A logical L0 module or layer does NOT need to be a single directory — it may span multiple related directories (list all of them in "paths"). Output strict JSON: {"modules":[{"name":"billing","kind":"module|layer|domain","paths":["src/billing","electron/billing"],"responsibility":"one concrete sentence on what this module or layer does for the system","domain":"optional"}]}. Every path in "paths" must be a real directory from the layout. Do not restate the name.`,
-    ),
-    JSON.stringify({ layout: buildLayoutContext(input.scan, input.lspFacts) }, null, 2),
-  );
-  let l0Nodes = parseDesignNodes(asArray(l0Raw?.modules), "L0", fileSet, dirSet, structuralByPath);
-  let l1Nodes: ArchNodeDraft[] = [];
-  const l1Names = new Set<string>();
-  // Resume: reuse L0/L1 nodes committed in earlier scans instead of re-authoring
-  // them. This is what makes a second scan pick up where the first left off
-  // instead of restarting from L0.
+  // Resume state first: committed L0/L1/facets from earlier scans are reused,
+  // and a fully-covering committed L0 layer is never re-authored (it used to
+  // burn a full L0 round on every retry).
   const existing = (input.existingNodes ?? []).filter((node) => node.metadata?.semantic === true);
-  const committedL0Names = new Set<string>();
-  const committedL0Paths = new Set<string>();
   const existingL0 = existing.filter((node) => node.level === "L0");
   const existingL1 = existing.filter((node) => node.level === "L1");
   const existingFacet = existing.filter((node) => node.level === "facet");
+  const committedL0PathsEarly = new Set<string>();
+  for (const node of existingL0)
+    for (const path of modulePaths(node)) committedL0PathsEarly.add(path);
+  const l0CoversAllFiles =
+    existingL0.length > 0 &&
+    input.scan.files.every((file) =>
+      [...committedL0PathsEarly].some(
+        (prefix) => file.path === prefix || file.path.startsWith(`${prefix}/`),
+      ),
+    );
+
+  // Round 1 — L0 logical modules/layers/domains (each may span one or more directories).
+  input.onProgress?.({ stage: "l0", current: 0, total: 1 });
+  const l0Raw = l0CoversAllFiles
+    ? null
+    : await runRound(
+        "L0",
+        systemPrompt(
+          `You design the L0 module layer of a project's architecture. Using the directory layout, exports, imports, and LSP symbols, group the code into logical L0 modules, layers, or domains. A logical L0 module or layer does NOT need to be a single directory — it may span multiple related directories (list all of them in "paths"). Output strict JSON: {"modules":[{"name":"billing","kind":"module|layer|domain","paths":["src/billing","electron/billing"],"responsibility":"one concrete sentence on what this module or layer does for the system","domain":"optional"}]}. Every path in "paths" must be a real directory from the layout. Do not restate the name.`,
+        ),
+        JSON.stringify({ layout: buildLayoutContext(input.scan, input.lspFacts) }, null, 2),
+      );
+  input.onProgress?.({ stage: "l0", current: 1, total: 1 });
+  let l0Nodes = parseDesignNodes(asArray(l0Raw?.modules), "L0", fileSet, dirSet, structuralByPath);
+  if (
+    !l0CoversAllFiles &&
+    l0Nodes.length === 0 &&
+    existingL0.length === 0 &&
+    !input.signal.aborted
+  ) {
+    // The round answered but produced no usable module: that is a partial
+    // design with a retry entry, not a complete architecture.
+    if (!failedRounds.includes("L0")) failedRounds.push("L0");
+    warnings.push("L0 round produced no usable modules; the architecture is incomplete.");
+  }
+  let l1Nodes: ArchNodeDraft[] = [];
+  const l1Names = new Set<string>();
+  const committedL0Names = new Set<string>();
+  const committedL0Paths = new Set<string>();
   for (const node of existingL0) {
     committedL0Names.add(node.name.toLowerCase());
     for (const p of modulePaths(node)) committedL0Paths.add(p);
@@ -784,13 +850,14 @@ export async function runArchitectureDesignAgent(
   l1Nodes = [...existingL1];
   const facetNodes: ArchNodeDraft[] = [...existingFacet];
   for (const node of existingL1) l1Names.add(node.name);
-  // Seed the L1 "done" set with committed entities so their module rounds skip.
-  const committedL1ByModule = new Map<string, Set<string>>();
+  // Files already covered by a committed L1 entity. A module with some
+  // committed L1 but uncovered files is half-finished: it stays pending for
+  // just the uncovered files instead of being skipped forever.
+  const committedL1Files = new Set<string>();
   for (const node of existingL1) {
-    const module = typeof node.metadata?.module === "string" ? node.metadata.module : "";
-    const set = committedL1ByModule.get(module) ?? new Set<string>();
-    set.add(node.name);
-    committedL1ByModule.set(module, set);
+    const files = Array.isArray(node.metadata?.files) ? node.metadata.files : [];
+    for (const file of files) if (typeof file === "string") committedL1Files.add(file);
+    if (node.file) committedL1Files.add(node.file);
   }
 
   // Incremental commit: after each meaningful progress step (L0 done, each L1
@@ -817,7 +884,7 @@ export async function runArchitectureDesignAgent(
 
   // Round 2 — L1 entities, batched across L0 modules using real LSP + file facts.
   // Small/medium projects complete in a single call; large repos batch by ~40 files.
-  input.onProgress?.("designing L1 entities");
+  input.onProgress?.({ stage: "l1", current: 0, total: 0 });
   const symbolsByPath = indexLspSymbols(input.lspFacts);
   const filesForModule = (module: ArchNodeDraft): string[] => {
     const prefixes = modulePaths(module);
@@ -839,40 +906,57 @@ export async function runArchitectureDesignAgent(
       structuralByPath,
     );
     for (const node of parsed) {
+      // Re-running a half-finished module must not duplicate committed L1.
+      if (l1Names.has(node.name)) continue;
       if (!node.metadata.module && fallbackModule) node.metadata.module = fallbackModule.name;
       l1Nodes.push(node);
       l1Names.add(node.name);
     }
   };
-  const pendingModules = l0Nodes.filter((module) => {
-    if (filesForModule(module).length === 0) return false;
-    const moduleDone =
-      (committedL1ByModule.get(module.name) ?? new Set<string>()).size > 0 ||
-      modulePaths(module).some((p) => (committedL1ByModule.get(p) ?? new Set<string>()).size > 0);
-    return !moduleDone;
-  });
+  const uncoveredFilesForModule = (module: ArchNodeDraft): string[] =>
+    filesForModule(module).filter((path) => !committedL1Files.has(path));
+  const pendingModules = l0Nodes.filter((module) => uncoveredFilesForModule(module).length > 0);
   const l1Batches: ArchNodeDraft[][] = [];
   let currentBatch: ArchNodeDraft[] = [];
   let currentFileCount = 0;
+  let batchedModules = 0;
   for (const module of pendingModules) {
-    const count = filesForModule(module).length;
+    const count = uncoveredFilesForModule(module).length;
     if (currentBatch.length > 0 && currentFileCount + count > L1_BATCH_FILES) {
       l1Batches.push(currentBatch);
       currentBatch = [];
       currentFileCount = 0;
     }
+    if (l1Batches.length >= MAX_L1_ROUNDS) break;
     currentBatch.push(module);
     currentFileCount += count;
-    if (l1Batches.length >= MAX_L1_ROUNDS) break;
+    batchedModules += 1;
   }
   if (currentBatch.length > 0 && l1Batches.length < MAX_L1_ROUNDS) {
     l1Batches.push(currentBatch);
   }
-  for (const batch of l1Batches) {
+  if (batchedModules < pendingModules.length) {
+    markTruncated(
+      `L1 design (${pendingModules.length - batchedModules} module(s) beyond the ${MAX_L1_ROUNDS}-round cap)`,
+    );
+  }
+  input.onProgress?.({ stage: "l1", current: 0, total: l1Batches.length });
+  for (const [batchIndex, batch] of l1Batches.entries()) {
     if (input.signal.aborted) break;
+    input.onProgress?.({
+      stage: "l1",
+      current: batchIndex,
+      total: l1Batches.length,
+      detail: batch.map((module) => module.name).join(", "),
+    });
     const batchFilePaths = new Set<string>();
     for (const module of batch) {
-      for (const path of filesForModule(module)) batchFilePaths.add(path);
+      for (const path of uncoveredFilesForModule(module)) batchFilePaths.add(path);
+    }
+    if (batchFilePaths.size > L1_BATCH_FILES) {
+      markTruncated(
+        `L1 batch ${batch.map((module) => module.name).join(",")} (${batchFilePaths.size - L1_BATCH_FILES} file(s) beyond the batch cap)`,
+      );
     }
     const batchFiles = input.scan.files
       .filter((file) => batchFilePaths.has(file.path))
@@ -899,12 +983,14 @@ export async function runArchitectureDesignAgent(
       ),
     );
     ingestL1(raw, batch.length === 1 ? batch[0] : null);
+    input.onProgress?.({
+      stage: "l1",
+      current: batchIndex + 1,
+      total: l1Batches.length,
+      detail: batch.map((module) => module.name).join(", "),
+    });
     await commitProgress([...l0Nodes, ...l1Nodes, ...facetNodes], false);
   }
-  const l1RoundsCompleted =
-    !input.signal.aborted &&
-    (l1Batches.length > 0 || pendingModules.length === 0) &&
-    l0Nodes.length > 0;
   // Ungrouped files: real files not under any authored L0.
   const covered = new Set<string>();
   for (const module of l0Nodes) {
@@ -912,8 +998,14 @@ export async function runArchitectureDesignAgent(
   }
   const ungroupedFiles = input.scan.files.filter(
     (file) =>
+      !committedL1Files.has(file.path) &&
       ![...covered].some((prefix) => file.path === prefix || file.path.startsWith(`${prefix}/`)),
   );
+  if (ungroupedFiles.length > L1_BATCH_FILES) {
+    markTruncated(
+      `L1 ungrouped design (${ungroupedFiles.length - L1_BATCH_FILES} file(s) beyond the batch cap)`,
+    );
+  }
   if (
     !input.signal.aborted &&
     ungroupedFiles.length > 0 &&
@@ -950,7 +1042,7 @@ export async function runArchitectureDesignAgent(
   }
 
   // Round 3 — facets, batched across L1 entities using LSP symbols & AST members.
-  input.onProgress?.("designing facets");
+  input.onProgress?.({ stage: "facets", current: 0, total: 0 });
   interface FacetEntitySpec {
     name: string;
     kind: string;
@@ -958,7 +1050,16 @@ export async function runArchitectureDesignAgent(
     members: string;
   }
   const facetSpecs: FacetEntitySpec[] = [];
+  // Entities that already have committed facets are not re-authored.
+  const entitiesWithFacets = new Set(
+    existingFacet
+      .map((node) =>
+        typeof node.metadata?.parent === "string" ? node.metadata.parent.toLowerCase() : "",
+      )
+      .filter(Boolean),
+  );
   for (const entity of l1Nodes) {
+    if (entitiesWithFacets.has(entity.name.toLowerCase())) continue;
     const metaFiles = Array.isArray(entity.metadata.files)
       ? (entity.metadata.files as string[])
       : [];
@@ -978,7 +1079,19 @@ export async function runArchitectureDesignAgent(
     if (!members) continue;
     facetSpecs.push({ name: entity.name, kind: entity.kind, files, members });
   }
+  const facetBatchTotal = Math.ceil(facetSpecs.length / FACET_BATCH_ENTITIES);
+  if (facetBatchTotal > MAX_FACET_ROUNDS) {
+    markTruncated(
+      `facet design (${facetBatchTotal - MAX_FACET_ROUNDS} batch(es) beyond the ${MAX_FACET_ROUNDS}-round cap)`,
+    );
+  }
   const facetJobs: Array<() => Promise<Record<string, unknown> | null>> = [];
+  let facetBatchesDone = 0;
+  input.onProgress?.({
+    stage: "facets",
+    current: 0,
+    total: Math.min(facetBatchTotal, MAX_FACET_ROUNDS),
+  });
   for (let i = 0; i < facetSpecs.length; i += FACET_BATCH_ENTITIES) {
     if (facetJobs.length >= MAX_FACET_ROUNDS) break;
     const batch = facetSpecs.slice(i, i + FACET_BATCH_ENTITIES);
@@ -991,6 +1104,12 @@ export async function runArchitectureDesignAgent(
         facetPrompt,
         JSON.stringify({ entities: batch }, null, 2),
       ).then((raw) => {
+        const known = new Set(
+          facetNodes.map(
+            (node) =>
+              `${typeof node.metadata?.parent === "string" ? node.metadata.parent.toLowerCase() : ""}|${node.name.toLowerCase()}`,
+          ),
+        );
         for (const node of parseDesignNodes(
           asArray(raw?.facets),
           "facet",
@@ -999,24 +1118,47 @@ export async function runArchitectureDesignAgent(
           structuralByPath,
           l1Names,
         )) {
+          const key = `${typeof node.metadata?.parent === "string" ? node.metadata.parent.toLowerCase() : ""}|${node.name.toLowerCase()}`;
+          if (known.has(key)) continue;
+          known.add(key);
           facetNodes.push(node);
         }
+        facetBatchesDone += 1;
+        input.onProgress?.({
+          stage: "facets",
+          current: facetBatchesDone,
+          total: Math.min(facetBatchTotal, MAX_FACET_ROUNDS),
+          detail: batch.map((item) => item.name).join(", "),
+        });
         return raw;
       }),
     );
   }
   await runParallel(facetJobs);
+  if (facetNodes.length > MAX_DESIGN_NODES) {
+    markTruncated(
+      `facet design (${facetNodes.length - MAX_DESIGN_NODES} facet(s) beyond the node cap)`,
+    );
+  }
   facetNodes.length = Math.min(facetNodes.length, MAX_DESIGN_NODES);
+
+  // Complete means: not cancelled, an L0 layer exists, every round that ran
+  // succeeded, and no cap cut remaining work. Anything else is partial and
+  // keeps a retry entry instead of masquerading as finished.
+  const designComplete =
+    !input.signal.aborted && l0Nodes.length > 0 && failedRounds.length === 0 && !truncated;
 
   const designed = [...l0Nodes, ...l1Nodes, ...facetNodes];
   if (designed.length === 0) {
-    await commitProgress([], true);
+    await commitProgress([], false);
     return {
       scan: input.scan,
       designed: [],
       warnings: [...warnings, "Architecture design produced no usable nodes in any round."],
       applied: false,
       complete: false,
+      failedRounds,
+      truncated,
       summary: "Architecture design produced no usable design.",
     };
   }
@@ -1025,15 +1167,17 @@ export async function runArchitectureDesignAgent(
   const systemId = systemNode?.id ?? stableIds.system("project");
   const repaired = repairParents(designed, systemId);
   const scan = buildArchitectureScan(input.scan, repaired);
-  input.onProgress?.(`architecture designed: ${repaired.length} nodes`);
-  // Final commit of the complete design.
-  await commitProgress(repaired, l1RoundsCompleted);
+  input.onProgress?.({ stage: "done", current: repaired.length, total: repaired.length });
+  // Final commit; `complete` follows the round-failure/truncation verdict.
+  await commitProgress(repaired, designComplete);
   return {
     scan,
     designed: repaired,
     warnings,
     applied: true,
-    complete: l1RoundsCompleted,
+    complete: designComplete,
+    failedRounds,
+    truncated,
     summary: `Architecture designed: ${repaired.length} nodes (${l0Nodes.length} L0, ${l1Nodes.length} L1, ${facetNodes.length} facets).`,
   };
 }

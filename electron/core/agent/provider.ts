@@ -15,7 +15,26 @@ export interface CompletionOptions {
   maxTokens?: number;
   json?: boolean;
   signal?: AbortSignal;
+  /**
+   * Idle timeout, not a total deadline: the request is stopped only when no
+   * data (response, stream chunk, delta, or a known Retry-After wait) has
+   * arrived for this long. A long-thinking model that keeps streaming is
+   * never killed for total duration. Defaults to 120s of silence.
+   */
   timeoutMs?: number;
+  /**
+   * Called before a Retry-After wait so the UI can tell the user how long
+   * the provider asked us to wait (already capped) instead of hanging
+   * silently. `retryAfterSeconds` is the provider's original ask.
+   */
+  onRetryWait?: (wait: {
+    waitMs: number;
+    status: number;
+    retryAfterSeconds: number;
+    capped: boolean;
+  }) => void;
+  /** Internal: any inbound activity, used to reset the idle timer. */
+  onActivity?: () => void;
   /** Call-site label used by the LLM diagnostics log, e.g. `plan` or `implement`. */
   phase?: string;
   /** Best-effort token telemetry from the provider response. */
@@ -70,6 +89,8 @@ export class ProviderError extends Error {
     readonly retryAfterSeconds?: number,
     /** Machine-readable failure class, e.g. `empty-stream`; used for retries. */
     readonly code?: string,
+    /** For `idle-timeout`: how many seconds of silence triggered the stop. */
+    readonly idleTimeoutSeconds?: number,
   ) {
     super(message);
     this.name = "ProviderError";
@@ -109,11 +130,13 @@ function providerFailure(response: Response, body: string): ProviderError {
   ]
     .filter(Boolean)
     .join("\n\n");
+  const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get("retry-after"));
   return new ProviderError(
     summary,
     details || undefined,
     response.status,
     providerName || undefined,
+    retryAfterSeconds ?? undefined,
   );
 }
 
@@ -127,6 +150,86 @@ const providerCircuits = new Map<string, ProviderCircuit>();
 const RETRY_DELAYS_MS = [300, 800] as const;
 const CIRCUIT_FAILURE_THRESHOLD = 3;
 const CIRCUIT_OPEN_MS = 30_000;
+/** Default silence budget before a provider request is stopped as idle. */
+export const DEFAULT_IDLE_TIMEOUT_MS = 120_000;
+/**
+ * Hard cap on honoring a provider's Retry-After hint. An uncapped hint once
+ * let the eko path wait silently for ten minutes; beyond the cap we retry
+ * anyway (attempts are bounded) and surface the original ask to the user.
+ */
+export const MAX_RETRY_AFTER_MS = 30_000;
+
+/** Retry-After seconds converted to a wait, capped at MAX_RETRY_AFTER_MS. */
+export function cappedRetryAfterMs(
+  retryAfterSeconds: number,
+  capMs: number = MAX_RETRY_AFTER_MS,
+): number {
+  if (!Number.isFinite(retryAfterSeconds) || retryAfterSeconds <= 0) return 0;
+  return Math.min(retryAfterSeconds * 1000, capMs);
+}
+
+/**
+ * Idle (silence) timer: fires only when `touch()` has not been called for
+ * the full budget. Streaming deltas, response arrival, body chunks and
+ * known Retry-After waits all count as activity, so total duration is
+ * unbounded while the provider is demonstrably alive.
+ */
+export class IdleTimeout {
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
+  timedOut = false;
+
+  constructor(
+    readonly idleMs: number,
+    private readonly onTimeout: () => void,
+  ) {
+    this.arm();
+  }
+
+  private arm(): void {
+    if (this.disposed || this.timedOut) return;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timedOut = true;
+      this.onTimeout();
+    }, this.idleMs);
+    this.timer.unref?.();
+  }
+
+  touch(): void {
+    this.arm();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+  }
+}
+
+export function idleTimeoutError(idleMs: number): ProviderError {
+  const seconds = Math.round(idleMs / 1000);
+  return new ProviderError(
+    `Provider idle timeout: no data received for ${seconds} seconds. The request was stopped because the provider went silent, not because it ran too long in total.`,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "idle-timeout",
+    seconds,
+  );
+}
+
+export function cancelledError(): ProviderError {
+  return new ProviderError(
+    "Provider request was cancelled",
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "cancelled",
+  );
+}
 
 function isTransientStatus(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || status >= 500;
@@ -153,7 +256,7 @@ export function parseRetryAfterSeconds(header: string | null | undefined): numbe
 function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
-      reject(new ProviderError("Provider request was cancelled"));
+      reject(cancelledError());
       return;
     }
     const timer = setTimeout(() => {
@@ -163,7 +266,7 @@ function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
     const abort = (): void => {
       clearTimeout(timer);
       signal.removeEventListener("abort", abort);
-      reject(new ProviderError("Provider request was cancelled"));
+      reject(cancelledError());
     };
     signal.addEventListener("abort", abort, { once: true });
   });
@@ -175,8 +278,16 @@ async function resilientFetch(
   init: RequestInit,
   signal: AbortSignal,
   fetchAttempt: () => Promise<Response> = () => fetch(url, init),
+  onRetryWait?: CompletionOptions["onRetryWait"],
 ): Promise<Response> {
-  const circuitKey = url.replace(/\/$/, "").toLowerCase();
+  // Key the circuit by endpoint AND model: one model's repeated failures
+  // (bad model id, model-specific outage) must not block a different model
+  // served from the same URL. The model is read without the log-preview size
+  // cap because implementation request bodies routinely exceed it. Bodies
+  // without a model field (e.g. Gemini, whose URL already names the model)
+  // fall back to the URL alone.
+  const model = modelFromBody(init.body, Number.POSITIVE_INFINITY)?.trim();
+  const circuitKey = `${url.replace(/\/$/, "").toLowerCase()}\n${model ?? ""}`;
   const circuit = providerCircuits.get(circuitKey) ?? {
     failures: 0,
     openUntil: 0,
@@ -211,133 +322,272 @@ async function resilientFetch(
   if (halfOpen) circuit.probing = true;
   providerCircuits.set(circuitKey, circuit);
 
-  let lastError: unknown;
-  let pendingDelayMs: number | null = null;
-  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
-    // Reset any Retry-After delay chosen on a previous iteration.
-    pendingDelayMs = null;
-    const startedAt = Date.now();
-    try {
-      const response = await fetchAttempt();
-      // A deterministic "no function calling" rejection must not be retried or
-      // hidden behind SDK wrapping: detect it, tag it, and fail fast.
-      if (!response.ok && requestHasTools(init.body)) {
-        const text = await response.text().catch(() => "");
-        if (isToolCallRejection(text)) {
-          markToolsUnsupported();
-          providerCircuits.delete(circuitKey);
-          logLlm({
-            event: "error",
-            url: sanitizeUrl(url),
-            method: (init.method as string) || "GET",
-            attempt: attempt + 1,
+  try {
+    let lastError: unknown;
+    let pendingDelayMs: number | null = null;
+    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+      // Reset any Retry-After delay chosen on a previous iteration.
+      pendingDelayMs = null;
+      const startedAt = Date.now();
+      try {
+        const response = await fetchAttempt();
+        // A deterministic "no function calling" rejection must not be retried or
+        // hidden behind SDK wrapping: detect it, tag it, and fail fast.
+        if (!response.ok && requestHasTools(init.body)) {
+          const text = await response.text().catch(() => "");
+          if (isToolCallRejection(text)) {
+            markToolsUnsupported();
+            providerCircuits.delete(circuitKey);
+            logLlm({
+              event: "error",
+              url: sanitizeUrl(url),
+              method: (init.method as string) || "GET",
+              attempt: attempt + 1,
+              status: response.status,
+              durationMs: Date.now() - startedAt,
+              error: "provider rejected tool calls (function calling)",
+            });
+            throw new ProviderError(
+              TOOLS_UNSUPPORTED_MESSAGE,
+              [
+                `Provider ${response.status} ${response.statusText}`.trim(),
+                `Model: ${modelFromBody(init.body) ?? "unknown"}`,
+                `Raw response:\n${clipPreview(text, 4_000)}`,
+              ]
+                .filter(Boolean)
+                .join("\n\n"),
+              response.status,
+              undefined,
+              undefined,
+              "tools-unsupported",
+            );
+          }
+          // Body was consumed for inspection; hand back an equivalent response.
+          return new Response(text, {
             status: response.status,
-            durationMs: Date.now() - startedAt,
-            error: "provider rejected tool calls (function calling)",
+            statusText: response.statusText,
+            headers: response.headers,
           });
-          throw new ProviderError(
-            TOOLS_UNSUPPORTED_MESSAGE,
-            [
-              `Provider ${response.status} ${response.statusText}`.trim(),
-              `Model: ${modelFromBody(init.body) ?? "unknown"}`,
-              `Raw response:\n${clipPreview(text, 4_000)}`,
-            ]
-              .filter(Boolean)
-              .join("\n\n"),
-            response.status,
-            undefined,
-            undefined,
-            "tools-unsupported",
-          );
         }
-        // Body was consumed for inspection; hand back an equivalent response.
-        return new Response(text, {
-          status: response.status,
-          statusText: response.statusText,
-          headers: response.headers,
-        });
-      }
-      logLlm({
-        event: "http",
-        url: sanitizeUrl(url),
-        method: (init.method as string) || "GET",
-        attempt: attempt + 1,
-        status: response.status,
-        durationMs: Date.now() - startedAt,
-        requestBytes: bodyByteLength(init.body),
-        responseBytes: contentLength(response),
-        model: modelFromBody(init.body),
-      });
-      if (response.ok || !isTransientStatus(response.status)) {
-        providerCircuits.delete(circuitKey);
-        return response;
-      }
-      lastError = new ProviderError(`Provider returned HTTP ${response.status}`);
-      if (attempt === RETRY_DELAYS_MS.length) {
-        circuit.failures += 1;
-        circuit.probing = false;
-        if (circuit.failures >= CIRCUIT_FAILURE_THRESHOLD || halfOpen) {
-          circuit.openUntil = Date.now() + CIRCUIT_OPEN_MS;
-        }
-        providerCircuits.set(circuitKey, circuit);
-        return response;
-      }
-      await response.body?.cancel().catch(() => undefined);
-      // Honor the provider's own retry hint (429 / 5xx) before our backoff.
-      const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get("retry-after"));
-      const delay =
-        retryAfterSeconds !== null ? retryAfterSeconds * 1000 : RETRY_DELAYS_MS[attempt];
-      if (delay > RETRY_DELAYS_MS[attempt]) {
         logLlm({
           event: "http",
           url: sanitizeUrl(url),
           method: (init.method as string) || "GET",
           attempt: attempt + 1,
           status: response.status,
-          error: `waiting ${retryAfterSeconds}s per provider retry-after`,
+          durationMs: Date.now() - startedAt,
+          requestBytes: bodyByteLength(init.body),
+          responseBytes: contentLength(response),
+          model: modelFromBody(init.body),
         });
-      }
-      // Stash the chosen delay for the loop below.
-      pendingDelayMs = delay;
-    } catch (error) {
-      logLlm({
-        event: "error",
-        url: sanitizeUrl(url),
-        method: (init.method as string) || "GET",
-        attempt: attempt + 1,
-        durationMs: Date.now() - startedAt,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      if (signal.aborted) throw error;
-      lastError = error;
-      if (attempt === RETRY_DELAYS_MS.length) {
-        circuit.failures += 1;
-        circuit.probing = false;
-        if (circuit.failures >= CIRCUIT_FAILURE_THRESHOLD || halfOpen) {
-          circuit.openUntil = Date.now() + CIRCUIT_OPEN_MS;
+        if (response.ok || !isTransientStatus(response.status)) {
+          providerCircuits.delete(circuitKey);
+          return response;
         }
-        providerCircuits.set(circuitKey, circuit);
-        throw error;
+        lastError = new ProviderError(`Provider returned HTTP ${response.status}`);
+        if (attempt === RETRY_DELAYS_MS.length) {
+          circuit.failures += 1;
+          circuit.probing = false;
+          if (circuit.failures >= CIRCUIT_FAILURE_THRESHOLD || halfOpen) {
+            circuit.openUntil = Date.now() + CIRCUIT_OPEN_MS;
+          }
+          providerCircuits.set(circuitKey, circuit);
+          return response;
+        }
+        await response.body?.cancel().catch(() => undefined);
+        // Honor the provider's own retry hint (429 / 5xx) before our
+        // backoff, but cap it: an unbounded Retry-After once parked the eko
+        // path for ten silent minutes. The user is told about the wait (and
+        // the original ask) via onRetryWait instead of staring at a spinner.
+        const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get("retry-after"));
+        const delay =
+          retryAfterSeconds !== null
+            ? cappedRetryAfterMs(retryAfterSeconds)
+            : RETRY_DELAYS_MS[attempt];
+        if (retryAfterSeconds !== null && delay > 0) {
+          const capped = delay < retryAfterSeconds * 1000;
+          logLlm({
+            event: "http",
+            url: sanitizeUrl(url),
+            method: (init.method as string) || "GET",
+            attempt: attempt + 1,
+            status: response.status,
+            error: `waiting ${Math.round(delay / 1000)}s per provider retry-after (${retryAfterSeconds}s${capped ? ", capped" : ""})`,
+          });
+          try {
+            onRetryWait?.({
+              waitMs: delay,
+              status: response.status,
+              retryAfterSeconds,
+              capped,
+            });
+          } catch {
+            // A UI callback must never break the retry loop.
+          }
+        }
+        // Stash the chosen delay for the loop below.
+        pendingDelayMs = delay;
+      } catch (error) {
+        logLlm({
+          event: "error",
+          url: sanitizeUrl(url),
+          method: (init.method as string) || "GET",
+          attempt: attempt + 1,
+          durationMs: Date.now() - startedAt,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        if (signal.aborted) throw error;
+        lastError = error;
+        if (attempt === RETRY_DELAYS_MS.length) {
+          circuit.failures += 1;
+          circuit.probing = false;
+          if (circuit.failures >= CIRCUIT_FAILURE_THRESHOLD || halfOpen) {
+            circuit.openUntil = Date.now() + CIRCUIT_OPEN_MS;
+          }
+          providerCircuits.set(circuitKey, circuit);
+          throw error;
+        }
       }
+      await waitForRetry(pendingDelayMs ?? RETRY_DELAYS_MS[attempt] ?? 0, signal);
     }
-    await waitForRetry(pendingDelayMs ?? RETRY_DELAYS_MS[attempt] ?? 0, signal);
+    throw lastError instanceof Error ? lastError : new ProviderError(String(lastError));
+  } finally {
+    // A half-open probe must always release the probing slot, however it
+    // ends: success/failure already delete or re-open the circuit, but an
+    // abort mid-fetch, an abort during the retry wait, or the tools-body
+    // passthrough return would otherwise leave probing=true forever and
+    // every later request would fail with "checking recovery" until the
+    // app restarts. openUntil stays in the past after an abort, so the
+    // next request simply becomes the new probe.
+    if (halfOpen && providerCircuits.get(circuitKey) === circuit) {
+      circuit.probing = false;
+    }
   }
-  throw lastError instanceof Error ? lastError : new ProviderError(String(lastError));
 }
 
-/** Resilient fetch adapter for SDKs that perform their own provider calls. */
-export const resilientProviderFetch: typeof fetch = async (input, init) => {
-  const request = input instanceof Request ? input : null;
-  let url: string;
-  if (typeof input === "string") url = input;
-  else if (input instanceof URL) url = input.href;
-  else url = input.url;
-  const requestInit = init ?? {};
-  const signal = requestInit.signal ?? request?.signal ?? new AbortController().signal;
-  return resilientFetch(url, requestInit, signal, () =>
-    fetch(request ? request.clone() : input, init),
-  );
-};
+/**
+ * Wrap a response body so every chunk resets the idle timer and the timer
+ * is disposed when the body ends, errors, or is cancelled by the reader.
+ */
+function withIdleBody(response: Response, idle: IdleTimeout): Response {
+  if (!response.body) {
+    idle.dispose();
+    return response;
+  }
+  const reader = response.body.getReader();
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const chunk = await reader.read();
+        if (chunk.done) {
+          idle.dispose();
+          controller.close();
+          return;
+        }
+        idle.touch();
+        controller.enqueue(chunk.value);
+      } catch (error) {
+        idle.dispose();
+        controller.error(error);
+      }
+    },
+    async cancel(reason) {
+      idle.dispose();
+      await reader.cancel(reason).catch(() => undefined);
+    },
+  });
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  headers.delete("content-encoding");
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+/**
+ * Fetch wrapper with an idle (silence) timeout: the request aborts only
+ * when no response/body data has arrived for `idleMs`. Used for the eko
+ * SDK path, which previously had no request timeout at all — a hung stream
+ * left the session in "implementing" forever. The caller's own signal is
+ * honored alongside the idle controller.
+ */
+export function createIdleTimeoutFetch(
+  base: typeof fetch,
+  idleMs: number = DEFAULT_IDLE_TIMEOUT_MS,
+): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = input instanceof Request ? input : null;
+    const controller = new AbortController();
+    const idle = new IdleTimeout(idleMs, () => controller.abort(idleTimeoutError(idleMs)));
+    const callerSignal = init?.signal ?? request?.signal;
+    const signal = callerSignal
+      ? AbortSignal.any([callerSignal, controller.signal])
+      : controller.signal;
+    try {
+      const response = await base(input, { ...init, signal });
+      idle.touch();
+      return withIdleBody(response, idle);
+    } catch (error) {
+      idle.dispose();
+      if (idle.timedOut && !callerSignal?.aborted) throw idleTimeoutError(idleMs);
+      throw error;
+    }
+  }) as typeof fetch;
+}
+
+/**
+ * Resilient fetch adapter for SDKs that perform their own provider calls
+ * (the eko implementation loop). Circuit breaking + capped Retry-After come
+ * from resilientFetch; the idle timeout guarantees a silent/hung stream
+ * cannot park the implementation forever, while a steadily streaming long
+ * thinking turn is never killed for total duration.
+ */
+export function createResilientProviderFetch(
+  onRetryWait?: CompletionOptions["onRetryWait"],
+): typeof fetch {
+  return async (input, init) => {
+    const request = input instanceof Request ? input : null;
+    let url: string;
+    if (typeof input === "string") url = input;
+    else if (input instanceof URL) url = input.href;
+    else url = input.url;
+    const requestInit = init ?? {};
+    const callerSignal = requestInit.signal ?? request?.signal;
+    const controller = new AbortController();
+    const idle = new IdleTimeout(DEFAULT_IDLE_TIMEOUT_MS, () =>
+      controller.abort(idleTimeoutError(DEFAULT_IDLE_TIMEOUT_MS)),
+    );
+    const signal = callerSignal
+      ? AbortSignal.any([callerSignal, controller.signal])
+      : controller.signal;
+    try {
+      const response = await resilientFetch(
+        url,
+        { ...requestInit, signal },
+        signal,
+        () => fetch(request ? request.clone() : input, { ...init, signal }),
+        // A known Retry-After wait is provider activity, not silence; the
+        // caller is also told so the UI can announce the capped wait.
+        (wait) => {
+          idle.touch();
+          onRetryWait?.(wait);
+        },
+      );
+      idle.touch();
+      return withIdleBody(response, idle);
+    } catch (error) {
+      idle.dispose();
+      if (idle.timedOut && !callerSignal?.aborted) {
+        throw idleTimeoutError(DEFAULT_IDLE_TIMEOUT_MS);
+      }
+      throw error;
+    }
+  };
+}
+
+export const resilientProviderFetch: typeof fetch = createResilientProviderFetch();
 
 function bodyByteLength(body: unknown): number | undefined {
   if (typeof body === "string") return Buffer.byteLength(body, "utf8");
@@ -351,9 +601,14 @@ function contentLength(response: Response): number | undefined {
   return Number.isFinite(value) ? value : undefined;
 }
 
-/** Best-effort model id from an OpenAI-compatible request body (for HTTP logs). */
-function modelFromBody(body: unknown): string | undefined {
-  if (typeof body !== "string" || body.length > 64_000) return undefined;
+/**
+ * Best-effort model id from an OpenAI-compatible request body (for HTTP logs
+ * and the circuit-breaker key). Log callers keep the default size cap; the
+ * circuit key passes an unbounded cap so large implementation bodies still
+ * identify their model.
+ */
+function modelFromBody(body: unknown, maxLength = 64_000): string | undefined {
+  if (typeof body !== "string" || body.length > maxLength) return undefined;
   try {
     const parsed: unknown = JSON.parse(body);
     const model = (parsed as { model?: unknown })?.model;
@@ -1173,6 +1428,9 @@ async function readStream(
     while (!done) {
       const chunk = await reader.read();
       if (chunk.done) break;
+      // Any inbound bytes — even heartbeat/comment events with no delta —
+      // prove the provider is alive and reset the idle timer.
+      options.onActivity?.();
       buffer += decoder.decode(chunk.value, { stream: true });
       // SSE events end with a blank line; tolerate \\r\\n and split chunks.
       let boundary = buffer.search(/\r?\n\r?\n/);
@@ -1313,7 +1571,11 @@ async function request(
     throw new ProviderError("No AI provider is configured. Open Settings → AI Provider.");
   }
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 120_000);
+  // Idle timeout, not a total deadline: silence longer than the budget stops
+  // the request, but a model that keeps streaming thinking/text for longer
+  // than the budget in total is left alone.
+  const idleMs = options.timeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+  const idle = new IdleTimeout(idleMs, () => controller.abort(idleTimeoutError(idleMs)));
   const signal = options.signal
     ? AbortSignal.any([options.signal, controller.signal])
     : controller.signal;
@@ -1338,6 +1600,24 @@ async function request(
     onUsage: (usage) => {
       lastUsage = usage;
     },
+    onDelta: options.onDelta
+      ? (delta) => {
+          idle.touch();
+          options.onDelta?.(delta);
+        }
+      : undefined,
+    onReasoning: options.onReasoning
+      ? (delta) => {
+          idle.touch();
+          options.onReasoning?.(delta);
+        }
+      : undefined,
+    onActivity: () => idle.touch(),
+  };
+  const onRetryWait: CompletionOptions["onRetryWait"] = (wait) => {
+    // A known Retry-After wait is not provider silence.
+    idle.touch();
+    options.onRetryWait?.(wait);
   };
   const forwardUsage = (): void => {
     if (!lastUsage || !options.onUsage) return;
@@ -1372,7 +1652,8 @@ async function request(
       body: JSON.stringify(body),
       signal,
     });
-    let response = await resilientFetch(url, fetchBody(), signal);
+    let response = await resilientFetch(url, fetchBody(), signal, undefined, onRetryWait);
+    idle.touch();
     // Some endpoints reject optional fields (response_format, reasoning,
     // temperature, thinking). Retry once per field; the caller still validates
     // JSON, so dropping them is safe.
@@ -1383,7 +1664,7 @@ async function request(
       deleteBodyField(body, field);
       droppedFields = [...droppedFields, field];
       logLlm({ event: "http", ...callBase, status: 400, error: `retrying without ${field}` });
-      response = await resilientFetch(url, fetchBody(), signal);
+      response = await resilientFetch(url, fetchBody(), signal, undefined, onRetryWait);
     }
     if (!response.ok) {
       const text = await response.text().catch(() => "");
@@ -1395,7 +1676,7 @@ async function request(
         response,
         loggedOptions,
         callBase,
-        () => resilientFetch(url, fetchBody(), signal),
+        () => resilientFetch(url, fetchBody(), signal, undefined, onRetryWait),
         diagnostics,
         protocol,
       );
@@ -1414,7 +1695,8 @@ async function request(
       });
       return text;
     }
-    const refetchJson = (): Promise<Response> => resilientFetch(url, fetchBody(), signal);
+    const refetchJson = (): Promise<Response> =>
+      resilientFetch(url, fetchBody(), signal, undefined, onRetryWait);
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       const attemptResponse = attempt === 1 ? response : await refetchJson();
       const rawBody = await attemptResponse.text();
@@ -1470,13 +1752,19 @@ async function request(
           error instanceof ProviderError ? clipPreview(error.details ?? "", 4_000) : undefined,
       });
     }
+    // Distinguish the three ways an abort can arrive: the user's Stop, the
+    // idle (silence) timeout, and anything else. They used to share one
+    // "cancelled or timed out" message, so a long-thinking model killed by
+    // the old total deadline looked exactly like a user cancellation.
+    if (options.signal?.aborted) throw cancelledError();
+    if (idle.timedOut) throw idleTimeoutError(idleMs);
     if (error instanceof ProviderError) throw error;
     if (error instanceof Error && error.name === "AbortError") {
-      throw new ProviderError("Provider request was cancelled or timed out");
+      throw cancelledError();
     }
     throw new ProviderError(error instanceof Error ? error.message : String(error));
   } finally {
-    clearTimeout(timeout);
+    idle.dispose();
   }
 }
 

@@ -1,11 +1,24 @@
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
 import type { ArchOp, ArchSnapshot, Intent } from "../../../shared/ledger/types";
 import type { ReuseCandidate, ReusePlan } from "../../../shared/ipc";
+import {
+  formatApprovedWriteScope,
+  normalizeScopePaths,
+  outOfScopeMessage,
+} from "./implementation-scope";
 import { applyUnifiedPatchFile, parseUnifiedPatch } from "./patch";
 import { normalizeProjectPath } from "./path-safety";
 import type { ProviderConfig } from "./provider";
-import { resilientProviderFetch } from "./provider";
+import { createResilientProviderFetch, resilientProviderFetch } from "./provider";
 import { runShell, shellResultText } from "./shell";
 import { runProjectChecks } from "../verify/verify";
 import { grepFiles, globFiles } from "./code-search";
@@ -38,16 +51,105 @@ export interface StagedEdit {
 export class StagedWorkspace {
   private readonly root: string;
   private readonly maxBytes: number;
+  /**
+   * Exact paths the write tools may stage, or null when the caller supplied
+   * no scope (legacy unrestricted staging; the session still enforces its
+   * scope at commit time). An empty set denies every write. Reads are never
+   * scope-restricted.
+   */
+  private readonly allowedPaths: ReadonlySet<string> | null;
   private readonly staged = new Map<string, { content: string | null }>();
   private readonly diskWrites = new Set<string>();
+  /** Write-tool calls made during this run (seeding retained edits excluded). */
+  private touchedCount = 0;
 
-  constructor(root: string, maxBytes = MAX_STAGED_BYTES) {
+  constructor(root: string, maxBytes = MAX_STAGED_BYTES, allowedPaths?: Iterable<string>) {
     this.root = root;
     this.maxBytes = maxBytes;
+    this.allowedPaths = allowedPaths === undefined ? null : normalizeScopePaths(allowedPaths);
+  }
+
+  /**
+   * Reject an out-of-scope write at tool-call time, with the approved range
+   * in the message, so the model redirects the edit instead of spending its
+   * step budget on a batch the session would refuse whole at commit time.
+   * `relative` must already be canonical (normalizeProjectPath output), the
+   * same form the commit-time scope check compares against.
+   */
+  private assertInScope(relative: string): void {
+    if (this.allowedPaths && !this.allowedPaths.has(relative)) {
+      throw new Error(outOfScopeMessage(relative, this.allowedPaths));
+    }
   }
 
   get size(): number {
     return this.staged.size;
+  }
+
+  /** Staging calls made by the agent in this run; seeded edits do not count. */
+  get touched(): number {
+    return this.touchedCount;
+  }
+
+  /**
+   * Seed edits retained from a previous failed attempt so a retry fixes them
+   * in place instead of re-deriving the change. Scope is still enforced.
+   */
+  seed(edits: readonly StagedEdit[]): void {
+    for (const edit of edits) {
+      const relative = normalizeProjectPath(edit.path);
+      this.assertInScope(relative);
+      if (edit.delete === true || edit.content === undefined) {
+        this.staged.set(relative, { content: null });
+      } else {
+        if (Buffer.byteLength(edit.content, "utf8") > this.maxBytes) {
+          throw new Error(
+            `Content exceeds the ${Math.round(this.maxBytes / 1024)} KB edit limit: ${relative}`,
+          );
+        }
+        this.staged.set(relative, { content: edit.content });
+      }
+      this.diskWrites.add(relative);
+    }
+  }
+
+  /**
+   * Materialize the staged edits onto disk for the duration of `run`, then
+   * restore the exact prior disk state. Project checks and shell commands
+   * must judge the NEW code, not the pre-edit snapshot; restoring afterwards
+   * keeps the session's original-content baselines (read from this workspace
+   * after the run) intact.
+   */
+  async withMaterialized<T>(run: () => Promise<T>): Promise<T> {
+    const snapshot = new Map<string, Buffer | null>();
+    for (const [relative, value] of this.staged) {
+      const absolute = join(this.root, relative);
+      if (!snapshot.has(absolute)) {
+        snapshot.set(absolute, existsSync(absolute) ? readFileSync(absolute) : null);
+      }
+      if (value.content === null) {
+        if (existsSync(absolute)) unlinkSync(absolute);
+      } else {
+        mkdirSync(dirname(absolute), { recursive: true });
+        writeFileSync(absolute, value.content, "utf8");
+      }
+    }
+    try {
+      return await run();
+    } finally {
+      for (const [absolute, original] of snapshot) {
+        try {
+          if (original === null) {
+            if (existsSync(absolute)) unlinkSync(absolute);
+          } else {
+            mkdirSync(dirname(absolute), { recursive: true });
+            writeFileSync(absolute, original);
+          }
+        } catch {
+          // Best effort: the workspace is disposable either way.
+        }
+      }
+    }
   }
 
   read(path: string): string {
@@ -79,6 +181,7 @@ export class StagedWorkspace {
 
   stageWrite(path: string, content: string): { path: string; bytes: number } {
     const relative = normalizeProjectPath(path);
+    this.assertInScope(relative);
     const bytes = Buffer.byteLength(content, "utf8");
     if (bytes > this.maxBytes) {
       throw new Error(
@@ -87,16 +190,19 @@ export class StagedWorkspace {
     }
     this.staged.set(relative, { content });
     this.diskWrites.add(relative);
+    this.touchedCount += 1;
     return { path: relative, bytes };
   }
 
   stageDelete(path: string): { path: string; existed: boolean } {
     const relative = normalizeProjectPath(path);
+    this.assertInScope(relative);
     const existed = this.staged.has(relative)
       ? this.staged.get(relative)?.content !== null
       : existsSync(join(this.root, relative));
     this.staged.set(relative, { content: null });
     this.diskWrites.add(relative);
+    this.touchedCount += 1;
     return { path: relative, existed };
   }
 
@@ -110,6 +216,9 @@ export class StagedWorkspace {
     fallbackPath?: string,
   ): Array<{ path: string; isNew: boolean; isDelete: boolean }> {
     const files = parseUnifiedPatch(patchText, fallbackPath);
+    // Scope-check every target before staging any of them, so a multi-file
+    // patch with one out-of-scope file stages nothing instead of half a patch.
+    for (const file of files) this.assertInScope(file.path);
     const results: Array<{ path: string; isNew: boolean; isDelete: boolean }> = [];
     for (const file of files) {
       const pending = this.staged.get(file.path);
@@ -229,6 +338,22 @@ export interface EkoCoderInput {
   snapshot: ArchSnapshot;
   intent: Intent;
   ops: ArchOp[];
+  /**
+   * Exact write whitelist for this run: the same scope the session enforces
+   * when committing the staged edits (the full implementationScopePaths set
+   * for a single worker, or the worker's implementationTaskPaths set when
+   * tasks are split). It is injected into the task and enforced immediately
+   * by write_file / apply_patch / delete_file. Omit only for legacy callers
+   * with no scope to enforce; an empty list denies every write.
+   */
+  allowedPaths?: readonly string[];
+  /**
+   * Edits retained from a previous failed attempt, seeded into the staging
+   * area before the run so the agent fixes them in place. They are returned
+   * in the result edits even if untouched; the empty-staging continuation
+   * keys off staging calls made during this run, not the seed.
+   */
+  initialEdits?: readonly StagedEdit[];
   reusePlan: ReusePlan | null;
   searchCode: (query: string, limit?: number) => ReuseCandidate[] | Promise<ReuseCandidate[]>;
   /** LSP symbol lookup for the `lsp_symbols` tool. Returns symbols filtered by path and optional name query. */
@@ -259,6 +384,10 @@ export interface EkoCoderInput {
   /** Compress shell tool output through the RTK proxy when enabled in settings. */
   rtk?: boolean;
   onProgress?: (message: string) => void;
+  /** Tool-step progress within the 32-step budget (resets on continuation). */
+  onStep?: (step: number, total: number) => void;
+  /** Provider Retry-After wait (capped) so the UI can announce it. */
+  onRetryWait?: import("./provider").CompletionOptions["onRetryWait"];
   /** Cumulative assistant text from Eko, forwarded as a transient chat stream. */
   onText?: (text: string, done: boolean) => void;
   /** Cumulative thinking text from reasoning models, forwarded separately. */
@@ -409,7 +538,19 @@ export async function runEkoCoder(
     );
   }
 
-  const workspace = new StagedWorkspace(input.root);
+  const allowedPaths =
+    input.allowedPaths === undefined ? null : normalizeScopePaths(input.allowedPaths);
+  const workspace = new StagedWorkspace(input.root, MAX_STAGED_BYTES, allowedPaths ?? undefined);
+  if (input.initialEdits?.length) workspace.seed(input.initialEdits);
+  // Tell the model the exact whitelist up front (same set the tools enforce
+  // and the session re-checks at commit time) so it plans inside the scope
+  // instead of inventing helper files that get the whole batch rejected.
+  const taskWithScope = allowedPaths
+    ? `${input.task}\n\n${formatApprovedWriteScope(allowedPaths)}`
+    : input.task;
+  const scopeNote = allowedPaths
+    ? " Only paths listed in the task's APPROVED WRITE SCOPE block are accepted; any other path is rejected immediately with the approved list."
+    : "";
   const warnings: string[] = [];
   // Write-tool failures from this run, kept so an empty result can explain
   // itself (and feed the continuation prompt) instead of surfacing as a
@@ -726,8 +867,7 @@ export async function runEkoCoder(
     },
     {
       name: "write_file",
-      description:
-        "Stage a complete file (not a diff). Nothing touches disk until the run finishes and the approval-bound writer applies the staged edits.",
+      description: `Stage a complete file (not a diff). Nothing touches disk until the run finishes and the approval-bound writer applies the staged edits.${scopeNote}`,
       parameters: {
         type: "object",
         properties: {
@@ -753,8 +893,7 @@ export async function runEkoCoder(
     },
     {
       name: "apply_patch",
-      description:
-        "Stage a unified diff for one or more existing files. Standard ---/+++ headers select the paths; with hunk-only patches pass path. Nothing touches disk until the run finishes.",
+      description: `Stage a unified diff for one or more existing files. Standard ---/+++ headers select the paths; with hunk-only patches pass path. Nothing touches disk until the run finishes.${scopeNote}`,
       parameters: {
         type: "object",
         properties: {
@@ -822,14 +961,17 @@ export async function runEkoCoder(
             : undefined;
         if (!command.trim()) return toolResult("Error: command is required", true);
         try {
-          const result = await runShell({
-            root: input.root,
-            command,
-            cwd: cwd || undefined,
-            timeoutMs,
-            signal: input.signal,
-            rtk: input.rtk,
-          });
+          // Materialize staged edits so tests/builds judge the new code.
+          const result = await workspace.withMaterialized(() =>
+            runShell({
+              root: input.root,
+              command,
+              cwd: cwd || undefined,
+              timeoutMs,
+              signal: input.signal,
+              rtk: input.rtk,
+            }),
+          );
           return toolResult(
             shellResultText(result),
             result.exitCode !== 0 && !result.timedOut ? true : false,
@@ -844,7 +986,7 @@ export async function runEkoCoder(
     },
     {
       name: "delete_file",
-      description: "Stage deletion of a project file. Applied only after the run completes.",
+      description: `Stage deletion of a project file. Applied only after the run completes.${scopeNote}`,
       parameters: {
         type: "object",
         properties: { path: { type: "string", description: "Project-relative file path." } },
@@ -914,7 +1056,11 @@ export async function runEkoCoder(
       parameters: { type: "object", properties: {} },
       async execute() {
         try {
-          const checks = await runProjectChecks(input.root);
+          // Materialize staged edits so checks judge the new code, then
+          // restore the pre-edit disk state for the session's baselines.
+          const checks = await workspace.withMaterialized(() =>
+            runProjectChecks(input.root, input.signal),
+          );
           if (checks.length === 0) return toolResult("No project checks to run.");
           const lines = checks.map((check) => {
             const detail = check.detail.slice(0, 2_000);
@@ -1027,6 +1173,7 @@ export async function runEkoCoder(
         signal: input.signal,
       });
       if (pre.blocked) return toolResult(`Error: ${pre.message}`, true);
+      if (input.signal.aborted) return toolResult("Error: cancelled", true);
       const result = await tool.execute?.(args, undefined as never, undefined as never);
       if (result === undefined) return toolResult("Error: tool produced no result", true);
       if (
@@ -1041,6 +1188,9 @@ export async function runEkoCoder(
           .trim();
         if (text && writeErrors.length < 8) writeErrors.push(`${tool.name}: ${clip(text, 300)}`);
       }
+      // A cancelled run skips post hooks entirely: they are informational,
+      // and serially waiting on them after Stop only delays teardown.
+      if (input.signal.aborted) return result;
       const post = await runHooks({
         root: input.root,
         event: "postToolUse",
@@ -1073,6 +1223,8 @@ export async function runEkoCoder(
     }
   }
   const runOnce = async (taskText: string): Promise<string> => {
+    let stepCount = 0;
+    input.onStep?.(0, MAX_EKO_STEPS);
     const agent = new JinAgent({
       name: "jin_coder",
       description:
@@ -1091,7 +1243,10 @@ export async function runEkoCoder(
       llms: {
         default: {
           ...ekoLlmConfig(input),
-          fetch: withImageFetch(resilientProviderFetch, input.images ?? []),
+          fetch: withImageFetch(
+            createResilientProviderFetch(input.onRetryWait),
+            input.images ?? [],
+          ),
         },
       },
       agents: [agent],
@@ -1107,6 +1262,8 @@ export async function runEkoCoder(
               input.onText?.(message.text, Boolean(message.streamDone));
             }
           } else if (message.type === "tool_use" && typeof message.toolName === "string") {
+            stepCount = Math.min(MAX_EKO_STEPS, stepCount + 1);
+            input.onStep?.(stepCount, MAX_EKO_STEPS);
             input.onProgress?.(`Eko: ${message.toolName}`);
             input.onActivity?.({
               tool: message.toolName,
@@ -1173,25 +1330,34 @@ export async function runEkoCoder(
   // Failing the whole implementation at that point wastes the run, so give
   // the agent one continuation with the failure spelled out. The staged
   // workspace is shared, so partial progress from the first run is kept.
-  let summary = await runOnce(input.task);
+  let summary = await runOnce(taskWithScope);
   const unfinished = summary.trim() === "Unfinished";
-  if (!input.signal.aborted && (unfinished || workspace.toEdits().length === 0)) {
+  if (!input.signal.aborted && (unfinished || workspace.touched === 0)) {
     warnings.push(
       unfinished
         ? "Eko exhausted its step budget before finishing; continuing once with a fresh budget."
-        : "Eko completed without staging any file changes; continuing once with explicit feedback.",
+        : workspace.toEdits().length > 0
+          ? "Eko left the retained staged edits untouched; continuing once with explicit feedback."
+          : "Eko completed without staging any file changes; continuing once with explicit feedback.",
     );
     input.onProgress?.("Eko: no staged changes yet, continuing");
     const feedback = [
       "CONTINUATION REQUIRED: the previous run ended without completing the implementation.",
       workspace.toEdits().length === 0
         ? "No file changes have been staged so far. Describing the change in text does not count; you must stage it with the write_file / apply_patch / delete_file tools."
-        : `Files staged so far: ${workspace
-            .toEdits()
-            .map((edit) => edit.path)
-            .join(
-              ", ",
-            )}. Finish the remaining work; do not redo staged files unless they are wrong.`,
+        : workspace.touched === 0
+          ? `The retained edits from the previous failed attempt (${workspace
+              .toEdits()
+              .map((edit) => edit.path)
+              .join(
+                ", ",
+              )}) are seeded in your staging area but you did not change anything. Apply the fix the failure evidence calls for with the write_file / apply_patch / delete_file tools; describing it in text does not count.`
+          : `Files staged so far: ${workspace
+              .toEdits()
+              .map((edit) => edit.path)
+              .join(
+                ", ",
+              )}. Finish the remaining work; do not redo staged files unless they are wrong.`,
       writeErrors.length > 0
         ? `Write attempts that failed in the previous run (fix these instead of repeating them):\n${writeErrors.join("\n")}`
         : "",
@@ -1202,7 +1368,7 @@ export async function runEkoCoder(
     ]
       .filter(Boolean)
       .join("\n\n");
-    summary = await runOnce(`${input.task}\n\n${feedback}`);
+    summary = await runOnce(`${taskWithScope}\n\n${feedback}`);
   }
   const edits = workspace.toEdits();
   if (edits.length === 0) {

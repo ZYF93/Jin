@@ -27,6 +27,7 @@ import {
   hasFailedDrift,
   latestImplementation,
 } from "../../shared/arch/conformance";
+import { visibleChecks } from "../../shared/chat";
 import type { ProposalView } from "../../shared/ipc";
 import { isProviderConfigured } from "../../shared/provider";
 import { useT } from "../lib/i18n";
@@ -43,7 +44,6 @@ import {
   localizeEvidence,
   localizeReuseReason,
   localizeReuseSummary,
-  nextOrdinal,
   ordinalLabel,
   riskText,
   statusLabel,
@@ -126,20 +126,17 @@ function DiffStat({ proposal }: { proposal: ProposalView }) {
 
 function ProposalCard({ proposal }: { proposal: ProposalView }) {
   const t = useT();
-  const app = useJin((state) => state.app);
   const reviewOpen = useJin((state) => state.reviewOpen);
   const setReviewOpen = useJin((state) => state.setReviewOpen);
   const rejectProposal = useJin((state) => state.rejectProposal);
   const busy = useJin((state) => state.busy);
   const stale = proposal.status === "stale";
-  const ordinal = ordinalLabel(nextOrdinal(app?.snapshot));
+  const ordinal = ordinalLabel(proposal.ordinal);
 
-  // Aggregate approved, project-relative write paths from the task list, in
-  // first-seen order, deduplicated.
-  const whitelist = new Set<string>();
-  for (const task of proposal.intent.tasks ?? []) {
-    for (const file of task.files ?? []) whitelist.add(file);
-  }
+  // The exact authorization approval grants (task files + op/touch/
+  // node-intent files + auto test companions), computed backend-side by
+  // the same scope function implementation enforces.
+  const whitelist = new Set<string>(proposal.authorizedPaths ?? []);
   const [showWhitelist, setShowWhitelist] = useState(false);
 
   const changeFor = (path: string): string => {
@@ -270,6 +267,8 @@ function ImplementationChecks({ version }: { version: VersionState }) {
   const last = snapshot ? latestImplementation(snapshot, version) : null;
   if (!last) return null;
   const checks = last.checks ?? [];
+  // Failures first: a capped view must never hide a failed check.
+  const { visible, hidden, hiddenFailures } = visibleChecks(checks, 4);
   const failed = failedConformance(last);
   return (
     <div className="mt-2.5 space-y-1">
@@ -279,7 +278,7 @@ function ImplementationChecks({ version }: { version: VersionState }) {
           commit: last.gitCommit || t("intent.uncommitted"),
         })}
       </div>
-      {checks.slice(0, 4).map((check) => (
+      {visible.map((check) => (
         <div key={`${last.id}:${check.name}`} className="flex items-start gap-1.5 text-[11.5px]">
           {check.status === "pass" ? (
             <CheckCircle2 size={12} className="mt-0.5 shrink-0 text-[var(--success)]" />
@@ -296,6 +295,13 @@ function ImplementationChecks({ version }: { version: VersionState }) {
           </span>
         </div>
       ))}
+      {hidden > 0 ? (
+        <div className="pl-[18px] text-[11px] text-[var(--faint)]">
+          {hiddenFailures > 0
+            ? t("intent.checksHiddenFailures", { count: hidden, failures: hiddenFailures })
+            : t("intent.checksHidden", { count: hidden })}
+        </div>
+      ) : null}
       {failed.length > 0 ? (
         <div className="space-y-0.5 pl-[18px]">
           {failed.slice(0, 3).map((result, index) => (

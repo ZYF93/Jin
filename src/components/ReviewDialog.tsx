@@ -3,22 +3,27 @@ import {
   CheckCircle2,
   GitPullRequest,
   Layers3,
+  Pencil,
+  RefreshCw,
   ShieldCheck,
   X,
   XCircle,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { EdgeChange, NodeChange, RiskHint } from "../../shared/arch/diff";
 import type { MessageKey } from "../../shared/i18n";
-import type { ProposalView } from "../../shared/ipc";
+import type { ProposalRevisionDiff, ProposalView } from "../../shared/ipc";
+import { isEmptyRevisionDiff } from "../../shared/plan-revision-diff";
 import { useT } from "../lib/i18n";
 import {
+  diffVisibleCounts,
   formatRelative,
   isReviewing,
   localizeReuseReason,
   localizeReuseSummary,
-  nextOrdinal,
   ordinalLabel,
+  proposalTaskIssues,
+  proposalWarnings,
   riskText,
 } from "../lib/utils";
 import { useJin } from "../state/useJin";
@@ -351,17 +356,19 @@ function DiffChangesSection({
   proposal: ProposalView;
   t: (key: MessageKey, params?: import("../../shared/i18n").TranslationParams) => string;
 }) {
-  const [expanded, setExpanded] = useState(true);
   const nodeChanges = Object.values(proposal.diff.nodes);
   const edgeChanges = Object.values(proposal.diff.edges);
   const total = nodeChanges.length + edgeChanges.length;
+  // Long lists start as a 10-row preview; expanding reveals every row.
+  const [expanded, setExpanded] = useState(total <= 14);
   if (total === 0) return null;
-  const shown = total > 14 ? 10 : total;
-  const nodeShown = nodeChanges.slice(0, shown);
-  const edgeShown = edgeChanges.slice(
-    0,
-    shown > nodeChanges.length ? shown - nodeChanges.length : shown,
-  );
+  const {
+    nodeShown: nodeCount,
+    edgeShown: edgeCount,
+    hidden,
+  } = diffVisibleCounts(nodeChanges.length, edgeChanges.length, expanded);
+  const nodeShown = nodeChanges.slice(0, nodeCount);
+  const edgeShown = edgeChanges.slice(0, edgeCount);
   return (
     <section>
       <div className="mb-1.5 flex items-center gap-2">
@@ -378,7 +385,7 @@ function DiffChangesSection({
       <p className="mb-2 text-[10.5px] leading-relaxed text-[var(--faint)]">
         {t("review.nodeChangesHint")}
       </p>
-      {expanded ? (
+      {expanded || hidden < total ? (
         <div className="space-y-1">
           {nodeShown.map((change) => (
             <NodeChangeRow key={change.id} change={change} t={t} />
@@ -391,10 +398,15 @@ function DiffChangesSection({
               t={t}
             />
           ))}
-          {total > shown ? (
-            <div className="text-[10.5px] text-[var(--faint)]">
-              {t("review.moreChanges", { count: total - shown })}
-            </div>
+          {hidden > 0 ? (
+            <button
+              type="button"
+              className="text-[11px] font-medium text-[var(--accent)] hover:underline"
+              onClick={() => setExpanded(true)}
+            >
+              {t("review.moreChanges", { count: hidden })} ·{" "}
+              {t("review.expandAll", { count: total })}
+            </button>
           ) : null}
         </div>
       ) : (
@@ -403,6 +415,87 @@ function DiffChangesSection({
         </div>
       )}
     </section>
+  );
+}
+
+/**
+ * Old-vs-new summary for a revised proposal (request-changes / stale
+ * re-plan): what moved since the version the reviewer already read, so
+ * re-review can focus on the delta instead of the whole plan.
+ */
+function RevisionDiffSection({ diff }: { diff: ProposalRevisionDiff }) {
+  const t = useT();
+  const lines: string[] = [];
+  if (diff.titleChanged || diff.goalChanged) lines.push(t("review.revisionTitleGoal"));
+  for (const title of diff.tasksAdded) lines.push(t("review.revisionTaskAdded", { title }));
+  for (const title of diff.tasksRemoved) lines.push(t("review.revisionTaskRemoved", { title }));
+  for (const task of diff.tasksChanged) {
+    lines.push(
+      t("review.revisionTaskChanged", {
+        title: task.title,
+        changes: task.changes
+          .map((change) =>
+            t(
+              change === "files" ? "review.revisionChangeFiles" : "review.revisionChangeAcceptance",
+            ),
+          )
+          .join(", "),
+      }),
+    );
+  }
+  if (diff.filesAdded.length)
+    lines.push(t("review.revisionFilesAdded", { paths: diff.filesAdded.join(", ") }));
+  if (diff.filesRemoved.length)
+    lines.push(t("review.revisionFilesRemoved", { paths: diff.filesRemoved.join(", ") }));
+  if (diff.opsAdded.length)
+    lines.push(t("review.revisionOpsAdded", { ops: diff.opsAdded.join(", ") }));
+  if (diff.opsRemoved.length)
+    lines.push(t("review.revisionOpsRemoved", { ops: diff.opsRemoved.join(", ") }));
+  if (
+    diff.nodeIntentsChanged.length ||
+    diff.nodeIntentsAdded.length ||
+    diff.nodeIntentsRemoved.length
+  )
+    lines.push(
+      t("review.revisionNodeIntents", {
+        changed: diff.nodeIntentsChanged.join(", ") || "-",
+        added: diff.nodeIntentsAdded.join(", ") || "-",
+        removed: diff.nodeIntentsRemoved.join(", ") || "-",
+      }),
+    );
+  return (
+    <div className="rounded-lg border border-[var(--accent)]/35 bg-[var(--accent)]/[0.06] p-3">
+      <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--accent)]">
+        <RefreshCw size={13} />
+        {t("review.revisionTitle")}
+      </div>
+      {diff.feedback ? (
+        <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--muted)]">
+          {t("review.revisionFeedback", { feedback: diff.feedback })}
+        </p>
+      ) : null}
+      {isEmptyRevisionDiff(diff) ? (
+        <p className="mt-1.5 text-[11.5px] leading-relaxed text-[var(--text)]">
+          {t("review.revisionEmpty")}
+        </p>
+      ) : (
+        <ul className="mt-1.5 space-y-1">
+          {lines.map((line, index) => (
+            <li
+              key={index}
+              className="text-[11.5px] leading-relaxed break-words text-[var(--text)]"
+            >
+              {line}
+            </li>
+          ))}
+        </ul>
+      )}
+      {diff.tasksUnchanged > 0 ? (
+        <p className="mt-1.5 text-[11px] text-[var(--faint)]">
+          {t("review.revisionTasksUnchanged", { count: diff.tasksUnchanged })}
+        </p>
+      ) : null}
+    </div>
   );
 }
 
@@ -421,14 +514,66 @@ function ReviewDetails({ proposal }: { proposal: ProposalView }) {
   }
   const groupedL1 = l1Order.map((l1Id) => ({ l1Id, nodeIntents: l1Intents.get(l1Id) ?? [] }));
 
+  const warnings = proposalWarnings(proposal);
+  const taskCheck = proposalTaskIssues(proposal);
+  const issueByTask = new Map(taskCheck.issues.map((issue) => [issue.taskId, issue]));
+
   return (
     <div className="space-y-4 p-4">
+      {proposal.revisionDiff ? <RevisionDiffSection diff={proposal.revisionDiff} /> : null}
+
+      {warnings.length > 0 ? (
+        <div className="rounded-lg border border-[var(--warning)]/35 bg-[var(--warning)]/[0.07] p-3">
+          <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--warning)]">
+            <AlertTriangle size={13} />
+            {t("review.warningsTitle", { count: warnings.length })}
+          </div>
+          <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--muted)]">
+            {t("review.warningsHint")}
+          </p>
+          <ul className="mt-1.5 space-y-1">
+            {warnings.map((warning, index) => (
+              <li
+                key={index}
+                className="flex items-start gap-1.5 text-[11.5px] leading-relaxed text-[var(--text)]"
+              >
+                <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-[var(--warning)]" />
+                <span className="min-w-0 break-words">{warning}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {taskCheck.blocked ? (
+        <div className="rounded-lg border border-[var(--danger)]/35 bg-[var(--danger)]/[0.07] p-3">
+          <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--danger)]">
+            <XCircle size={13} />
+            {t("review.planIncomplete")}
+          </div>
+          <ul className="mt-1.5 space-y-1 text-[11.5px] leading-relaxed text-[var(--muted)]">
+            {taskCheck.noTasks ? <li>{t("review.planNoTasks")}</li> : null}
+            {taskCheck.issues.map((issue) => (
+              <li key={issue.taskId}>
+                <span className="font-medium text-[var(--text)]">{issue.title}</span>
+                {issue.missingFiles ? <> — {t("review.taskMissingFiles")}</> : null}
+                {issue.missingAcceptance ? <> — {t("review.taskMissingAcceptance")}</> : null}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
       {stale ? (
         <div className="rounded-lg border border-[var(--danger)]/30 bg-[var(--danger)]/[0.06] p-3 text-[11.5px] leading-relaxed text-[var(--muted)]">
           <strong className="font-semibold text-[var(--danger)]">
             {t("review.staleBannerStrong")}
           </strong>{" "}
-          {t("review.staleBanner")}
+          {proposal.staleReason === "code"
+            ? t("review.staleCodeBanner", {
+                paths: (proposal.driftedPaths ?? []).join(", "),
+              })
+            : t("review.staleBanner")}
         </div>
       ) : null}
 
@@ -438,7 +583,7 @@ function ReviewDetails({ proposal }: { proposal: ProposalView }) {
             <GitPullRequest size={11} /> {stale ? t("review.stale") : t("review.inReview")}
           </span>
           <span className="font-mono-ui text-[11px] text-[var(--muted)]">
-            {ordinalLabel(nextOrdinal(proposal.baseSnapshot))}
+            {ordinalLabel(proposal.ordinal)}
           </span>
           <span className="ml-auto font-mono-ui text-[11px] text-[var(--faint)]">
             {formatRelative(proposal.createdAt)}
@@ -471,39 +616,59 @@ function ReviewDetails({ proposal }: { proposal: ProposalView }) {
         </div>
       </div>
 
-      <DiffChangesSection proposal={proposal} t={t} />
+      <DiffChangesSection key={proposal.id} proposal={proposal} t={t} />
 
       <section>
         <div className="panel-title mb-2">{t("review.tasks")}</div>
         <div className="space-y-2">
-          {intent.tasks.map((task) => (
-            <div key={task.id} className="inner-panel flex items-start gap-2.5 p-2.5">
-              <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border border-[var(--border-strong)] text-[10px] text-[var(--accent)]">
-                {task.status === "done" ? "✓" : ""}
-              </span>
-              <div className="min-w-0">
-                <div className="text-[12px] font-medium leading-snug">{task.title}</div>
-                {task.files?.length ? (
-                  <div className="font-mono-ui mt-1 text-[11px] leading-relaxed text-[var(--muted)]">
-                    {t("common.files")}: {task.files.join(", ")}
-                  </div>
-                ) : null}
-                {task.acceptance.length > 0 ? (
-                  <div className="mt-1.5 space-y-1">
-                    {task.acceptance.map((item) => (
-                      <div
-                        key={item}
-                        className="flex items-start gap-1.5 text-[11px] leading-relaxed text-[var(--muted)]"
-                      >
-                        <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-[var(--faint)]" />
-                        <span>{item}</span>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
+          {intent.tasks.map((task) => {
+            const issue = issueByTask.get(task.id);
+            return (
+              <div
+                key={task.id}
+                className={`inner-panel flex items-start gap-2.5 p-2.5 ${
+                  issue ? "!border-[var(--danger)]/45 bg-[var(--danger)]/[0.05]" : ""
+                }`}
+              >
+                <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border border-[var(--border-strong)] text-[10px] text-[var(--accent)]">
+                  {task.status === "done" ? "✓" : ""}
+                </span>
+                <div className="min-w-0">
+                  <div className="text-[12px] font-medium leading-snug">{task.title}</div>
+                  {task.files?.length ? (
+                    <div className="font-mono-ui mt-1 text-[11px] leading-relaxed text-[var(--muted)]">
+                      {t("common.files")}: {task.files.join(", ")}
+                    </div>
+                  ) : null}
+                  {task.acceptance.length > 0 ? (
+                    <div className="mt-1.5 space-y-1">
+                      {task.acceptance.map((item) => (
+                        <div
+                          key={item}
+                          className="flex items-start gap-1.5 text-[11px] leading-relaxed text-[var(--muted)]"
+                        >
+                          <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-[var(--faint)]" />
+                          <span>{item}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                  {issue?.missingFiles ? (
+                    <div className="mt-1.5 flex items-start gap-1.5 text-[11px] font-medium leading-relaxed text-[var(--danger)]">
+                      <XCircle size={11} className="mt-0.5 shrink-0" />
+                      {t("review.taskMissingFiles")}
+                    </div>
+                  ) : null}
+                  {issue?.missingAcceptance ? (
+                    <div className="mt-1 flex items-start gap-1.5 text-[11px] font-medium leading-relaxed text-[var(--danger)]">
+                      <XCircle size={11} className="mt-0.5 shrink-0" />
+                      {t("review.taskMissingAcceptance")}
+                    </div>
+                  ) : null}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </section>
 
@@ -615,11 +780,19 @@ export function ReviewDialog() {
   const setReviewOpen = useJin((state) => state.setReviewOpen);
   const approveProposal = useJin((state) => state.approveProposal);
   const rejectProposal = useJin((state) => state.rejectProposal);
+  const replanStaleProposal = useJin((state) => state.replanStaleProposal);
+  const requestProposalChanges = useJin((state) => state.requestProposalChanges);
   const [note, setNote] = useState("");
+  // A note belongs to one proposal; never carry it into the next review.
+  const proposalId = proposal?.id;
+  useEffect(() => {
+    setNote("");
+  }, [proposalId]);
 
   const reviewing = isReviewing(proposal);
   const stale = proposal?.status === "stale";
-  const canApprove = Boolean(proposal && reviewing && !stale);
+  const planBlocked = proposalTaskIssues(proposal).blocked;
+  const canApprove = Boolean(proposal && reviewing && !stale && !planBlocked);
 
   const close = (): void => setReviewOpen(false);
 
@@ -640,7 +813,7 @@ export function ReviewDialog() {
           >
             <span className="chip chip-accent">
               {t("review.pending", {
-                ordinal: ordinalLabel(nextOrdinal(proposal.baseSnapshot)),
+                ordinal: ordinalLabel(proposal.ordinal),
               })}
             </span>
           </ModalHeader>
@@ -666,7 +839,7 @@ export function ReviewDialog() {
             </div>
             <input
               className="field ml-auto h-9 w-[220px] text-[12px]"
-              placeholder={t("review.notePlaceholder")}
+              placeholder={t("review.feedbackPlaceholder")}
               value={note}
               onChange={(event) => setNote(event.target.value)}
               disabled={Boolean(busy)}
@@ -679,6 +852,30 @@ export function ReviewDialog() {
               <X size={13} />
               {t("common.reject")}
             </button>
+            {stale ? (
+              <button
+                className="btn btn-primary h-9 px-4"
+                disabled={Boolean(busy)}
+                onClick={() => void replanStaleProposal(note.trim() || undefined)}
+                title={t("review.replanHint")}
+              >
+                {busy === t("busy.replanning") ? <Spinner size={13} /> : <RefreshCw size={14} />}
+                {t("review.replan")}
+              </button>
+            ) : !proposal.architectureOnly ? (
+              // Request-changes channel: the note field doubles as the
+              // feedback input; the plan is revised incrementally and the
+              // original stays in review until a revision lands.
+              <button
+                className="btn h-9 px-4"
+                disabled={Boolean(busy) || !note.trim()}
+                onClick={() => void requestProposalChanges(note)}
+                title={t("review.requestChangesHint")}
+              >
+                {busy === t("busy.revising") ? <Spinner size={13} /> : <Pencil size={14} />}
+                {t("review.requestChanges")}
+              </button>
+            ) : null}
             <button
               className="btn btn-primary h-9 px-4"
               disabled={!canApprove || Boolean(busy)}
@@ -686,15 +883,21 @@ export function ReviewDialog() {
               title={
                 stale
                   ? t("review.staleApproveHint")
-                  : proposal.architectureOnly
-                    ? t("review.approveArchitectureHint")
-                    : t("review.approveHint")
+                  : planBlocked
+                    ? t("review.approveBlockedHint")
+                    : proposal.architectureOnly
+                      ? t("review.approveArchitectureHint")
+                      : t("review.approveHint")
               }
             >
               {busy === t("busy.approving") ? <Spinner size={13} /> : <ShieldCheck size={14} />}
-              {proposal.architectureOnly
-                ? t("review.approveArchitecture")
-                : t("review.approveImplement")}
+              {stale
+                ? t("review.staleApprove")
+                : planBlocked
+                  ? t("review.approveBlocked")
+                  : proposal.architectureOnly
+                    ? t("review.approveArchitecture")
+                    : t("review.approveImplement")}
             </button>
           </div>
         </>

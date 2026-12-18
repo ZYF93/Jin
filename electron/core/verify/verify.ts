@@ -175,10 +175,15 @@ function runScript(
   manager: string,
   script: string,
   timeoutMs = 180_000,
+  signal?: AbortSignal,
 ): Promise<ImplementationCheck> {
   const args = manager === "yarn" || manager === "bun" ? ["run", script] : ["run", script];
   const command = process.platform === "win32" ? `${manager}.cmd` : manager;
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortError());
+      return;
+    }
     const child = execFile(
       command,
       args,
@@ -186,6 +191,9 @@ function runScript(
         cwd: root,
         timeout: timeoutMs,
         maxBuffer: 2 * 1024 * 1024,
+        // Stop kills the check process instead of letting it run to the
+        // 180s timeout and then writing results for a cancelled run.
+        signal,
         env: {
           ...process.env,
           CI: "1",
@@ -193,6 +201,10 @@ function runScript(
         },
       },
       (error, stdout, stderr) => {
+        if (signal?.aborted) {
+          reject(abortError());
+          return;
+        }
         const output = `${stdout}\n${stderr}`.trim();
         if (error) {
           const timeout = (error as NodeJS.ErrnoException & { killed?: boolean }).killed;
@@ -211,13 +223,32 @@ function runScript(
       },
     );
     child.on("error", (error) => {
+      if (signal?.aborted) {
+        reject(abortError());
+        return;
+      }
       resolve({ name: script, status: "fail", detail: error.message });
     });
   });
 }
 
-/** Run the project's own typecheck/test/lint scripts; never invent commands. */
-export async function runProjectChecks(root: string): Promise<ImplementationCheck[]> {
+function abortError(): Error {
+  const error = new Error("Project checks cancelled");
+  error.name = "AbortError";
+  return error;
+}
+
+/**
+ * Run the project's own typecheck/test/lint scripts; never invent commands.
+ * With `signal`, cancellation kills the running script and rejects with an
+ * AbortError so callers never record check results (or a WAL implementation
+ * record) for a run the user stopped.
+ */
+export async function runProjectChecks(
+  root: string,
+  signal?: AbortSignal,
+  onProgress?: (current: number, total: number, script: string) => void,
+): Promise<ImplementationCheck[]> {
   const packagePath = join(root, "package.json");
   if (!existsSync(packagePath)) {
     return [
@@ -255,8 +286,11 @@ export async function runProjectChecks(root: string): Promise<ImplementationChec
   }
   const manager = packageManager(root);
   const checks: ImplementationCheck[] = [];
-  for (const script of selected) {
-    checks.push(await runScript(root, manager, script));
+  for (const [index, script] of selected.entries()) {
+    if (signal?.aborted) throw abortError();
+    onProgress?.(index, selected.length, script);
+    checks.push(await runScript(root, manager, script, 180_000, signal));
+    onProgress?.(index + 1, selected.length, script);
   }
   return checks;
 }
@@ -266,8 +300,9 @@ export async function runScriptCheck(
   manager: string,
   script: string,
   timeoutMs = 180_000,
+  signal?: AbortSignal,
 ): Promise<ImplementationCheck> {
-  return runScript(root, manager, script, timeoutMs);
+  return runScript(root, manager, script, timeoutMs, signal);
 }
 
 export function packageManagerFor(root: string): string {

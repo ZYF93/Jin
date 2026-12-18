@@ -5,12 +5,15 @@ import {
   ipcMain,
   Menu,
   nativeTheme,
+  net,
+  protocol,
   shell,
   type MessageBoxOptions,
   type MenuItemConstructorOptions,
   type OpenDialogOptions,
 } from "electron";
 import { existsSync, statSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -54,7 +57,8 @@ import {
   type AppDatabase,
 } from "./core/db/app-db";
 import { initProject } from "./core/project/init";
-import { locateProject } from "./core/project/config";
+import { cachePath, locateProject } from "./core/project/config";
+import { resolveChatImagePath } from "./core/session/chat-input";
 import { ProjectSession } from "./core/session";
 import {
   LicenseGatedServerError,
@@ -128,6 +132,8 @@ let settingsStore: SettingsStore | null = null;
 let lspMarketplace: LspMarketplace | null = null;
 let updateService: UpdateService | null = null;
 let activeSession: ProjectSession | null = null;
+/** Monotonic sequence stamped on every project event sent to the renderer. */
+let eventSeq = 0;
 /**
  * Global skills/MCP managers used when no project session is open.
  * Skills are always visible from the user-level roots
@@ -240,9 +246,16 @@ function emptyState(): AppState {
       totalTokens: 0,
       model: emptySettings().provider.model,
       updatedAt: null,
+      conversationTokens: 0,
+      contextWindow: emptySettings().provider.contextWindow ?? 128_000,
+      compactionThresholdTokens: 0,
+      compactionCount: 0,
+      compacted: false,
+      truncated: false,
     },
     agent: { phase: "idle", message: t("scan.ready") },
     fold: null,
+    chatTruncatedCount: 0,
   };
 }
 
@@ -252,6 +265,24 @@ function sessionState(): AppState {
 
 function sendEvent(event: JinEvent): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  // Stamp project events with a global monotonic seq (+ projectRoot when the
+  // session did not already stamp it) so the renderer can drop expired or
+  // previous-project events after a switch.
+  if (
+    event.type === "state" ||
+    event.type === "agent" ||
+    event.type === "stream" ||
+    event.type === "chat-delete"
+  ) {
+    eventSeq += 1;
+    const projectRoot = event.projectRoot ?? activeSession?.root;
+    mainWindow.webContents.send(IPC_CHANNELS.event, {
+      ...event,
+      ...(projectRoot ? { projectRoot } : {}),
+      seq: eventSeq,
+    });
+    return;
+  }
   mainWindow.webContents.send(IPC_CHANNELS.event, event);
 }
 
@@ -349,10 +380,16 @@ async function openProjectPath(
   }
 
   const previous = activeSession;
-  const next = new ProjectSession(root, {
+  const next: ProjectSession = new ProjectSession(root, {
     settings: requireSettings(),
     recentProjects,
-    emit: (event) => sendEvent(event),
+    // Seal the previous session's emit the moment a new session becomes
+    // active: only the active session may paint the UI, so a cancelled
+    // implementation in the old project cannot stream/state over the new
+    // one. (The session also seals itself on close().)
+    emit: (event) => {
+      if (activeSession === next) sendEvent(event);
+    },
     globalRules: () => readGlobalAgentsMd(app.getPath("userData")),
     marketplace: requireMarketplace(),
   });
@@ -363,6 +400,7 @@ async function openProjectPath(
   } catch (error) {
     next.close();
     activeSession = previous;
+    broadcastState();
     throw error;
   }
 
@@ -705,11 +743,34 @@ function registerIpcHandlers(): void {
     return requireSession().rejectProposal(id, typeof note === "string" ? note : "");
   });
 
+  ipcMain.handle(IPC_CHANNELS.replanStaleProposal, async (_event, id: unknown, note: unknown) => {
+    if (typeof id !== "string") throw new Error(t("error.proposalIdString"));
+    return requireSession().replanStaleProposal(id, typeof note === "string" ? note : "");
+  });
+
+  ipcMain.handle(
+    IPC_CHANNELS.requestProposalChanges,
+    async (_event, id: unknown, feedback: unknown) => {
+      if (typeof id !== "string") throw new Error(t("error.proposalIdString"));
+      return requireSession().requestProposalChanges(
+        id,
+        typeof feedback === "string" ? feedback : "",
+      );
+    },
+  );
+
   ipcMain.handle(IPC_CHANNELS.retryImplementation, async (_event, versionId: unknown) => {
     if (versionId !== undefined && typeof versionId !== "string") {
       throw new Error(t("error.versionIdString"));
     }
     return requireSession().retryImplementation(versionId);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.reacceptImplementation, async (_event, versionId: unknown) => {
+    if (versionId !== undefined && typeof versionId !== "string") {
+      throw new Error(t("error.versionIdString"));
+    }
+    return requireSession().reacceptImplementation(versionId);
   });
 
   ipcMain.handle(IPC_CHANNELS.replayVersion, (_event, versionId: unknown): VersionReplay => {
@@ -1316,6 +1377,13 @@ function initializeApplication(): void {
   });
 }
 
+// Chat images live as files under the project's .jin/cache/images and are
+// served to the renderer by name only; the handler resolves against the
+// active project and rejects anything outside that directory.
+protocol.registerSchemesAsPrivileged([
+  { scheme: "jin-image", privileges: { standard: true, secure: true, supportFetchAPI: true } },
+]);
+
 const hasLock = app.requestSingleInstanceLock();
 
 if (!hasLock) {
@@ -1333,6 +1401,19 @@ if (!hasLock) {
 
   void app.whenReady().then(() => {
     app.setName("Jin");
+    protocol.handle("jin-image", (request) => {
+      const root = activeSession?.root;
+      if (!root) return new Response("no project", { status: 404 });
+      let name = "";
+      try {
+        name = decodeURIComponent(new URL(request.url).pathname.replace(/^\//, ""));
+      } catch {
+        return new Response("bad request", { status: 400 });
+      }
+      const absolute = resolveChatImagePath(cachePath(root), `.jin/cache/images/${name}`);
+      if (!absolute || !existsSync(absolute)) return new Response("not found", { status: 404 });
+      return net.fetch(pathToFileURL(absolute).toString());
+    });
     initializeApplication();
   });
 

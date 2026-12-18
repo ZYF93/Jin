@@ -8,6 +8,7 @@ import type {
 import type { ProviderConfig } from "./provider";
 import { completeJson, ProviderError } from "./provider";
 import { clipPreview } from "../log/llm-log";
+import { translate, type Language } from "../../../shared/i18n";
 import type {
   PlannedNodeAdd,
   PlannedOp,
@@ -62,9 +63,43 @@ function stringValue(value: unknown, fallback = ""): string {
   return typeof value === "string" ? value : fallback;
 }
 
-function stringArray(value: unknown): string[] {
+/**
+ * What the lenient parsers below had to throw away. LLM output is untrusted
+ * and individual bad entries are dropped rather than failing the turn, but
+ * the drops are counted and surfaced as warnings: silently approving a plan
+ * that was quietly trimmed is worse than a noisy one.
+ */
+interface ParseDrops {
+  ops: number;
+  tasks: number;
+  nodeIntents: number;
+  fields: number;
+}
+
+function newParseDrops(): ParseDrops {
+  return { ops: 0, tasks: 0, nodeIntents: 0, fields: 0 };
+}
+
+function dropWarnings(drops: ParseDrops, language: Language): string[] {
+  const warnings: string[] = [];
+  if (drops.ops > 0) warnings.push(translate(language, "planner.droppedOps", { count: drops.ops }));
+  if (drops.tasks > 0)
+    warnings.push(translate(language, "planner.droppedTasks", { count: drops.tasks }));
+  if (drops.nodeIntents > 0)
+    warnings.push(translate(language, "planner.droppedNodeIntents", { count: drops.nodeIntents }));
+  if (drops.fields > 0)
+    warnings.push(translate(language, "planner.droppedFields", { count: drops.fields }));
+  return warnings;
+}
+
+function stringArray(value: unknown, drops?: ParseDrops): string[] {
   if (!Array.isArray(value)) return [];
-  return value.filter((item): item is string => typeof item === "string");
+  const items: string[] = [];
+  for (const item of value) {
+    if (typeof item === "string" && item.trim()) items.push(item);
+    else if (drops) drops.fields += 1;
+  }
+  return items;
 }
 
 /**
@@ -137,58 +172,81 @@ export function plannerContextBudget(contextWindow: number, compactionRatio: num
   return Math.max(8_000, Math.floor(usableTokens * 4 * 0.5));
 }
 
-function parseTasks(value: unknown): PlannedTask[] {
+function parseTasks(value: unknown, drops: ParseDrops): PlannedTask[] {
   if (!Array.isArray(value)) return [];
   const tasks: PlannedTask[] = [];
   for (const task of value) {
-    if (!isRecord(task)) continue;
+    if (!isRecord(task)) {
+      drops.tasks += 1;
+      continue;
+    }
     const title = stringValue(task.title).trim();
-    if (!title) continue;
+    if (!title) {
+      drops.tasks += 1;
+      continue;
+    }
     tasks.push({
       title: title.slice(0, 300),
-      acceptance: stringArray(task.acceptance).map((item) => item.slice(0, 300)),
-      files: stringArray(task.files).map((item) => item.slice(0, 500)),
-      dependsOn: stringArray(task.dependsOn),
+      acceptance: stringArray(task.acceptance, drops).map((item) => item.slice(0, 300)),
+      files: stringArray(task.files, drops).map((item) => item.slice(0, 500)),
+      dependsOn: stringArray(task.dependsOn, drops),
     });
   }
   return tasks;
 }
 
-function parseNodeIntents(value: unknown): PlanDraft["nodeIntents"] {
+function parseNodeIntents(value: unknown, drops: ParseDrops): PlanDraft["nodeIntents"] {
   if (!Array.isArray(value)) return [];
-  return value
-    .map((item) => {
-      if (!isRecord(item)) return null;
-      const nodeId = stringValue(item.nodeId).trim();
-      const statement = stringValue(item.statement).trim();
-      if (!nodeId || !statement) return null;
-      return {
-        nodeId,
-        facetId: stringValue(item.facetId).trim() || undefined,
-        statement: statement.slice(0, 600),
-        invariants: stringArray(item.invariants),
-        acceptance: stringArray(item.acceptance),
-      };
-    })
-    .filter((item): item is NonNullable<typeof item> => item !== null);
+  const intents: PlanDraft["nodeIntents"] = [];
+  for (const item of value) {
+    if (!isRecord(item)) {
+      drops.nodeIntents += 1;
+      continue;
+    }
+    const nodeId = stringValue(item.nodeId).trim();
+    const statement = stringValue(item.statement).trim();
+    if (!nodeId || !statement) {
+      drops.nodeIntents += 1;
+      continue;
+    }
+    intents.push({
+      nodeId,
+      facetId: stringValue(item.facetId).trim() || undefined,
+      statement: statement.slice(0, 600),
+      invariants: stringArray(item.invariants, drops),
+      acceptance: stringArray(item.acceptance, drops),
+    });
+  }
+  return intents;
 }
 
-function parseOps(value: unknown): PlannedOp[] {
+function parseOps(value: unknown, drops: ParseDrops): PlannedOp[] {
   if (!Array.isArray(value)) return [];
   const ops: PlannedOp[] = [];
   for (const raw of value) {
-    if (!isRecord(raw)) continue;
+    if (!isRecord(raw)) {
+      drops.ops += 1;
+      continue;
+    }
     const op = raw.op;
     if (op === "node.add" && isRecord(raw.node)) {
       const node = raw.node;
       const level = stringValue(node.level);
       const kind = stringValue(node.kind);
       const name = stringValue(node.name).trim();
-      if (!NODE_LEVELS.has(level) || !name) continue;
-      if (level === "L0" && !L0_KINDS.has(kind)) continue;
-      if (level === "L1" && !L1_KINDS.has(kind)) continue;
-      if (level === "facet" && !FACET_KINDS.has(kind)) continue;
+      if (
+        !NODE_LEVELS.has(level) ||
+        !name ||
+        (level === "L0" && !L0_KINDS.has(kind)) ||
+        (level === "L1" && !L1_KINDS.has(kind)) ||
+        (level === "facet" && !FACET_KINDS.has(kind))
+      ) {
+        drops.ops += 1;
+        continue;
+      }
       const status = stringValue(node.status, "planned");
+      if (node.status !== undefined && !NODE_STATUSES.has(status)) drops.fields += 1;
+      if (node.metadata !== undefined && !isRecord(node.metadata)) drops.fields += 1;
       const add: PlannedNodeAdd = {
         op: "node.add",
         node: {
@@ -228,6 +286,9 @@ function parseOps(value: unknown): PlannedOp[] {
       ]) {
         if (key in patch) clean[key] = patch[key];
       }
+      for (const key of Object.keys(patch)) {
+        if (!(key in clean)) drops.fields += 1;
+      }
       ops.push({
         op: "node.update",
         id: raw.id,
@@ -257,12 +318,17 @@ function parseOps(value: unknown): PlannedOp[] {
             metadata: isRecord(edge.metadata) ? edge.metadata : {},
           },
         });
+      } else {
+        drops.ops += 1;
       }
       continue;
     }
     if (op === "edge.remove" && typeof raw.id === "string") {
       ops.push({ op: "edge.remove", id: raw.id });
+      continue;
     }
+    // Unknown op kind, or a known kind missing its required id/node/edge.
+    drops.ops += 1;
   }
   return ops;
 }
@@ -390,9 +456,13 @@ export async function planWithProvider(
     onUsage: context.onUsage,
     onDelta: context.onDelta,
     onReasoning: context.onReasoning,
+    onRetryWait: context.onRetryWait,
   };
+  const language: Language = context.language ?? "zh";
   let json = unwrapPlanObject(await completeJson(config, SYSTEM_PROMPT, user, options));
   if (stringValue(json.kind) !== "chat" && !(planTitle(json) && planGoal(json))) {
+    // Label the extra call in the waiting UI instead of looking frozen.
+    context.onRepair?.();
     // One schema repair attempt: some models answer with commentary or a
     // partial object. A retry with the exact gap named usually fixes it.
     json = unwrapPlanObject(
@@ -416,6 +486,15 @@ export async function planWithProvider(
         `Model response JSON:\n${clipPreview(JSON.stringify(json, null, 2), 4_000)}`,
       );
     }
+    // A chat turn must not carry plan payload. If the model attached ops,
+    // tasks, or node intents anyway they are discarded — count and say so in
+    // the message instead of letting the instruction vanish silently.
+    const discarded =
+      (Array.isArray(json.ops) ? json.ops.length : 0) +
+      (Array.isArray(json.tasks) ? json.tasks.length : 0) +
+      (Array.isArray(json.nodeIntents) ? json.nodeIntents.length : 0);
+    const warnings =
+      discarded > 0 ? [translate(language, "planner.chatDiscardedPlan", { count: discarded })] : [];
     return {
       kind: "chat",
       title: message.slice(0, 80),
@@ -424,7 +503,10 @@ export async function planWithProvider(
       nodeIntents: [],
       ops: [],
       reuseQuery: "",
-      assistantMessage: message,
+      assistantMessage: warnings.length
+        ? `${message}\n\n${translate(language, "planner.noPlanPrefix")}${warnings[0]}`
+        : message,
+      warnings,
     };
   }
 
@@ -439,6 +521,7 @@ export async function planWithProvider(
       stringValue(json.question).trim() ||
       stringValue(json.reply).trim();
     if (fallback) {
+      const warnings = [translate(language, "planner.missingTitleGoal")];
       return {
         kind: "chat",
         title: fallback.slice(0, 80),
@@ -447,7 +530,8 @@ export async function planWithProvider(
         nodeIntents: [],
         ops: [],
         reuseQuery: "",
-        assistantMessage: fallback,
+        assistantMessage: `${translate(language, "planner.noPlanPrefix")}${warnings[0]}\n\n${fallback}`,
+        warnings,
       };
     }
     throw new ProviderError(
@@ -458,15 +542,22 @@ export async function planWithProvider(
       )}`,
     );
   }
-  const ops = parseOps(json.ops);
-  const nodeIntents = parseNodeIntents(json.nodeIntents);
+  const drops = newParseDrops();
+  const ops = parseOps(json.ops, drops);
+  const nodeIntents = parseNodeIntents(json.nodeIntents, drops);
+  const tasks = parseTasks(json.tasks, drops);
+  const warnings = dropWarnings(drops, language);
+  if (tasks.length === 0 && ops.length === 0 && nodeIntents.length === 0) {
+    warnings.push(translate(language, "planner.emptyPlan"));
+  }
   return {
     kind: "plan",
     title: title.slice(0, 160),
     goal: goal.slice(0, 4000),
-    tasks: parseTasks(json.tasks),
+    tasks,
     nodeIntents,
     ops,
+    warnings,
     reuseQuery: stringValue(json.reuseQuery).trim() || request,
     assistantMessage:
       stringValue(json.message).trim() ||

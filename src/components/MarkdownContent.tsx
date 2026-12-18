@@ -1,4 +1,4 @@
-import type { ElementType, ReactNode } from "react";
+import { memo, useMemo, type ElementType, type ReactNode } from "react";
 
 type ListMarker = {
   indent: number;
@@ -348,16 +348,21 @@ function blocks(lines: string[], prefix: string): ReactNode[] {
   return nodes;
 }
 
-export function MarkdownContent({
+/**
+ * Memoized so unchanged bubbles skip the full Markdown re-parse when the
+ * transcript re-renders (e.g. on every stream delta); parsing itself is
+ * cached per content string.
+ */
+export const MarkdownContent = memo(function MarkdownContent({
   content,
   className = "",
 }: {
   content: string;
   className?: string;
 }) {
-  return (
-    <div className={`message-prose ${className}`}>
-      {blocks(content.replace(/\r\n?/g, "\n").split("\n"), "message")}
-    </div>
+  const rendered = useMemo(
+    () => blocks(content.replace(/\r\n?/g, "\n").split("\n"), "message"),
+    [content],
   );
-}
+  return <div className={`message-prose ${className}`}>{rendered}</div>;
+});

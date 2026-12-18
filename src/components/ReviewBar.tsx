@@ -1,20 +1,20 @@
-import { ArrowRight, ShieldCheck, X } from "lucide-react";
+import { ArrowRight, Pencil, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { useT } from "../lib/i18n";
-import { isReviewing, nextOrdinal, ordinalLabel } from "../lib/utils";
+import { isReviewing, ordinalLabel } from "../lib/utils";
 import { useJin } from "../state/useJin";
 
 export function ReviewBar() {
   const t = useT();
   const proposal = useJin((state) => state.app?.proposal ?? null);
-  const snapshot = useJin((state) => state.app?.snapshot);
   const setReviewOpen = useJin((state) => state.setReviewOpen);
   const rejectProposal = useJin((state) => state.rejectProposal);
+  const replanStaleProposal = useJin((state) => state.replanStaleProposal);
   const busy = useJin((state) => state.busy);
 
   if (!proposal || !isReviewing(proposal)) return null;
   const stale = proposal.status === "stale";
   const { added, removed, modified } = proposal.diff.summary;
-  const ordinal = ordinalLabel(nextOrdinal(snapshot));
+  const ordinal = ordinalLabel(proposal.ordinal);
 
   return (
     <div
@@ -32,7 +32,11 @@ export function ReviewBar() {
           />
           <p className="min-w-0 truncate text-[12.5px] font-medium">
             {stale
-              ? t("reviewbar.staleTitle")
+              ? t(
+                  proposal.staleReason === "code"
+                    ? "reviewbar.staleCodeTitle"
+                    : "reviewbar.staleTitle",
+                )
               : t("reviewbar.pendingText", {
                   ordinal,
                   added,
@@ -80,12 +84,39 @@ export function ReviewBar() {
           <X size={12} />
           {t("common.reject")}
         </button>
+        {stale ? (
+          <button
+            className="btn btn-primary h-8 px-3 text-[11.5px]"
+            disabled={Boolean(busy)}
+            onClick={() => void replanStaleProposal()}
+            title={t("review.replanHint")}
+          >
+            <RefreshCw size={12} />
+            {t("reviewbar.replan")}
+          </button>
+        ) : !proposal.architectureOnly ? (
+          // Entry point only: the feedback input lives in the review
+          // dialog (and the composer draft can be sent as feedback too).
+          <button
+            className="btn h-8 px-3 text-[11.5px]"
+            disabled={Boolean(busy)}
+            onClick={() => setReviewOpen(true)}
+            title={t("review.requestChangesHint")}
+          >
+            <Pencil size={12} />
+            {t("reviewbar.requestChanges")}
+          </button>
+        ) : null}
         <button
-          className="btn btn-primary h-8 px-3 text-[11.5px]"
+          className={`${stale ? "btn" : "btn btn-primary"} h-8 px-3 text-[11.5px]`}
           onClick={() => setReviewOpen(true)}
         >
           <ShieldCheck size={12} />
-          {proposal.architectureOnly || stale ? t("common.approve") : t("review.approveImplement")}
+          {stale
+            ? t("review.staleApprove")
+            : proposal.architectureOnly
+              ? t("common.approve")
+              : t("review.approveImplement")}
           <ArrowRight size={12} />
         </button>
       </div>

@@ -26,7 +26,7 @@ export function LeftPanel() {
   const drawerTag =
     leftTab === "intents"
       ? proposal
-        ? `WAL ${ordinalLabel(nextOrdinal(app?.snapshot))}`
+        ? `WAL ${ordinalLabel(proposal.ordinal)}`
         : currentOrdinal > 0
           ? `WAL ${ordinalLabel(currentOrdinal)}`
           : null

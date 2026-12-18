@@ -3,6 +3,8 @@ import type { ArchNode, ArchSnapshot } from "../../../shared/ledger/types";
 import { emptySnapshot } from "../arch/snapshot";
 import { ProviderError } from "./provider";
 import { architectureSummary, plannerContextBudget, planWithProvider } from "./llm-planner";
+import { normalizePlan, planApprovalBlockers } from "./normalize-plan";
+import type { PlanDraft } from "./plan-types";
 
 process.env.JIN_QUIET = "1";
 
@@ -358,5 +360,271 @@ describe("planWithProvider classification", () => {
         expect(draft.title).toBe("Document the module");
       },
     );
+  });
+});
+
+describe("planner parse drops and empty plans", () => {
+  const config = {
+    kind: "openai-compatible" as const,
+    baseUrl: "https://provider.test/v1",
+    model: "test-model",
+    apiKey: "test-key",
+    reasoningEffort: "auto" as const,
+    contextWindow: 128_000,
+    compactionRatio: 0.8,
+    inputPricePerMillion: 0,
+    outputPricePerMillion: 0,
+  };
+
+  async function draftFor(payload: Record<string, unknown>) {
+    const original = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as typeof fetch;
+    try {
+      return await planWithProvider(config, "Change it", {
+        snapshot: emptySnapshot(),
+        skills: "",
+        reuseSummary: "",
+      });
+    } finally {
+      globalThis.fetch = original;
+    }
+  }
+
+  it("counts dropped illegal ops and fields in warnings instead of silently continuing", async () => {
+    const draft = await draftFor({
+      kind: "plan",
+      title: "Add a unit",
+      goal: "Add the unit",
+      message: "Review",
+      tasks: [
+        {
+          title: "Add the unit",
+          acceptance: ["works", 42],
+          files: ["src/unit.ts"],
+          dependsOn: [],
+        },
+        { acceptance: ["no title"] },
+      ],
+      nodeIntents: [{ nodeId: "", statement: "missing id" }],
+      ops: [
+        { op: "node.add", node: { level: "L9", kind: "component", name: "Bad" } },
+        { op: "node.explode", id: "x" },
+        "not-an-op",
+        {
+          op: "node.add",
+          node: {
+            id: "new:unit",
+            level: "L1",
+            kind: "component",
+            parentId: null,
+            name: "Unit",
+            path: "src/unit.ts",
+            file: "src/unit.ts",
+            symbol: "",
+            responsibility: "Does the thing",
+            status: "planned",
+            metadata: {},
+          },
+        },
+      ],
+    });
+    expect(draft.kind).toBe("plan");
+    expect(draft.ops).toHaveLength(1);
+    expect(draft.warnings?.join("\n")).toContain("丢弃了 3 条不合法的架构操作");
+    expect(draft.warnings?.join("\n")).toContain("丢弃了 1 条不合法的任务");
+    expect(draft.warnings?.join("\n")).toContain("丢弃了 1 条不合法的节点意图");
+    expect(draft.warnings?.join("\n")).toContain("丢弃了 1 个不合法的字段");
+  });
+
+  it("annotates a chat reply that carried discarded plan ops", async () => {
+    const draft = await draftFor({
+      kind: "chat",
+      message: "Sure, done.",
+      ops: [{ op: "node.remove", id: "x" }],
+      tasks: [{ title: "Sneaky", acceptance: ["done"] }],
+    });
+    expect(draft.kind).toBe("chat");
+    expect(draft.ops).toEqual([]);
+    expect(draft.assistantMessage).toContain("未生成计划");
+    expect(draft.assistantMessage).toContain("2 条计划内容");
+    expect(draft.warnings?.join("\n")).toContain("已丢弃");
+  });
+
+  it("marks an empty plan (title/goal only) as 未生成计划 in warnings", async () => {
+    const draft = await draftFor({
+      kind: "plan",
+      title: "Do something",
+      goal: "Something",
+      message: "Review",
+      tasks: [],
+      nodeIntents: [],
+      ops: [],
+    });
+    expect(draft.warnings?.join("\n")).toContain("未生成计划");
+  });
+
+  it("marks a plan answer missing title/goal as 未生成计划 when downgraded to chat", async () => {
+    const draft = await draftFor({
+      kind: "plan",
+      message: "Which file should it live in?",
+      tasks: [],
+      nodeIntents: [],
+      ops: [],
+    });
+    expect(draft.kind).toBe("chat");
+    expect(draft.assistantMessage).toContain("未生成计划");
+    expect(draft.assistantMessage).toContain("Which file");
+  });
+});
+
+describe("normalizePlan blocking validation", () => {
+  function plan(partial: Partial<PlanDraft>): PlanDraft {
+    return {
+      kind: "plan",
+      title: "Change",
+      goal: "Change it",
+      tasks: [],
+      nodeIntents: [],
+      ops: [],
+      reuseQuery: "",
+      assistantMessage: "Review",
+      ...partial,
+    };
+  }
+
+  it("warns blocking when tasks authorize no files and no op points at a file", () => {
+    const normalized = normalizePlan(
+      plan({
+        tasks: [{ title: "Edit", acceptance: ["it works"], files: [] }],
+      }),
+      emptySnapshot(),
+      "v1",
+    );
+    expect(normalized.warnings.join("\n")).toContain("【阻断】");
+    expect(normalized.warnings.join("\n")).toContain("没有授权任何源文件路径");
+    expect(normalized.warnings.join("\n")).not.toContain("验收标准");
+  });
+
+  it("warns blocking when acceptance criteria are empty everywhere", () => {
+    const normalized = normalizePlan(
+      plan({
+        tasks: [{ title: "Edit", acceptance: [], files: ["src/unit.ts"] }],
+      }),
+      emptySnapshot(),
+      "v1",
+    );
+    expect(normalized.warnings.join("\n")).toContain("没有任何验收标准");
+    expect(normalized.warnings.join("\n")).not.toContain("源文件路径");
+  });
+
+  it("does not warn when files and acceptance are present, or an op authorizes the file", () => {
+    const withFiles = normalizePlan(
+      plan({
+        tasks: [{ title: "Edit", acceptance: ["it works"], files: ["src/unit.ts"] }],
+      }),
+      emptySnapshot(),
+      "v1",
+    );
+    expect(withFiles.warnings).toEqual([]);
+
+    const viaOp = normalizePlan(
+      plan({
+        tasks: [{ title: "Edit", acceptance: ["it works"], files: [] }],
+        ops: [
+          {
+            op: "node.add",
+            node: {
+              id: "new:unit",
+              level: "L1",
+              kind: "component",
+              parentId: null,
+              name: "Unit",
+              path: "src/unit.ts",
+              file: "src/unit.ts",
+              symbol: "",
+              responsibility: "Does the thing",
+              status: "planned",
+              metadata: {},
+            },
+          },
+        ],
+      }),
+      emptySnapshot(),
+      "v1",
+    );
+    expect(viaOp.warnings.join("\n")).not.toContain("【阻断】");
+  });
+
+  it("merges planner warnings and shares blocker wording with the approve guard", () => {
+    const normalized = normalizePlan(
+      plan({
+        tasks: [{ title: "Edit", acceptance: [], files: [] }],
+        warnings: ["解析时丢弃了 2 条不合法的架构操作"],
+      }),
+      emptySnapshot(),
+      "v1",
+    );
+    expect(normalized.warnings[0]).toContain("丢弃了 2 条");
+    expect(planApprovalBlockers({ scopeEmpty: true, acceptanceEmpty: true })).toHaveLength(2);
+    expect(planApprovalBlockers({ scopeEmpty: false, acceptanceEmpty: false })).toEqual([]);
+  });
+});
+
+describe("planner repair labelling + language (mid-change 18)", () => {
+  const config = {
+    kind: "openai-compatible" as const,
+    baseUrl: "https://provider.test/v1",
+    model: "test-model",
+    apiKey: "test-key",
+    reasoningEffort: "auto" as const,
+    contextWindow: 128_000,
+    compactionRatio: 0.8,
+    inputPricePerMillion: 0,
+    outputPricePerMillion: 0,
+  };
+
+  it("fires onRepair before the extra schema-repair call", async () => {
+    const original = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      const content =
+        calls === 1
+          ? JSON.stringify({ kind: "plan" })
+          : JSON.stringify({ kind: "chat", message: "repaired" });
+      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    try {
+      let repairs = 0;
+      const draft = await planWithProvider(config, "hi", {
+        snapshot: emptySnapshot(),
+        skills: "",
+        reuseSummary: "",
+        language: "en",
+        onRepair: () => {
+          repairs += 1;
+        },
+      });
+      expect(calls).toBe(2);
+      expect(repairs).toBe(1);
+      expect(draft.assistantMessage).toBe("repaired");
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  it("blocker warnings follow the requested language", () => {
+    const en = planApprovalBlockers({ scopeEmpty: true, acceptanceEmpty: true }, "en");
+    expect(en.join("\n")).toContain("[Blocking]");
+    expect(en.join("\n")).not.toContain("阻断");
+    const zh = planApprovalBlockers({ scopeEmpty: true, acceptanceEmpty: false }, "zh");
+    expect(zh[0]).toContain("阻断");
   });
 });

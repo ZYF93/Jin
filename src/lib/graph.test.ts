@@ -83,10 +83,13 @@ function proposal(
     diffHash: "diff",
     diff: graphDiff,
     risks: [],
+    warnings: [],
     reusePlan: null,
     createdAt: STAMP,
     status: "in_review",
     architectureOnly: false,
+    authorizedPaths: [],
+    ordinal: 1,
   };
 }
 

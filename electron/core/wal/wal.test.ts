@@ -281,6 +281,71 @@ describe("foldWal", () => {
     expect(result.snapshot.versions[versionId]?.implementations.length).toBe(1);
   });
 
+  it("verifies when some checks are skipped but at least one passes", () => {
+    const versionId = nextId();
+    const nodeId = nextId();
+    const intent = makeIntent(versionId, "Add feature");
+    intent.mode = "code";
+    const intentRec = intentRecord(intent);
+    const op = opRecord(versionId, { op: "node.add", node: makeNode(nodeId, "Feature") }, [
+      intentRec.id,
+    ]);
+    const decision = decisionRecord(versionId, "approved", diffHashForVersion(intent, [op], []), [
+      op.id,
+    ]);
+    const implementationRecord = makeImplementationRecord(
+      { id: nextId(), versionId, actor: ACTOR, hlc: nextHlc(), parents: [decision.id] },
+      {
+        id: nextId(),
+        versionId,
+        gitCommit: "test-commit",
+        files: ["src/Feature.tsx"],
+        checks: [
+          { name: "tests", status: "pass", detail: "ok" },
+          { name: "lint", status: "skip", detail: "no lint script" },
+        ],
+        conformance: [{ opId: op.id, status: "pass", evidence: ["node applied"] }],
+        actor: ACTOR,
+        createdAt: new Date(BASE_TIME + idCounter).toISOString(),
+      },
+    );
+
+    const result = foldWal([intentRec, op, decision, implementationRecord]);
+
+    expect(result.snapshot.versions[versionId]?.status).toBe("verified");
+  });
+
+  it("does not verify when every check is skipped", () => {
+    const versionId = nextId();
+    const nodeId = nextId();
+    const intent = makeIntent(versionId, "Add feature");
+    intent.mode = "code";
+    const intentRec = intentRecord(intent);
+    const op = opRecord(versionId, { op: "node.add", node: makeNode(nodeId, "Feature") }, [
+      intentRec.id,
+    ]);
+    const decision = decisionRecord(versionId, "approved", diffHashForVersion(intent, [op], []), [
+      op.id,
+    ]);
+    const implementationRecord = makeImplementationRecord(
+      { id: nextId(), versionId, actor: ACTOR, hlc: nextHlc(), parents: [decision.id] },
+      {
+        id: nextId(),
+        versionId,
+        gitCommit: "test-commit",
+        files: ["src/Feature.tsx"],
+        checks: [{ name: "lint", status: "skip", detail: "no lint script" }],
+        conformance: [{ opId: op.id, status: "pass", evidence: ["node applied"] }],
+        actor: ACTOR,
+        createdAt: new Date(BASE_TIME + idCounter).toISOString(),
+      },
+    );
+
+    const result = foldWal([intentRec, op, decision, implementationRecord]);
+
+    expect(result.snapshot.versions[versionId]?.status).not.toBe("verified");
+  });
+
   it("keeps draft and rejected versions in history without applying them", () => {
     const draftVersion = nextId();
     const rejectedVersion = nextId();

@@ -1,18 +1,15 @@
 import {
   closeSync,
-  cpSync,
   existsSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
-  rmSync,
-  symlinkSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { cp, lstat, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import type { StagedFileEdit } from "./file-transaction";
@@ -33,19 +30,34 @@ const COPY_EXCLUDES = new Set([
   "out",
 ]);
 
-/** Create a private source snapshot for one implementation run. */
-export function createImplementationWorkspace(projectRoot: string): string {
+/**
+ * Create a private source snapshot for one implementation run.
+ *
+ * Async on purpose (big-change 19): the old cpSync copied the whole tree
+ * on the main-process thread, so a large repo froze the UI and Stop could
+ * not even be processed until the copy finished. fs.promises.cp runs on
+ * the libuv thread pool and takes the operation's AbortSignal, so the
+ * copy is cancellable like every other implementation stage. The filter
+ * rules are unchanged: no symlinks, no VCS/ledger/build directories.
+ */
+export async function createImplementationWorkspace(
+  projectRoot: string,
+  signal?: AbortSignal,
+): Promise<string> {
   const source = resolve(projectRoot);
   const parent = mkdtempSync(join(tmpdir(), "jin-agent-"));
   const workspace = join(parent, basename(source));
   try {
-    cpSync(source, workspace, {
+    // fs.cp does not reliably reject a pre-aborted signal on small trees.
+    signal?.throwIfAborted();
+    await cp(source, workspace, {
       recursive: true,
       dereference: false,
-      filter: (path) => {
+      ...(signal ? { signal } : {}),
+      filter: async (path) => {
         if (path === source) return true;
         try {
-          if (lstatSync(path).isSymbolicLink()) return false;
+          if ((await lstat(path)).isSymbolicLink()) return false;
         } catch {
           return false;
         }
@@ -54,9 +66,10 @@ export function createImplementationWorkspace(projectRoot: string): string {
         return !COPY_EXCLUDES.has(first);
       },
     });
+    signal?.throwIfAborted();
     const modules = join(source, "node_modules");
     if (existsSync(modules)) {
-      symlinkSync(
+      await symlink(
         modules,
         join(workspace, "node_modules"),
         process.platform === "win32" ? "junction" : "dir",
@@ -64,13 +77,14 @@ export function createImplementationWorkspace(projectRoot: string): string {
     }
     return workspace;
   } catch (error) {
-    rmSync(parent, { recursive: true, force: true });
+    await rm(parent, { recursive: true, force: true }).catch(() => undefined);
     throw error;
   }
 }
 
-export function disposeImplementationWorkspace(workspace: string): void {
-  rmSync(join(workspace, ".."), { recursive: true, force: true });
+/** Async for the same reason: deleting a whole tree must not block main. */
+export async function disposeImplementationWorkspace(workspace: string): Promise<void> {
+  await rm(join(workspace, ".."), { recursive: true, force: true });
 }
 
 function wait(ms: number, signal?: AbortSignal): Promise<void> {

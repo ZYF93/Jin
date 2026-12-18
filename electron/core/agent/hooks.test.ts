@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
@@ -75,6 +75,66 @@ describe("runHooks", () => {
       const passed = await runHooks({ root, event: "preToolUse", tool: "read_file", args: {} });
       expect(passed.blocked).toBe(false);
       shell;
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("runHooks cancellation", () => {
+  it("kills a running hook on abort instead of waiting out its timeout", async () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-hooks-cancel-"));
+    try {
+      mkdirSync(join(root, ".jin"), { recursive: true });
+      const script = join(root, "slow-hook.sh");
+      writeFileSync(script, "#!/bin/sh\nsleep 5\n", "utf8");
+      chmodSync(script, 0o755);
+      writeFileSync(
+        join(root, ".jin", "hooks.json"),
+        JSON.stringify({
+          hooks: [{ event: "preToolUse", matcher: "", command: script }],
+        }),
+        "utf8",
+      );
+      const controller = new AbortController();
+      const started = Date.now();
+      const pending = runHooks({
+        root,
+        event: "preToolUse",
+        tool: "read_file",
+        args: {},
+        signal: controller.signal,
+        timeoutMs: 10_000,
+      });
+      setTimeout(() => controller.abort(), 50);
+      const result = await pending;
+      expect(Date.now() - started).toBeLessThan(3_000);
+      expect(result.blocked).toBe(true);
+      expect(result.message).toMatch(/cancel/i);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("runs no hooks when already aborted", async () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-hooks-aborted-"));
+    try {
+      mkdirSync(join(root, ".jin"), { recursive: true });
+      writeFileSync(
+        join(root, ".jin", "hooks.json"),
+        JSON.stringify({ hooks: [{ event: "postToolUse", matcher: "", command: "true" }] }),
+        "utf8",
+      );
+      const controller = new AbortController();
+      controller.abort();
+      const result = await runHooks({
+        root,
+        event: "postToolUse",
+        tool: "read_file",
+        signal: controller.signal,
+      });
+      expect(result.ran).toEqual([]);
+      expect(result.blocked).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

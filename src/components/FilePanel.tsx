@@ -15,7 +15,7 @@ import {
 import type { FileNode } from "../../shared/ipc";
 import { useT } from "../lib/i18n";
 import { highlightCode } from "../lib/highlight";
-import { fileIconTone, formatBytes } from "../lib/utils";
+import { errorMessage, fileIconTone, formatBytes } from "../lib/utils";
 import { useJin } from "../state/useJin";
 import { Spinner } from "./ui";
 
@@ -159,7 +159,7 @@ function FileViewer() {
     try {
       await window.jin.openInExternalEditor(fileContent.path);
     } catch (error) {
-      notify("error", error instanceof Error ? error.message : String(error));
+      notify("error", errorMessage(error));
     }
   };
 

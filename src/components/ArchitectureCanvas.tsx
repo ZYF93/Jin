@@ -1290,7 +1290,7 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
             <span className="chip chip-warning">
               <GitBranch size={11} />
               {t("graph.proposalDiff", {
-                ordinal: ordinalLabel(nextOrdinal(app?.snapshot)),
+                ordinal: ordinalLabel(app?.proposal?.ordinal ?? nextOrdinal(app?.snapshot)),
               })}
             </span>
           ) : (

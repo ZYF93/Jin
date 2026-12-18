@@ -99,6 +99,8 @@ export interface PlanDraft {
   ops: PlannedOp[];
   reuseQuery: string;
   assistantMessage: string;
+  /** Parse-time warnings (dropped ops/fields, discarded chat ops, empty plan). */
+  warnings?: string[];
 }
 
 export interface NormalizedPlan {
@@ -123,11 +125,17 @@ export interface PlannerContext {
   onDelta?: (delta: string) => void;
   /** Model thinking/reasoning deltas from the planner stream. */
   onReasoning?: (delta: string) => void;
+  /** Provider Retry-After wait (capped) so the UI can announce it. */
+  onRetryWait?: import("./provider").CompletionOptions["onRetryWait"];
   /** AGENTS.md rules (project + global), injected into the planning prompt. */
   rules?: string;
   /** Images the user attached to this request (data URLs); forwarded when the model is vision-capable. */
   images?: readonly import("./provider").ImageAttachment[];
   signal?: AbortSignal;
+  /** UI language for user-facing warnings (defaults to zh for legacy callers). */
+  language?: import("../../../shared/i18n").Language;
+  /** Fired before the JSON/schema repair call so the UI can label the wait. */
+  onRepair?: () => void;
 }
 
 export interface PlannerConfig {

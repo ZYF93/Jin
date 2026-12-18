@@ -133,6 +133,65 @@ export function intentsForScope(
   });
 }
 
+/**
+ * Canonicalize an approved write scope for enforcement: equivalent spellings
+ * (`./src/a.ts`, `src/./a.ts`) collapse to the path the commit-time check
+ * compares against, and entries that are not writable project paths drop out
+ * (the write tools reject those paths on safety grounds anyway).
+ */
+export function normalizeScopePaths(paths: Iterable<string>): ReadonlySet<string> {
+  const normalized = new Set<string>();
+  for (const path of paths) {
+    try {
+      normalized.add(normalizeProjectPath(path));
+    } catch {
+      // Not a writable project path; it can never be a write target.
+    }
+  }
+  return normalized;
+}
+
+const MAX_SCOPE_PATHS_IN_REJECTION = 80;
+
+/**
+ * Model-visible block injected into the implementation task so the coder knows
+ * the exact write whitelist up front — the same set the session enforces when
+ * the staged edits are committed — instead of discovering it after a full run
+ * is rejected. Reads are not restricted; only writes are.
+ */
+export function formatApprovedWriteScope(paths: ReadonlySet<string>): string {
+  if (paths.size === 0) {
+    return [
+      "APPROVED WRITE SCOPE (enforced by the write tools):",
+      "No paths are approved for writing in this run. Every write_file / apply_patch / delete_file call will be rejected; explain in your summary why the change cannot be made within the approved scope instead of retrying writes.",
+    ].join("\n");
+  }
+  return [
+    "APPROVED WRITE SCOPE (enforced by the write tools):",
+    "You may create, modify or delete ONLY these exact project-relative paths:",
+    ...[...paths].sort().map((path) => `- ${path}`),
+    "write_file / apply_patch / delete_file targeting any other path is rejected immediately and stages nothing, so do not create helper files outside this list; put shared code in one of the approved files. Reading other files is allowed.",
+  ].join("\n");
+}
+
+/**
+ * Tool-error text for an out-of-scope write. It names the rejected path and
+ * the approved range so the model can redirect the edit in the same run
+ * instead of repeating the attempt or losing the whole batch at commit time.
+ */
+export function outOfScopeMessage(path: string, paths: ReadonlySet<string>): string {
+  if (paths.size === 0) {
+    return `Path is outside the approved implementation scope: ${path}. No paths are approved for writing in this run, so nothing was staged. Do not retry this write; explain in your summary why the change cannot be made within the approved scope.`;
+  }
+  const sorted = [...paths].sort();
+  const listed = sorted.slice(0, MAX_SCOPE_PATHS_IN_REJECTION).join(", ");
+  const remainder =
+    sorted.length > MAX_SCOPE_PATHS_IN_REJECTION
+      ? `, … and ${sorted.length - MAX_SCOPE_PATHS_IN_REJECTION} more approved paths (see the APPROVED WRITE SCOPE block in the task)`
+      : "";
+  return `Path is outside the approved implementation scope: ${path}. Nothing was staged. You may only write these approved paths: ${listed}${remainder}. Put the code in one of those files instead of creating a new file, and do not retry ${path}.`;
+}
+
 /** Render facet/L1 intents as a prominent, model-visible block. */
 export function formatFacetIntents(
   intents: readonly NodeIntent[],

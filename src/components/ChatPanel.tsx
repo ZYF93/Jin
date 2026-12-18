@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -26,10 +26,19 @@ import {
 import type { ChatMessage } from "../../shared/ipc";
 import type { MessageKey } from "../../shared/i18n";
 import { useT } from "../lib/i18n";
-import { formatTime, isReviewing, nextOrdinal, ordinalLabel } from "../lib/utils";
+import {
+  formatTime,
+  isRetryDisabled,
+  isReviewing,
+  ordinalLabel,
+  precedingUserMessage,
+  undoBlockedReason,
+} from "../lib/utils";
 import { isProviderConfigured } from "../../shared/provider";
 import { useJin } from "../state/useJin";
+import { MAX_CHAT_MESSAGES, chatImageUrl } from "../../shared/chat";
 import { ChatComposer } from "./ChatComposer";
+import { WaitProgressRow } from "./WaitProgress";
 import { MarkdownContent } from "./MarkdownContent";
 import { Spinner } from "./ui";
 
@@ -64,29 +73,57 @@ const ROLE_KEYS: Record<string, MessageKey> = {
   tool: "role.tool",
 };
 
-function ChatBubble({ message }: { message: ChatMessage }) {
+/**
+ * One transcript row. Memoized and subscribed only to primitive flags so
+ * stream deltas (45ms cadence) never re-render settled bubbles.
+ */
+const ChatBubble = memo(function ChatBubble({
+  message,
+  retryText,
+  retryImages,
+}: {
+  message: ChatMessage;
+  /** Preceding user turn, offered as "retry this turn" on error rows. */
+  retryText?: string;
+  retryImages?: string[];
+}) {
   const t = useT();
-  const proposal = useJin((state) => state.app?.proposal ?? null);
+  const isCurrentProposal = useJin(
+    (state) =>
+      Boolean(message.proposalId) &&
+      state.app?.proposal?.id === message.proposalId &&
+      isReviewing(state.app?.proposal),
+  );
+  const reviewing = useJin((state) => isReviewing(state.app?.proposal ?? null));
   const setReviewOpen = useJin((state) => state.setReviewOpen);
   const busy = useJin((state) => state.busy);
+  const agentPhase = useJin((state) => state.app?.agent.phase);
   const deleteMessage = useJin((state) => state.deleteMessage);
   const setComposerSeed = useJin((state) => state.setComposerSeed);
+  const sendMessage = useJin((state) => state.sendMessage);
   const retrySemantic = useJin((state) => state.retrySemantic);
   const retryImplementation = useJin((state) => state.retryImplementation);
+  const reacceptImplementation = useJin((state) => state.reacceptImplementation);
   const scanPhase = useJin((state) => state.app?.scan.phase);
-  // A scan-retry is blocked while a scan/retry is in flight so the button
-  // cannot be spammed; it re-enables once the run settles.
-  const retryBusy = busy !== null || scanPhase === "scanning";
+  // Every retry affordance shares one gate: nothing retries while another
+  // operation is busy, the agent is generating, or a scan is running.
+  const retryDisabled = isRetryDisabled({ busy, phase: agentPhase, scanPhase });
   const isUser = message.role === "user";
   const isSystem = message.role === "system";
-  const current =
-    proposal && message.proposalId && proposal.id === message.proposalId ? proposal : null;
   const [copied, setCopied] = useState(false);
+  const [confirmingUndo, setConfirmingUndo] = useState(false);
   // Only user turns are recalled: the history rewinds to just before them.
   // Assistant replies (text/implementation/error) keep the conversation
   // intact; proposal and scan rows go through their own review/merge flows.
-  const undoAvailable = !busy && isUser;
+  // Withdrawing is destructive (truncates later history, rolls back code),
+  // so it needs a second confirmation and is disabled while a review is
+  // pending or the agent is working.
+  const undoBlocked = undoBlockedReason({ busy, phase: agentPhase, reviewing });
+  useEffect(() => {
+    if (undoBlocked !== null) setConfirmingUndo(false);
+  }, [undoBlocked]);
   const doUndo = async (): Promise<void> => {
+    setConfirmingUndo(false);
     // Recall the user turn from the visible history; the store resolves the
     // turn's version and restores its checkpoint when one exists.
     await deleteMessage(message.id);
@@ -129,11 +166,52 @@ function ChatBubble({ message }: { message: ChatMessage }) {
               {t("chat.requestFailed")}
             </div>
           ) : null}
-          <MarkdownContent
-            content={message.content}
-            className="text-[12.5px] leading-relaxed text-[var(--text)]"
-          />
-          {current && isReviewing(current) ? (
+          {message.content ? (
+            <MarkdownContent
+              content={message.content}
+              className="text-[12.5px] leading-relaxed text-[var(--text)]"
+            />
+          ) : null}
+          {message.images?.length ? (
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {message.images.map((ref, index) => {
+                const url = chatImageUrl(ref);
+                return url ? (
+                  <img
+                    key={`${ref}-${index}`}
+                    src={url}
+                    alt={t("chat.imageAlt", { index: index + 1 })}
+                    className="max-h-28 max-w-[160px] rounded-lg border border-[var(--border)] object-cover"
+                    loading="lazy"
+                    onError={(event) => {
+                      event.currentTarget.style.display = "none";
+                      const note = event.currentTarget.nextElementSibling as HTMLElement | null;
+                      if (note) note.style.display = "block";
+                    }}
+                  />
+                ) : null;
+              })}
+              {message.images.map((ref, index) =>
+                chatImageUrl(ref) ? (
+                  <span
+                    key={`missing-${ref}-${index}`}
+                    style={{ display: "none" }}
+                    className="rounded-md border border-dashed border-[var(--border)] px-2 py-1 text-[11px] text-[var(--faint)]"
+                  >
+                    {t("chat.imageMissing", { ref })}
+                  </span>
+                ) : (
+                  <span
+                    key={`missing-${ref}-${index}`}
+                    className="rounded-md border border-dashed border-[var(--border)] px-2 py-1 text-[11px] text-[var(--faint)]"
+                  >
+                    {t("chat.imageMissing", { ref })}
+                  </span>
+                ),
+              )}
+            </div>
+          ) : null}
+          {isCurrentProposal ? (
             <button
               className="btn btn-primary mt-2.5 h-8 w-full text-[11.5px]"
               onClick={() => setReviewOpen(true)}
@@ -208,21 +286,31 @@ function ChatBubble({ message }: { message: ChatMessage }) {
               </div>
             </details>
           ) : null}
+          {message.kind === "error" && !message.action && (retryText || retryImages?.length) ? (
+            <button
+              className="btn btn-primary mt-2.5 h-8 w-full text-[11.5px]"
+              disabled={retryDisabled || reviewing}
+              onClick={() => void sendMessage(retryText ?? "", retryImages)}
+            >
+              {busy ? <Spinner size={12} /> : <RotateCcw size={12} />}
+              {busy ? t("chat.retryingTurn") : t("chat.retryTurn")}
+            </button>
+          ) : null}
           {message.action === "retry-scan" ? (
             <button
               className="btn btn-primary mt-2.5 h-8 w-full text-[11.5px]"
-              disabled={retryBusy}
+              disabled={retryDisabled}
               onClick={() => void retrySemantic()}
             >
-              {retryBusy ? <Spinner size={12} /> : <RefreshCw size={12} />}
-              {retryBusy ? t("chat.firstScanRetrying") : t("chat.firstScanRetry")}
+              {retryDisabled ? <Spinner size={12} /> : <RefreshCw size={12} />}
+              {retryDisabled ? t("chat.firstScanRetrying") : t("chat.firstScanRetry")}
             </button>
           ) : null}
           {message.action === "retry-implementation" && message.proposalId ? (
             <div className="mt-2.5">
               <button
                 className="btn btn-primary h-8 w-full text-[11.5px]"
-                disabled={Boolean(busy)}
+                disabled={retryDisabled}
                 onClick={() => void retryImplementation(message.proposalId!)}
               >
                 {busy ? <Spinner size={12} /> : <RotateCcw size={12} />}
@@ -233,11 +321,34 @@ function ChatBubble({ message }: { message: ChatMessage }) {
               </div>
             </div>
           ) : null}
+          {message.action === "reaccept-implementation" && message.proposalId ? (
+            <div className="mt-2.5">
+              <button
+                className="btn btn-primary h-8 w-full text-[11.5px]"
+                disabled={retryDisabled}
+                onClick={() => void reacceptImplementation(message.proposalId!)}
+              >
+                {busy ? <Spinner size={12} /> : <RefreshCw size={12} />}
+                {busy ? t("chat.reacceptingImplementation") : t("chat.reacceptImplementation")}
+              </button>
+              <button
+                className="btn mt-1.5 h-8 w-full text-[11.5px]"
+                disabled={retryDisabled}
+                onClick={() => void retryImplementation(message.proposalId!)}
+              >
+                {busy ? <Spinner size={12} /> : <RotateCcw size={12} />}
+                {busy ? t("chat.retryingImplementation") : t("chat.retryImplementation")}
+              </button>
+              <div className="mt-1 text-[10.5px] leading-relaxed text-[var(--faint)]">
+                {t("chat.reacceptHint")}
+              </div>
+            </div>
+          ) : null}
           {message.action === "continue-implementation" && message.proposalId ? (
             <div className="mt-2.5">
               <button
                 className="btn btn-primary h-8 w-full text-[11.5px]"
-                disabled={Boolean(busy)}
+                disabled={retryDisabled}
                 onClick={() => void retryImplementation(message.proposalId!)}
               >
                 {busy ? <Spinner size={12} /> : <RotateCcw size={12} />}
@@ -254,7 +365,7 @@ function ChatBubble({ message }: { message: ChatMessage }) {
           <span>{ROLE_KEYS[message.role] ? t(ROLE_KEYS[message.role]) : message.role}</span>
           <span>·</span>
           <span className="font-mono-ui">{formatTime(message.createdAt)}</span>
-          {message.proposalId && !current && isReviewing(proposal) === false ? (
+          {message.proposalId && !isCurrentProposal && !reviewing ? (
             <span>· {t("chat.historical")}</span>
           ) : null}
           {!isSystem ? (
@@ -268,33 +379,139 @@ function ChatBubble({ message }: { message: ChatMessage }) {
               {copied ? <Check size={11} className="text-[var(--success)]" /> : <Copy size={11} />}
             </button>
           ) : null}
-          {undoAvailable ? (
+          {isUser ? (
             <button
               type="button"
-              className="ml-0.5 inline-flex h-5 w-5 items-center justify-center rounded text-[var(--faint)] transition-colors hover:text-[var(--text)]"
-              onClick={() => void doUndo()}
-              title={t("chat.undoMessage")}
+              className="ml-0.5 inline-flex h-5 w-5 items-center justify-center rounded text-[var(--faint)] transition-colors hover:text-[var(--text)] disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:text-[var(--faint)]"
+              disabled={undoBlocked !== null}
+              onClick={() => setConfirmingUndo(true)}
+              title={
+                undoBlocked === "reviewing"
+                  ? t("chat.undoBlockedReview")
+                  : undoBlocked === "working"
+                    ? t("chat.undoBlockedWorking")
+                    : t("chat.undoMessage")
+              }
               aria-label={t("chat.undoMessage")}
             >
               <Undo2 size={11} />
             </button>
           ) : null}
         </div>
+        {confirmingUndo && undoBlocked === null ? (
+          <div className="mt-1.5 rounded-lg border border-[var(--danger)]/30 bg-[var(--danger)]/[0.06] px-2.5 py-2 text-left">
+            <p className="text-[11.5px] leading-relaxed text-[var(--muted)]">
+              {t("chat.undoConfirm")}
+            </p>
+            <div className="mt-2 flex justify-end gap-1.5">
+              <button
+                type="button"
+                className="btn h-7 px-2.5 text-[11px]"
+                onClick={() => setConfirmingUndo(false)}
+              >
+                {t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                className="btn h-7 border-[var(--danger)]/40 bg-[var(--danger)]/10 px-2.5 text-[11px] text-[var(--danger)] hover:bg-[var(--danger)]/20"
+                onClick={() => void doUndo()}
+              >
+                <Undo2 size={11} />
+                {t("chat.undoConfirmAction")}
+              </button>
+            </div>
+          </div>
+        ) : null}
       </div>
     </div>
   );
+});
+
+/**
+ * Keep a scroll region pinned to its newest content while the user is at
+ * the bottom; once they scroll up to read, stop pulling them back down.
+ */
+function useStickToBottom<T extends HTMLElement>(dependency: unknown) {
+  const ref = useRef<T>(null);
+  const stuck = useRef(true);
+  useEffect(() => {
+    const element = ref.current;
+    if (element && stuck.current) element.scrollTop = element.scrollHeight;
+  }, [dependency]);
+  const onScroll = useCallback((): void => {
+    const element = ref.current;
+    if (!element) return;
+    stuck.current = element.scrollHeight - element.scrollTop - element.clientHeight < 32;
+  }, []);
+  return { ref, onScroll };
 }
 
-function AgentActivity({ suppressError = false }: { suppressError?: boolean }) {
+/**
+ * Thinking disclosure whose open state belongs to the user, not the stream
+ * phase: it starts open while thinking, but can be folded or expanded at
+ * any time and phase changes never override the user's choice. Keyed by
+ * stream id at the call site so each turn starts fresh.
+ */
+function ThinkingDetails({
+  initiallyOpen,
+  children,
+}: {
+  initiallyOpen: boolean;
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(initiallyOpen);
+  return (
+    <details
+      className="message-details"
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      {children}
+    </details>
+  );
+}
+
+function AgentActivity({
+  suppressError = false,
+  onStreamGrow,
+}: {
+  suppressError?: boolean;
+  /** Called as streamed content grows so the transcript can follow it. */
+  onStreamGrow?: () => void;
+}) {
   const t = useT();
   const agent = useJin((state) => state.app?.agent);
   // The in-flight stream (planner draft + reasoning + tool feed) lives inside
   // this card while the agent is working, so there is a single reply bar
-  // instead of a separate StreamBubble row.
+  // instead of a separate StreamBubble row. The stream subscription lives
+  // here, not in ChatPanel, so deltas re-render only this card.
   const stream = useJin((state) => state.stream);
+  const busy = useJin((state) => state.busy);
+  const scanPhase = useJin((state) => state.app?.scan.phase);
+  const sendMessage = useJin((state) => state.sendMessage);
+  const lastUserText = useJin((state) => {
+    const messages = state.app?.messages ?? [];
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      if (messages[index]?.role === "user") return messages[index]?.content ?? "";
+    }
+    return "";
+  });
+  const activityScroll = useStickToBottom<HTMLDivElement>(
+    stream
+      ? `${stream.activity.length}:${stream.activity[stream.activity.length - 1]?.detail.length ?? 0}`
+      : "",
+  );
+  const reasoningScroll = useStickToBottom<HTMLPreElement>(stream?.reasoning.length ?? 0);
+  const streamSize = stream
+    ? stream.content.length + stream.reasoning.length + stream.activity.length
+    : 0;
+  useEffect(() => {
+    if (streamSize > 0) onStreamGrow?.();
+  }, [streamSize, onStreamGrow]);
   if (!agent || agent.phase === "idle" || (agent.phase === "error" && suppressError)) {
     return null;
   }
+  const retryDisabled = isRetryDisabled({ busy, phase: agent.phase, scanPhase });
   const working =
     agent.phase === "planning" || agent.phase === "implementing" || agent.phase === "verifying";
   const flow = [
@@ -352,10 +569,29 @@ function AgentActivity({ suppressError = false }: { suppressError?: boolean }) {
                 </pre>
               </details>
             ) : null}
+            {working ? <WaitProgressRow progress={stream?.progress ?? agent.progress} /> : null}
+            {agent.phase === "error" && lastUserText ? (
+              <button
+                className="btn btn-primary mt-2.5 h-8 w-full text-[11.5px]"
+                disabled={retryDisabled}
+                onClick={() => {
+                  const messages = useJin.getState().app?.messages ?? [];
+                  const lastUser = precedingUserMessage(messages, messages.length);
+                  if (lastUser) void sendMessage(lastUser.content, lastUser.images);
+                }}
+              >
+                {busy ? <Spinner size={12} /> : <RotateCcw size={12} />}
+                {busy ? t("chat.retryingTurn") : t("chat.retryTurn")}
+              </button>
+            ) : null}
             {stream ? (
               <div className="mt-2 space-y-2">
                 {stream.activity.length > 0 ? (
-                  <div className="max-h-28 space-y-1 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--panel)] p-2">
+                  <div
+                    ref={activityScroll.ref}
+                    onScroll={activityScroll.onScroll}
+                    className="max-h-28 space-y-1 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--panel)] p-2"
+                  >
                     {stream.activity.slice(-20).map((entry) => (
                       <div
                         key={entry.id}
@@ -384,15 +620,19 @@ function AgentActivity({ suppressError = false }: { suppressError?: boolean }) {
                   </div>
                 ) : null}
                 {stream.reasoning ? (
-                  <details className="message-details" open={stream.phase === "thinking"}>
+                  <ThinkingDetails key={stream.id} initiallyOpen={stream.phase === "thinking"}>
                     <summary className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--faint)]">
                       <Brain size={11} />
                       {t("chat.thinking")}
                     </summary>
-                    <pre className="mt-1.5 max-h-40 overflow-y-auto whitespace-pre-wrap break-words text-[11px] italic leading-relaxed text-[var(--faint)]">
+                    <pre
+                      ref={reasoningScroll.ref}
+                      onScroll={reasoningScroll.onScroll}
+                      className="mt-1.5 max-h-40 overflow-y-auto whitespace-pre-wrap break-words text-[11px] italic leading-relaxed text-[var(--faint)]"
+                    >
                       {stream.reasoning}
                     </pre>
-                  </details>
+                  </ThinkingDetails>
                 ) : null}
                 <div className="break-words text-[12.5px] leading-relaxed text-[var(--text)]">
                   <MarkdownContent content={stream.content || t("chat.streamWaiting")} />
@@ -450,7 +690,11 @@ function ScanActivity() {
   const t = useT();
   const scan = useJin((state) => state.app?.scan);
   const project = useJin((state) => state.app?.project);
-  if (!project || !scan || scan.phase !== "scanning" || scan.firstScanComplete) return null;
+  const agentPhase = useJin((state) => state.app?.agent.phase);
+  // The agent card already shows progress while a turn owns the session.
+  if (!project || !scan || scan.phase !== "scanning") return null;
+  if (agentPhase === "planning" || agentPhase === "implementing" || agentPhase === "verifying")
+    return null;
   return (
     <div className="fade-in flex gap-2.5 px-0.5">
       <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[var(--border)] bg-[var(--panel-strong)]">
@@ -460,8 +704,11 @@ function ScanActivity() {
         <div className="flex items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--panel-strong)] px-3 py-2.5">
           <ScanSearch size={14} className="shrink-0 text-[var(--accent)]" />
           <div className="min-w-0 flex-1">
-            <div className="text-[12px] font-semibold">{t("chat.firstScanRunning")}</div>
+            <div className="text-[12px] font-semibold">
+              {scan.firstScanComplete ? t("common.scan") : t("chat.firstScanRunning")}
+            </div>
             <div className="mt-0.5 truncate text-[11px] text-[var(--muted)]">{scan.message}</div>
+            <WaitProgressRow progress={scan.progress} />
           </div>
         </div>
       </div>
@@ -488,7 +735,6 @@ export function ChatPanel() {
     container.scrollTo({ top: container.scrollHeight, behavior: "auto" });
   }, []);
   const messages = app?.messages ?? [];
-  const stream = useJin((state) => state.stream);
   const agent = app?.agent;
   const proposal = app?.proposal ?? null;
   const reviewing = isReviewing(proposal);
@@ -502,11 +748,15 @@ export function ChatPanel() {
     latestMessage?.kind === "error" &&
     latestMessage.content.includes(agent.message);
   // The composer stays usable while the agent works: extra turns queue and
-  // flush when it settles (or right after Stop). Only project/review/provider
-  // problems close the input. Until the first scan fully establishes the
-  // architecture, chat is closed and the user must continue the scan.
-  const disabled = !app?.project || reviewing || !configured || firstScanPending;
+  // flush when it settles (Stop holds the queue instead). During a review the input
+  // stays editable for drafting; only sending is blocked. Until the first
+  // scan fully establishes the architecture, chat is closed and the user
+  // must continue the scan.
+  const disabled = !app?.project || !configured || firstScanPending;
   const queue = useJin((state) => state.queue);
+  const queueHeldAfterStop = useJin((state) => state.queueHeldAfterStop);
+  const resumeQueue = useJin((state) => state.resumeQueue);
+  const cancelling = useJin((state) => state.cancelling);
   const clearQueue = useJin((state) => state.clearQueue);
   const removeQueued = useJin((state) => state.removeQueued);
   const moveQueued = useJin((state) => state.moveQueued);
@@ -521,27 +771,24 @@ export function ChatPanel() {
     if (!stickToBottom.current && !forceScrollToBottom.current) return;
     forceScrollToBottom.current = false;
     scrollToBottom();
-  }, [
-    messages.length,
-    agent?.phase,
-    agent?.message,
-    stream?.content.length,
-    stream?.reasoning.length,
-    stream?.activity.length,
-    stream?.label,
-    scrollToBottom,
-  ]);
+  }, [messages.length, agent?.phase, agent?.message, scrollToBottom]);
+  // Stream growth is reported by AgentActivity (the stream subscriber), so
+  // this panel does not re-render on every delta just to follow scrolling.
+  const followStream = useCallback((): void => {
+    if (stickToBottom.current) scrollToBottom();
+  }, [scrollToBottom]);
 
-  const submit = (request: string, images?: string[]): void => {
-    if ((!request && !images?.length) || disabled) return;
+  const submit = async (request: string, images?: string[]): Promise<boolean> => {
+    if ((!request && !images?.length) || disabled || reviewing) return false;
     stickToBottom.current = true;
     forceScrollToBottom.current = true;
-    void sendMessage(request, images);
+    return sendMessage(request, images);
   };
 
   const stopAgent = (): void => {
-    if (!working) return;
-    // Stopping settles the agent; any queued turn then flushes automatically.
+    if (!working || cancelling) return;
+    // Stop means stop: queued turns are held for an explicit resume, never
+    // auto-sent when the cancelled operation settles.
     void cancelAgent();
   };
 
@@ -559,11 +806,13 @@ export function ChatPanel() {
             />
           )}
           {working
-            ? agent?.phase === "planning"
-              ? t("chat.planning")
-              : agent?.phase === "implementing"
-                ? t("chat.implementing")
-                : t("chat.verifying")
+            ? cancelling
+              ? t("chat.cancelling")
+              : agent?.phase === "planning"
+                ? t("chat.planning")
+                : agent?.phase === "implementing"
+                  ? t("chat.implementing")
+                  : t("chat.verifying")
             : agent?.phase === "error"
               ? t("chat.error")
               : configured
@@ -583,6 +832,14 @@ export function ChatPanel() {
             element.scrollHeight - element.scrollTop - element.clientHeight < 96;
         }}
       >
+        {(app?.chatTruncatedCount ?? 0) > 0 ? (
+          <div className="rounded-lg border border-[var(--warning)]/25 bg-[var(--warning)]/[0.06] px-2.5 py-2 text-[11.5px] leading-relaxed text-[var(--muted)]">
+            {t("chat.historyTruncated", {
+              max: MAX_CHAT_MESSAGES,
+              count: app?.chatTruncatedCount ?? 0,
+            })}
+          </div>
+        ) : null}
         {messages.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center px-4 text-center">
             <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--accent-soft)] text-[var(--accent)]">
@@ -594,9 +851,22 @@ export function ChatPanel() {
             </p>
           </div>
         ) : (
-          messages.map((message) => <ChatBubble key={message.id} message={message} />)
+          messages.map((message, index) => {
+            const retry =
+              message.kind === "error" && !message.action
+                ? precedingUserMessage(messages, index)
+                : null;
+            return (
+              <ChatBubble
+                key={message.id}
+                message={message}
+                retryText={retry?.content}
+                retryImages={retry?.images}
+              />
+            );
+          })
         )}
-        <AgentActivity suppressError={errorAlreadyShown} />
+        <AgentActivity suppressError={errorAlreadyShown} onStreamGrow={followStream} />
         <ScanActivity />
       </div>
 
@@ -605,7 +875,7 @@ export function ChatPanel() {
           <div className="mb-2.5 flex items-start gap-2 rounded-lg border border-[var(--warning)]/25 bg-[var(--warning)]/[0.06] px-2.5 py-2 text-[11.5px] leading-relaxed text-[var(--muted)]">
             <ShieldCheck size={13} className="mt-0.5 shrink-0 text-[var(--warning)]" />
             {t("chat.reviewPrompt", {
-              ordinal: ordinalLabel(nextOrdinal(app?.snapshot)),
+              ordinal: ordinalLabel(proposal?.ordinal),
             })}
           </div>
         ) : null}
@@ -627,8 +897,19 @@ export function ChatPanel() {
               <Clock size={12} className="shrink-0 text-[var(--accent)]" />
               <span className="min-w-0 flex-1 truncate">
                 {t("chat.queued", { count: queue.length })}{" "}
-                <span className="text-[var(--faint)]">{t("chat.queued.note")}</span>
+                <span className="text-[var(--faint)]">
+                  {queueHeldAfterStop ? t("chat.queueHeldNote") : t("chat.queued.note")}
+                </span>
               </span>
+              {queueHeldAfterStop ? (
+                <button
+                  className="btn h-6 shrink-0 px-2 text-[11px]"
+                  onClick={resumeQueue}
+                  disabled={working}
+                >
+                  {t("chat.resumeQueue")}
+                </button>
+              ) : null}
               <button
                 className="shrink-0 text-[var(--faint)] transition-colors hover:text-[var(--danger)]"
                 onClick={clearQueue}

@@ -2,6 +2,7 @@ import { useId, useMemo, useState, type ReactNode } from "react";
 import { ChevronDown, RefreshCw, Search } from "lucide-react";
 import type { ProviderModel } from "../../shared/ipc";
 import { useT } from "../lib/i18n";
+import { isImeComposing } from "../lib/utils";
 
 /** Searchable remote model picker that always accepts a custom model id. */
 export function ModelField({
@@ -97,6 +98,7 @@ export function ModelField({
               setSearch("");
             }}
             onKeyDown={(event) => {
+              if (isImeComposing(event.nativeEvent)) return;
               if (event.key === "ArrowDown" && matches.length > 0) {
                 event.preventDefault();
                 setOpen(true);

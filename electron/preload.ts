@@ -49,8 +49,14 @@ const bridge: JinBridge = {
     ipcRenderer.invoke(IPC_CHANNELS.approveProposal, id, note) as Promise<AppState>,
   rejectProposal: (id: string, note?: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.rejectProposal, id, note) as Promise<AppState>,
+  replanStaleProposal: (id: string, note?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.replanStaleProposal, id, note) as Promise<AppState>,
+  requestProposalChanges: (id: string, feedback: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.requestProposalChanges, id, feedback) as Promise<AppState>,
   retryImplementation: (versionId?: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.retryImplementation, versionId) as Promise<AppState>,
+  reacceptImplementation: (versionId?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.reacceptImplementation, versionId) as Promise<AppState>,
   replayVersion: (versionId: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.replayVersion, versionId) as Promise<VersionReplay>,
   cancelAgent: () => ipcRenderer.invoke(IPC_CHANNELS.cancelAgent) as Promise<void>,

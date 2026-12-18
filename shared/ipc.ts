@@ -11,6 +11,12 @@ import type {
   WalConflict,
 } from "./ledger/types";
 import type { Language } from "./i18n";
+import type { WaitProgress, WorkerStreamSection } from "./wait-progress";
+import type { ProposalRevisionDiff } from "./plan-revision-diff";
+
+export type { ProposalRevisionDiff } from "./plan-revision-diff";
+
+export type { WaitProgress, WorkerStreamSection } from "./wait-progress";
 
 export type { Language } from "./i18n";
 export type ThemeMode = "dark" | "light" | "system";
@@ -340,6 +346,8 @@ export interface ScanStatus {
    * chat / proposals are blocked until it completes.
    */
   firstScanComplete: boolean;
+  /** Unified waiting model while scanning (stage + batch x/y + elapsed). */
+  progress?: WaitProgress | null;
 }
 
 export type LspAvailability = "available" | "missing" | "unknown";
@@ -519,6 +527,14 @@ export interface AgentStatus {
   phase: AgentPhase;
   message: string;
   versionId?: string;
+  /**
+   * True after Stop was pressed while the operation is still tearing down.
+   * The phase stays at its working value until the operation settles, so the
+   * UI can show a real "cancelling" state instead of only a toast.
+   */
+  cancelling?: boolean;
+  /** Unified waiting model while working (stage + sub-progress + elapsed). */
+  progress?: WaitProgress | null;
 }
 
 export type ChatRole = "user" | "assistant" | "system" | "tool";
@@ -536,7 +552,11 @@ export interface ChatMessage {
   proposalId?: string;
   details?: string;
   /** An inline affordance rendered inside the bubble (e.g. a scan retry action). */
-  action?: "retry-scan" | "retry-implementation" | "continue-implementation";
+  action?:
+    | "retry-scan"
+    | "retry-implementation"
+    | "continue-implementation"
+    | "reaccept-implementation";
 }
 
 /** One visible tool call or error row inside the streaming activity feed. */
@@ -564,6 +584,10 @@ export interface ChatStream {
   activity: ChatStreamActivity[];
   createdAt: string;
   versionId?: string;
+  /** Per-worker draft sections; parallel workers never overwrite each other. */
+  workerSections?: WorkerStreamSection[];
+  /** Unified waiting model for this stream's operation. */
+  progress?: WaitProgress | null;
 }
 
 export interface ReuseCandidate {
@@ -595,11 +619,30 @@ export interface ProposalView {
   diffHash: string;
   diff: ArchDiff;
   risks: RiskHint[];
+  /** Planner/normalize warnings (dropped ops, approval blockers); shown in review. */
+  warnings: string[];
   reusePlan: ReusePlan | null;
   createdAt: string;
   status: "in_review" | "stale" | "approved" | "rejected";
   /** Scan syncs and imports are graph-only; drift amendments also trigger implementation. */
   architectureOnly: boolean;
+  /**
+   * Old-vs-new summary when this proposal replaced a previous one via
+   * "request changes" / stale re-plan; shown at the top of review.
+   */
+  revisionDiff?: ProposalRevisionDiff;
+  /** Why the proposal went stale: architecture moved, or in-scope code was hand-edited. */
+  staleReason?: "architecture" | "code" | "conflicts";
+  /** In-scope files whose content drifted from the proposal's code baseline. */
+  driftedPaths?: string[];
+  /**
+   * Exact write whitelist approval grants (task files + op/touch/node-intent
+   * files + auto test companions), computed by the same scope function the
+   * implementation enforces — the review UI must not under-report it.
+   */
+  authorizedPaths: string[];
+  /** Version ordinal this proposal will take, from its base snapshot. */
+  ordinal: number;
 }
 
 /** Read-only reconstruction of one WAL version, used by the history replay dialog. */
@@ -620,13 +663,31 @@ export interface VersionReplay {
   warnings: string[];
 }
 
-/** Last provider request's context footprint, shown in the chat composer. */
+/**
+ * Conversation context footprint, shown in the chat composer. `used`口径 is
+ * the estimated conversation size (summary + history) against the same
+ * compaction threshold the backend triggers on — not the last arbitrary
+ * provider call, which jumped and reset to zero between calls.
+ */
 export interface ContextUsage {
+  /** Last provider call's prompt tokens (diagnostic only, not the bar). */
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
   model: string;
   updatedAt: string | null;
+  /** Estimated tokens of summary + conversation history right now. */
+  conversationTokens: number;
+  /** Model context window the threshold was computed from. */
+  contextWindow: number;
+  /** Token budget at which compaction triggers (shared口径 with backend). */
+  compactionThresholdTokens: number;
+  /** How many times this conversation has been compacted. */
+  compactionCount: number;
+  /** A handoff summary of compacted turns is in effect. */
+  compacted: boolean;
+  /** History selection currently omits/clips older turns to fit the budget. */
+  truncated: boolean;
 }
 
 export interface AppState {
@@ -647,6 +708,8 @@ export interface AppState {
     conflicts: WalConflict[];
     warnings: string[];
   } | null;
+  /** Older chat messages trimmed by the history cap (0 = nothing trimmed). */
+  chatTruncatedCount: number;
 }
 
 export type MenuAction =
@@ -661,13 +724,26 @@ export type MenuAction =
   | "command-palette"
   | "about";
 
+/**
+ * Events originating from a project session carry the session's projectRoot
+ * and a monotonic seq. The renderer drops expired events (seq at or below
+ * the last applied one) and stream/chat-delete events belonging to a
+ * different project than the one on screen, so a previous project's late
+ * events can never paint over the current project after a switch. App-level
+ * events (menu/update/error) carry neither field.
+ */
+export interface JinEventStamp {
+  projectRoot?: string;
+  seq?: number;
+}
+
 export type JinEvent =
-  | { type: "state"; state: AppState }
-  | { type: "agent"; status: AgentStatus; state: AppState }
-  | { type: "stream"; stream: ChatStream | null }
+  | ({ type: "state"; state: AppState } & JinEventStamp)
+  | ({ type: "agent"; status: AgentStatus; state: AppState } & JinEventStamp)
+  | ({ type: "stream"; stream: ChatStream | null } & JinEventStamp)
   | { type: "update"; update: UpdateState }
   | { type: "menu"; action: MenuAction; path?: string }
-  | { type: "chat-delete"; messageId: string }
+  | ({ type: "chat-delete"; messageId: string } & JinEventStamp)
   | { type: "error"; message: string };
 
 /**
@@ -688,7 +764,10 @@ export const IPC_CHANNELS = {
   sendMessage: "jin:send-message",
   approveProposal: "jin:approve-proposal",
   rejectProposal: "jin:reject-proposal",
+  replanStaleProposal: "jin:replan-stale-proposal",
+  requestProposalChanges: "jin:request-proposal-changes",
   retryImplementation: "jin:retry-implementation",
+  reacceptImplementation: "jin:reaccept-implementation",
   replayVersion: "jin:replay-version",
   cancelAgent: "jin:cancel-agent",
   getFileTree: "jin:get-file-tree",
@@ -756,7 +835,25 @@ export interface JinBridge {
   sendMessage(text: string, images?: string[]): Promise<AppState>;
   approveProposal(id: string, note?: string): Promise<AppState>;
   rejectProposal(id: string, note?: string): Promise<AppState>;
+  /**
+   * One-click re-plan of a stale proposal: the original plan structure goes
+   * back into the planner prompt and a fresh proposal replaces the stale one
+   * (recorded rejected/superseded in the WAL) instead of reject-and-restart.
+   */
+  replanStaleProposal(id: string, note?: string): Promise<AppState>;
+  /**
+   * Review "request changes": revise the pending proposal incrementally
+   * from its original plan structure + the user's feedback. The original
+   * stays in review until a revised proposal exists (then it is recorded
+   * rejected/superseded in the WAL); failure keeps the original.
+   */
+  requestProposalChanges(id: string, feedback: string): Promise<AppState>;
   retryImplementation(versionId?: string): Promise<AppState>;
+  /**
+   * Re-run only the acceptance review against staged edits retained after
+   * the acceptance call itself failed; does not re-run the implementation.
+   */
+  reacceptImplementation(versionId?: string): Promise<AppState>;
   /** Read-only reconstruction of one historical version from the WAL. */
   replayVersion(versionId: string): Promise<VersionReplay>;
   cancelAgent(): Promise<void>;

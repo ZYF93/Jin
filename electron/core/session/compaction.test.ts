@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  buildSummaryTranscript,
   chooseCompaction,
+  implementationContextBlock,
+  mergeSummaries,
   clipSummary,
   compactionThreshold,
   estimateMessagesTokens,
@@ -89,5 +92,60 @@ describe("summarizers", () => {
     expect(summaryPrompt("  ")).toBe("");
     expect(clipSummary("z".repeat(40_000)).length).toBeLessThan(40_000);
     expect(compactionThreshold(policy)).toBeGreaterThan(0);
+  });
+});
+
+describe("second compaction keeps the earliest decisions", () => {
+  it("feeds the previous summary into the summarizer transcript", () => {
+    const transcript = buildSummaryTranscript(
+      [{ role: "user", content: "brand-new-request-42" }],
+      "## Decisions\n- earliest decision: use SQLite",
+    );
+    expect(transcript).toContain("earliest decision: use SQLite");
+    expect(transcript).toContain("brand-new-request-42");
+    expect(transcript.indexOf("use SQLite")).toBeLessThan(
+      transcript.indexOf("brand-new-request-42"),
+    );
+    expect(buildSummaryTranscript([{ role: "user", content: "only" }])).toBe("User: only");
+  });
+
+  it("mergeSummaries keeps both halves and marks clipping instead of cutting the tail", () => {
+    const merged = mergeSummaries("old decision", "new decision");
+    expect(merged).toContain("old decision");
+    expect(merged).toContain("new decision");
+    const clipped = mergeSummaries("o".repeat(30_000), "n".repeat(30_000), 4_000);
+    expect(clipped.length).toBeLessThanOrEqual(4_000);
+    expect(clipped).toContain("[summary truncated]");
+    expect(clipped).toContain("Later turns");
+    // Both halves are still present after clipping.
+    expect(clipped).toContain("oooo");
+    expect(clipped).toContain("nnnn");
+    expect(mergeSummaries("", "fresh")).toBe("fresh");
+    expect(mergeSummaries("old", "")).toBe("old");
+  });
+
+  it("chooseCompaction counts the previous summary against the local budget", () => {
+    const older = [{ role: "user", content: "short" }];
+    expect(chooseCompaction(older, "auto", 1_000)).toBe("trim");
+    expect(chooseCompaction(older, "auto", 1_000, "x".repeat(10_000))).toBe("llm");
+  });
+});
+
+describe("implementationContextBlock (worker prompt injection)", () => {
+  it("carries the summary and recent user constraints, clipped with markers", () => {
+    const block = implementationContextBlock("## Decisions\n- never touch legacy/", [
+      "first request",
+      "second: keep the API stable",
+      "x".repeat(5_000),
+    ]);
+    expect(block).toContain("never touch legacy/");
+    expect(block).toContain("keep the API stable");
+    expect(block).toContain("[truncated]");
+    expect(block.length).toBeLessThan(3_000);
+  });
+
+  it("is empty when there is nothing to inject", () => {
+    expect(implementationContextBlock("", [])).toBe("");
+    expect(implementationContextBlock("  ", ["  "])).toBe("");
   });
 });

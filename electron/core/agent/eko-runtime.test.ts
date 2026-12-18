@@ -1,4 +1,12 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
@@ -112,6 +120,93 @@ describe("StagedWorkspace", () => {
     symlinkSync(outside, join(root, "src", "outside"), "dir");
     const workspace = new StagedWorkspace(root);
     expect(() => workspace.read("src/outside/secret.txt")).toThrow(/outside the workspace/);
+  });
+
+  it("canonicalizes equivalent path spellings and still rejects escapes", () => {
+    for (const path of [
+      "src/ok.ts",
+      "./src/ok.ts",
+      "src/./ok.ts",
+      "src//ok.ts",
+      ".//src///./ok.ts",
+      "src\\ok.ts",
+      "./src\\./ok.ts",
+    ]) {
+      expect(normalizeProjectPath(path)).toBe("src/ok.ts");
+    }
+    for (const path of [
+      "../ok.ts",
+      "src/../../ok.ts",
+      "src/../ok.ts",
+      "./../ok.ts",
+      "a/b/../../../ok.ts",
+      ".",
+      "./",
+      "./.git/config",
+      ".//.git/config",
+    ]) {
+      expect(() => normalizeProjectPath(path)).toThrow();
+    }
+  });
+
+  it("rejects out-of-scope writes, patches and deletes immediately, listing approved paths", () => {
+    const root = fixture();
+    const workspace = new StagedWorkspace(root, MAX_STAGED_BYTES, [
+      "src/counter.ts",
+      "src/counter.test.ts",
+    ]);
+
+    expect(() => workspace.stageWrite("src/helper.ts", "export const h = 1;\n")).toThrow(
+      /outside the approved implementation scope: src\/helper\.ts/,
+    );
+    expect(() => workspace.stageWrite("src/helper.ts", "x")).toThrow(/src\/counter\.ts/);
+    expect(() => workspace.stageDelete("src/helper.ts")).toThrow(
+      /outside the approved implementation scope/,
+    );
+    expect(() =>
+      workspace.stagePatch(
+        "--- /dev/null\n+++ b/src/helper.ts\n@@ -0,0 +1 @@\n+export const h = 1;\n",
+      ),
+    ).toThrow(/outside the approved implementation scope: src\/helper\.ts/);
+    expect(workspace.toEdits()).toEqual([]);
+
+    // An equivalent spelling of an approved path is accepted and canonicalized.
+    expect(workspace.stageWrite("./src/./counter.ts", "export const count = 1;\n").path).toBe(
+      "src/counter.ts",
+    );
+
+    // A multi-file patch with one out-of-scope target stages nothing at all.
+    expect(() =>
+      workspace.stagePatch(
+        [
+          "--- /dev/null",
+          "+++ b/src/counter.test.ts",
+          "@@ -0,0 +1 @@",
+          "+export {};",
+          "--- /dev/null",
+          "+++ b/src/helper.ts",
+          "@@ -0,0 +1 @@",
+          "+export {};",
+          "",
+        ].join("\n"),
+      ),
+    ).toThrow(/outside the approved implementation scope: src\/helper\.ts/);
+    expect(workspace.toEdits()).toEqual([
+      { path: "src/counter.ts", content: "export const count = 1;\n" },
+    ]);
+
+    // Reads are not scope-restricted.
+    writeFileSync(join(root, "src", "helper.ts"), "export const h = 1;\n", "utf8");
+    expect(workspace.read("src/helper.ts")).toContain("h = 1");
+  });
+
+  it("denies every write when the approved scope is empty", () => {
+    const root = fixture();
+    const workspace = new StagedWorkspace(root, MAX_STAGED_BYTES, []);
+    expect(() => workspace.stageWrite("src/counter.ts", "x")).toThrow(
+      /No paths are approved for writing/,
+    );
+    expect(workspace.toEdits()).toEqual([]);
   });
 });
 
@@ -466,6 +561,128 @@ describe("runEkoCoder empty-run continuation", () => {
   });
 });
 
+describe("runEkoCoder approved write scope", () => {
+  type Tool = {
+    name: string;
+    execute: (args: Record<string, unknown>) => Promise<unknown>;
+  };
+
+  function scopeRun(
+    root: string,
+    execute: (tools: Tool[], run: number) => Promise<string>,
+  ): { promise: Promise<{ edits: unknown[] }>; tasks: string[]; runCount: () => number } {
+    const tasks: string[] = [];
+    let tools: Tool[] = [];
+    let runs = 0;
+    const fakeModule = {
+      config: {},
+      Agent: class {
+        constructor(options: { tools: Tool[] }) {
+          tools = options.tools;
+        }
+      },
+      buildSimpleAgentWorkflow: (input: { taskId: string; task: string }) => {
+        tasks.push(input.task);
+        return { taskId: input.taskId };
+      },
+      Eko: class {
+        async initContext(): Promise<void> {}
+        async execute(): Promise<{ success: boolean; stopReason: string; result: string }> {
+          runs += 1;
+          return { success: true, stopReason: "complete", result: await execute(tools, runs) };
+        }
+        abortTask(): void {}
+        deleteTask(): void {}
+      },
+    };
+    const promise = runEkoCoder(
+      {
+        root,
+        provider: {
+          kind: "openai-compatible",
+          baseUrl: "http://127.0.0.1:8787/v1",
+          model: "mock-model",
+          apiKey: null,
+        },
+        system: "",
+        task: "Update the counter.",
+        temperature: 0,
+        maxTokens: 100,
+        signal: new AbortController().signal,
+        snapshot: emptySnapshot(),
+        intent: {
+          id: "intent",
+          versionId: "version",
+          title: "Update counter",
+          goal: "Increment the counter.",
+          tasks: [],
+          nodeIntents: [],
+          author: { id: "actor", kind: "user", name: "Tester", email: "" },
+          createdAt: new Date().toISOString(),
+        },
+        ops: [],
+        allowedPaths: ["src/counter.ts", "src/counter.test.ts"],
+        reusePlan: null,
+        searchCode: () => [],
+      },
+      { load: async () => fakeModule as unknown as EkoModule },
+    );
+    return { promise, tasks, runCount: () => runs };
+  }
+
+  it("injects the whitelist into the task and rejects out-of-scope writes recoverably", async () => {
+    const root = fixture();
+    let rejected: { content: Array<{ text: string }>; isError?: boolean } | undefined;
+    const { promise, tasks, runCount } = scopeRun(root, async (tools) => {
+      const write = tools.find((tool) => tool.name === "write_file")!;
+      rejected = (await write.execute({
+        path: "src/helper.ts",
+        content: "export const h = 1;\n",
+      })) as typeof rejected;
+      const staged = (await write.execute({
+        path: "./src/./counter.ts",
+        content: "export const count = 1;\n",
+      })) as { isError?: boolean };
+      expect(staged.isError).toBeUndefined();
+      return "Updated counter.";
+    });
+
+    const result = await promise;
+    expect(runCount()).toBe(1);
+    expect(tasks[0]).toContain("APPROVED WRITE SCOPE");
+    expect(tasks[0]).toContain("- src/counter.ts");
+    expect(tasks[0]).toContain("- src/counter.test.ts");
+    expect(rejected?.isError).toBe(true);
+    expect(rejected?.content[0]?.text).toContain(
+      "outside the approved implementation scope: src/helper.ts",
+    );
+    expect(rejected?.content[0]?.text).toContain("src/counter.ts");
+    expect(result.edits).toEqual([
+      { path: "src/counter.ts", content: "export const count = 1;\n" },
+    ]);
+  });
+
+  it("feeds scope rejections into the empty-run continuation, scope block included", async () => {
+    const root = fixture();
+    const { promise, tasks, runCount } = scopeRun(root, async (tools, run) => {
+      const write = tools.find((tool) => tool.name === "write_file")!;
+      if (run === 1) {
+        await write.execute({ path: "src/helper.ts", content: "export const h = 1;\n" });
+        return "Created helper.";
+      }
+      await write.execute({ path: "src/counter.test.ts", content: "export {};\n" });
+      return "Added test.";
+    });
+
+    const result = await promise;
+    expect(runCount()).toBe(2);
+    expect(tasks[1]).toContain("CONTINUATION REQUIRED");
+    expect(tasks[1]).toContain("APPROVED WRITE SCOPE");
+    expect(tasks[1]).toContain("src/helper.ts");
+    expect(result.edits).toEqual([{ path: "src/counter.test.ts", content: "export {};\n" }]);
+  });
+});
+
 describe("lsp tool callbacks", () => {
   it("exposes lsp_symbols and lsp_diagnostics wired to the provided callbacks", async () => {
     const root = fixture();
@@ -603,5 +820,57 @@ describe("withImageFetch", () => {
   it("is a no-op without images", () => {
     const base = (async () => new Response("{}", { status: 200 })) as unknown as typeof fetch;
     expect(withImageFetch(base, [])).toBe(base);
+  });
+});
+
+describe("StagedWorkspace seeding and materialization", () => {
+  it("seeds retained edits without counting them as this run's staging calls", () => {
+    const root = fixture();
+    const workspace = new StagedWorkspace(root, MAX_STAGED_BYTES, ["src/counter.ts"]);
+    workspace.seed([{ path: "src/counter.ts", content: "export const count = 1;\n" }]);
+    expect(workspace.touched).toBe(0);
+    expect(workspace.read("src/counter.ts")).toContain("count = 1");
+    expect(workspace.toEdits()).toEqual([
+      { path: "src/counter.ts", content: "export const count = 1;\n" },
+    ]);
+    workspace.stageWrite("src/counter.ts", "export const count = 2;\n");
+    expect(workspace.touched).toBe(1);
+  });
+
+  it("rejects seeded edits outside the approved scope", () => {
+    const root = fixture();
+    const workspace = new StagedWorkspace(root, MAX_STAGED_BYTES, ["src/counter.ts"]);
+    expect(() => workspace.seed([{ path: "src/evil.ts", content: "x" }])).toThrow(/outside|scope/i);
+  });
+
+  it("materializes staged edits for checks, then restores the disk snapshot", async () => {
+    const root = fixture();
+    const workspace = new StagedWorkspace(root);
+    workspace.stageWrite("src/counter.ts", "export const count = 99;\n");
+    workspace.stageWrite("src/added.ts", "export const added = true;\n");
+    const seen = await workspace.withMaterialized(async () => ({
+      counter: readFileSync(join(root, "src/counter.ts"), "utf8"),
+      added: existsSync(join(root, "src/added.ts")),
+    }));
+    // Checks inside see the new code…
+    expect(seen.counter).toContain("count = 99");
+    expect(seen.added).toBe(true);
+    // …and afterwards the pre-edit snapshot is back for session baselines.
+    expect(readFileSync(join(root, "src/counter.ts"), "utf8")).toContain("count = 0");
+    expect(existsSync(join(root, "src/added.ts"))).toBe(false);
+    expect(workspace.toEdits()).toHaveLength(2);
+  });
+
+  it("restores disk state even when the materialized run throws", async () => {
+    const root = fixture();
+    const workspace = new StagedWorkspace(root);
+    workspace.stageDelete("src/counter.ts");
+    await expect(
+      workspace.withMaterialized(async () => {
+        expect(existsSync(join(root, "src/counter.ts"))).toBe(false);
+        throw new Error("checks exploded");
+      }),
+    ).rejects.toThrow("checks exploded");
+    expect(readFileSync(join(root, "src/counter.ts"), "utf8")).toContain("count = 0");
   });
 });

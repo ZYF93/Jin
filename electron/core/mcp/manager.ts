@@ -219,14 +219,22 @@ function parseStdioResponse(line: string): JsonRpcResponse | null {
   }
 }
 
+function mcpAbortError(): Error {
+  const error = new Error("MCP call cancelled");
+  error.name = "AbortError";
+  return error;
+}
+
 async function stdioRequest(
   root: string,
   config: McpServerConfig,
   method: string,
   params: Record<string, unknown>,
   timeoutMs = 6000,
+  signal?: AbortSignal,
 ): Promise<unknown> {
   if (!config.command) throw new Error("stdio server requires a command");
+  if (signal?.aborted) throw mcpAbortError();
   return new Promise<unknown>((resolve, reject) => {
     const child = spawn(config.command as string, config.args ?? [], {
       cwd: root,
@@ -236,10 +244,12 @@ async function stdioRequest(
     let buffer = "";
     let stderr = "";
     let settled = false;
+    const onAbort = (): void => finish(mcpAbortError());
     const finish = (error: Error | null, result?: unknown): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       try {
         child.kill();
       } catch {
@@ -248,6 +258,8 @@ async function stdioRequest(
       if (error) reject(error);
       else resolve(result);
     };
+    // Stop kills the MCP child process instead of waiting out the timeout.
+    signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => {
       finish(
         new Error(
@@ -339,10 +351,13 @@ async function remoteRequest(
   method: string,
   params: Record<string, unknown>,
   timeoutMs = 8000,
+  signal?: AbortSignal,
 ): Promise<unknown> {
   if (!config.url) throw new Error("remote MCP server requires a url");
+  if (signal?.aborted) throw mcpAbortError();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const combinedSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   const headers: Record<string, string> = {
     "content-type": "application/json",
     accept: "application/json, text/event-stream",
@@ -357,7 +372,7 @@ async function remoteRequest(
       method: "POST",
       headers: sessionId ? { ...headers, "mcp-session-id": sessionId } : headers,
       body: JSON.stringify({ jsonrpc: "2.0", id, method: requestMethod, params: requestParams }),
-      signal: controller.signal,
+      signal: combinedSignal,
     });
     if (!response.ok) throw new Error(`MCP HTTP ${response.status}`);
     const contentType = response.headers.get("content-type") ?? "";
@@ -661,6 +676,7 @@ export class McpManager {
     toolName: string,
     args: Record<string, unknown> = {},
     timeoutMs = 30_000,
+    signal?: AbortSignal,
   ): Promise<McpCallResult> {
     const config = mergedConfig(this.root, this.userRoot).mcpServers?.[serverName];
     if (!config) throw new Error(`Unknown MCP server: ${serverName}`);
@@ -675,12 +691,14 @@ export class McpManager {
               "tools/call",
               { name: toolName, arguments: args },
               timeoutMs,
+              signal,
             )
           : await remoteRequest(
               config,
               "tools/call",
               { name: toolName, arguments: args },
               timeoutMs,
+              signal,
             );
       const record =
         typeof result === "object" && result !== null
@@ -719,7 +737,7 @@ export class McpManager {
    * or disabled state contributes no tools. The returned call helpers audit
    * through `call()` and serialize MCP results to plain text for the model.
    */
-  agentTools(): Array<{
+  agentTools(signal?: AbortSignal): Array<{
     name: string;
     description: string;
     parameters: Record<string, unknown>;
@@ -741,7 +759,9 @@ export class McpManager {
             meta?.description?.slice(0, 800) || `MCP tool ${toolName} from server ${server.name}.`,
           parameters: meta?.inputSchema ?? { type: "object", properties: {} },
           call: async (args: Record<string, unknown>) => {
-            const result = await this.call(server.name, toolName, args);
+            // The operation's signal rides along so Stop kills an in-flight
+            // MCP call instead of waiting out its 30s timeout.
+            const result = await this.call(server.name, toolName, args, 30_000, signal);
             return mcpResultText(result);
           },
         });

@@ -6,14 +6,23 @@ import {
   Cpu,
   FileCode2,
   Image as ImageIcon,
+  Pencil,
   Send,
   Sparkles,
   Square,
   X,
 } from "lucide-react";
 import type { FileNode, ProviderModel, ReasoningEffort } from "../../shared/ipc";
+import { compactionThresholdTokens } from "../../shared/context-budget";
+import { MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES, selectAttachments } from "../../shared/chat";
 import { useT } from "../lib/i18n";
-import { formatCount } from "../lib/utils";
+import {
+  draftForProject,
+  errorMessage,
+  formatCount,
+  isImeComposing,
+  shouldSubmitOnEnter,
+} from "../lib/utils";
 import { useJin } from "../state/useJin";
 import { ModelField } from "./ModelField";
 import { Spinner } from "./ui";
@@ -102,7 +111,7 @@ function ComposerConfig({ open, onClose }: { open: boolean; onClose: () => void 
       setModelsMessage(catalog.warning ?? null);
     } catch (error) {
       setModels([]);
-      setModelsMessage(error instanceof Error ? error.message : String(error));
+      setModelsMessage(errorMessage(error));
     } finally {
       setModelsLoading(false);
     }
@@ -167,7 +176,7 @@ function ComposerConfig({ open, onClose }: { open: boolean; onClose: () => void 
     if (ok) onClose();
   };
 
-  const compactAt = Math.round(draft.contextWindow * draft.compactionRatio);
+  const compactAt = compactionThresholdTokens(draft.contextWindow, draft.compactionRatio);
 
   return (
     <div className="glass-strong absolute right-0 bottom-full left-0 z-30 mb-2 rounded-xl p-3.5">
@@ -274,7 +283,8 @@ function ComposerConfig({ open, onClose }: { open: boolean; onClose: () => void 
         ))}
         <span className="ml-auto self-center text-[11px] text-[var(--faint)]">
           {t("chat.contextCompact", {
-            ratio: Math.round(draft.compactionRatio * 100),
+            ratio:
+              draft.contextWindow > 0 ? Math.round((compactAt / draft.contextWindow) * 100) : 0,
             tokens: formatCount(compactAt),
           })}
         </span>
@@ -308,7 +318,7 @@ export function ChatComposer({
   disabled: boolean;
   reviewing: boolean;
   working: boolean;
-  onSend: (text: string, images?: string[]) => void;
+  onSend: (text: string, images?: string[]) => Promise<boolean>;
   onStop: () => void;
 }) {
   const t = useT();
@@ -317,20 +327,52 @@ export function ChatComposer({
   const fileTree = useJin((state) => state.fileTree);
   const fileTreeLoading = useJin((state) => state.fileTreeLoading);
   const loadFileTree = useJin((state) => state.loadFileTree);
-  const [text, setText] = useState("");
+  // Drafts are isolated per project: text typed in project A stays in A and
+  // never appears (or gets sent) in project B after a switch.
+  const projectRoot = app?.project?.root ?? null;
+  const drafts = useJin((state) => state.drafts);
+  const setDraft = useJin((state) => state.setDraft);
+  const cancelling = useJin((state) => state.cancelling);
+  const requestProposalChanges = useJin((state) => state.requestProposalChanges);
+  const text = draftForProject(drafts, projectRoot);
+  const setText = useCallback(
+    (next: string | ((current: string) => string)) => {
+      const value = typeof next === "function" ? next(text) : next;
+      setDraft(projectRoot, value);
+    },
+    [projectRoot, setDraft, text],
+  );
   const [attachments, setAttachments] = useState<File[]>([]);
+  const [attachmentNotice, setAttachmentNotice] = useState("");
+  const [submitting, setSubmitting] = useState(false);
   const composerSeed = useJin((state) => state.composerSeed);
   const setComposerSeed = useJin((state) => state.setComposerSeed);
   useEffect(() => {
     if (!composerSeed) return;
     setText((current) => (current.trim() ? current : composerSeed));
     setComposerSeed("");
-  }, [composerSeed, setComposerSeed]);
+  }, [composerSeed, setComposerSeed, setText]);
+  // Attachments belong to the project they were picked in.
+  const previousRoot = useRef(projectRoot);
+  useEffect(() => {
+    if (previousRoot.current !== projectRoot) {
+      previousRoot.current = projectRoot;
+      setAttachments([]);
+    }
+  }, [projectRoot]);
   const [configOpen, setConfigOpen] = useState(false);
   const [mention, setMention] = useState<Mention | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Auto-grow with content (capped by the textarea max-height).
+  useEffect(() => {
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+    textarea.style.height = "auto";
+    textarea.style.height = `${Math.min(textarea.scrollHeight, 150)}px`;
+  }, [text]);
 
   const settings = app?.settings;
   const provider = settings?.provider;
@@ -338,9 +380,15 @@ export function ChatComposer({
   const effort = provider?.reasoningEffort ?? "auto";
   const contextWindow = provider?.contextWindow ?? 128_000;
   const compactionRatio = provider?.compactionRatio ?? 0.8;
-  const used = app?.context.totalTokens ?? 0;
+  // Same口径 as the backend trigger (shared/context-budget): conversation
+  // tokens, not the last provider call, against the real threshold.
+  const used = app?.context.conversationTokens ?? 0;
   const percent = contextWindow > 0 ? Math.min(100, Math.round((used / contextWindow) * 100)) : 0;
-  const compactAt = Math.round(contextWindow * compactionRatio);
+  const compactAt =
+    app?.context.compactionThresholdTokens ||
+    compactionThresholdTokens(contextWindow, compactionRatio);
+  const compactPercent =
+    contextWindow > 0 ? Math.min(100, Math.round((compactAt / contextWindow) * 100)) : 0;
   const files = useMemo(() => flattenFiles(fileTree), [fileTree]);
   const matches = useMemo(() => {
     if (!mention) return [];
@@ -399,13 +447,34 @@ export function ChatComposer({
 
   const submit = async (): Promise<void> => {
     const request = text.trim();
-    if ((!request && attachments.length === 0) || disabled) return;
-    const images = await Promise.all(attachments.map(readAsDataUrl));
-    setText("");
-    setAttachments([]);
-    setMention(null);
-    setConfigOpen(false);
-    onSend(request, images.length ? images : undefined);
+    // Reviewing only blocks sending: the textarea stays editable so the
+    // next turn can be drafted while the proposal is decided. The
+    // submitting guard covers the image-read window: no double submits.
+    if ((!request && attachments.length === 0) || disabled || reviewing || submitting) return;
+    setSubmitting(true);
+    try {
+      const images = await Promise.all(attachments.map(readAsDataUrl));
+      const failed = attachments.filter((_, index) => !images[index]);
+      if (failed.length > 0) {
+        setAttachmentNotice(
+          t("chat.attachmentReadFailed", { names: failed.map((file) => file.name).join(", ") }),
+        );
+        return;
+      }
+      const sent = await onSend(request, images.length ? images : undefined);
+      if (!sent) {
+        // Failure keeps the text and attachments instead of losing them.
+        setAttachmentNotice(t("chat.sendFailedKept"));
+        return;
+      }
+      setText("");
+      setAttachments([]);
+      setAttachmentNotice("");
+      setMention(null);
+      setConfigOpen(false);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const readAsDataUrl = (file: File): Promise<string> =>
@@ -418,10 +487,31 @@ export function ChatComposer({
 
   const addFiles = (files: ReadonlyArray<File> | FileList | null): void => {
     if (!files) return;
-    const picked = Array.from(files)
-      .filter((file) => file.type.startsWith("image/"))
-      .slice(0, 6);
-    if (picked.length) setAttachments((current) => [...current, ...picked].slice(0, 6));
+    // Caps are explicit: every rejected file is named with its limit.
+    const { accepted, rejected } = selectAttachments(Array.from(files), attachments.length);
+    if (accepted.length) setAttachments((current) => [...current, ...accepted]);
+    if (rejected.length > 0) {
+      const byReason = (reason: string): string =>
+        rejected
+          .filter((entry) => entry.reason === reason)
+          .map((entry) => entry.file.name)
+          .join(", ");
+      const notices = [
+        byReason("count")
+          ? t("chat.attachmentRejectedCount", { names: byReason("count"), max: MAX_CHAT_IMAGES })
+          : "",
+        byReason("size")
+          ? t("chat.attachmentRejectedSize", {
+              names: byReason("size"),
+              maxMb: MAX_CHAT_IMAGE_BYTES / (1024 * 1024),
+            })
+          : "",
+        byReason("type") ? t("chat.attachmentRejectedType", { names: byReason("type") }) : "",
+      ].filter(Boolean);
+      setAttachmentNotice(notices.join(" "));
+    } else if (accepted.length) {
+      setAttachmentNotice("");
+    }
   };
 
   const placeholder = reviewing
@@ -440,7 +530,9 @@ export function ChatComposer({
           <div className="flex items-center gap-1.5 border-b border-[var(--border)] px-3 py-2 text-[11px] text-[var(--faint)]">
             <Sparkles size={11} className="text-[var(--accent)]" />
             {t("chat.mentionFiles")}
-            <span className="ml-auto">{t("chat.mentionHint")}</span>
+            <span className="ml-auto">
+              {t("chat.mentionHint")} · {t("chat.mentionReadsContent")}
+            </span>
           </div>
           {fileTreeLoading && !fileTree ? (
             <div className="flex items-center gap-2 px-3 py-3 text-[11.5px] text-[var(--faint)]">
@@ -528,6 +620,9 @@ export function ChatComposer({
             if (files.length) addFiles(files);
           }}
           onKeyDown={(event) => {
+            // IME composition owns the keyboard: Enter confirms the
+            // candidate word and must not send or insert a mention.
+            if (isImeComposing(event.nativeEvent)) return;
             if (mention && matches.length > 0) {
               if (event.key === "ArrowDown") {
                 event.preventDefault();
@@ -556,12 +651,50 @@ export function ChatComposer({
               setConfigOpen(false);
               return;
             }
-            if (event.key === "Enter" && !event.shiftKey) {
+            if (
+              shouldSubmitOnEnter({
+                key: event.key,
+                shiftKey: event.shiftKey,
+                isComposing: event.nativeEvent.isComposing,
+                keyCode: event.nativeEvent.keyCode,
+              })
+            ) {
               event.preventDefault();
               void submit();
             }
           }}
         />
+        {reviewing &&
+        text.trim() &&
+        app?.proposal &&
+        app.proposal.status === "in_review" &&
+        !app.proposal.architectureOnly ? (
+          // The review-time draft doubles as requested-changes feedback:
+          // one click revises the pending plan incrementally instead of
+          // the draft waiting for a reject-and-redescribe round. The draft
+          // clears only when a revised proposal actually replaced the
+          // original, so a failed revision loses nothing.
+          <div className="mt-1.5 flex justify-end">
+            <button
+              className="btn h-7 px-2.5 text-[11px]"
+              disabled={disabled || Boolean(busy)}
+              onClick={() => {
+                void requestProposalChanges(text).then((revised) => {
+                  if (revised) setText("");
+                });
+              }}
+              title={t("review.requestChangesHint")}
+            >
+              {busy === t("busy.revising") ? <Spinner size={11} /> : <Pencil size={11} />}
+              {t("chat.requestChangesWithDraft")}
+            </button>
+          </div>
+        ) : null}
+        {attachmentNotice ? (
+          <div className="mt-1.5 rounded-md border border-[var(--warning)]/25 bg-[var(--warning)]/[0.06] px-2 py-1 text-[11px] leading-relaxed text-[var(--muted)]">
+            {attachmentNotice}
+          </div>
+        ) : null}
         {attachments.length > 0 ? (
           <div className="mt-1.5 flex flex-wrap gap-1.5">
             {attachments.map((file, index) => (
@@ -593,7 +726,7 @@ export function ChatComposer({
               />
               <div
                 className="absolute inset-y-0 w-px bg-[var(--faint)]"
-                style={{ left: `${Math.round(compactionRatio * 100)}%` }}
+                style={{ left: `${compactPercent}%` }}
               />
             </div>
             <div className="mt-1 flex items-center gap-1 text-[10.5px] text-[var(--faint)]">
@@ -601,10 +734,26 @@ export function ChatComposer({
               <span>·</span>
               <span className="truncate">
                 {t("chat.contextCompact", {
-                  ratio: Math.round(compactionRatio * 100),
+                  ratio: compactPercent,
                   tokens: formatCount(compactAt),
                 })}
               </span>
+              {app?.context.compacted ? (
+                <>
+                  <span>·</span>
+                  <span className="shrink-0 text-[var(--accent)]">
+                    {t("chat.contextCompacted", { count: app.context.compactionCount })}
+                  </span>
+                </>
+              ) : null}
+              {app?.context.truncated ? (
+                <>
+                  <span>·</span>
+                  <span className="shrink-0 text-[var(--warning)]">
+                    {t("chat.contextTruncated")}
+                  </span>
+                </>
+              ) : null}
             </div>
           </div>
           <CornerDownLeft size={10} className="shrink-0 text-[var(--faint)]" />
@@ -637,12 +786,36 @@ export function ChatComposer({
                 ? "btn ml-auto h-8 w-8 shrink-0 !p-0 border-[var(--danger)]/40 bg-[var(--danger)]/10 text-[var(--danger)] transition-colors hover:bg-[var(--danger)]/20"
                 : "btn btn-primary ml-auto h-8 w-8 shrink-0 !p-0"
             }
-            disabled={working ? disabled : disabled || (!text.trim() && attachments.length === 0)}
+            disabled={
+              working
+                ? disabled || cancelling
+                : disabled || reviewing || submitting || (!text.trim() && attachments.length === 0)
+            }
             onClick={() => (working ? onStop() : void submit())}
-            title={working ? t("chat.cancelAgent") : t("chat.send")}
-            aria-label={working ? t("chat.cancelAgent") : t("chat.send")}
+            title={
+              working
+                ? cancelling
+                  ? t("chat.cancelling")
+                  : t("chat.cancelAgent")
+                : reviewing
+                  ? t("chat.placeholder.review")
+                  : t("chat.send")
+            }
+            aria-label={
+              working ? (cancelling ? t("chat.cancelling") : t("chat.cancelAgent")) : t("chat.send")
+            }
           >
-            {working ? <Square size={14} /> : busy ? <Spinner size={14} /> : <Send size={14} />}
+            {working ? (
+              cancelling ? (
+                <Spinner size={14} />
+              ) : (
+                <Square size={14} />
+              )
+            ) : busy ? (
+              <Spinner size={14} />
+            ) : (
+              <Send size={14} />
+            )}
           </button>
         </div>
       </div>

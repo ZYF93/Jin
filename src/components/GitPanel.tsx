@@ -17,7 +17,7 @@ import {
 import { isValidBranchName } from "../../shared/git";
 import type { GitBranch as GitBranchInfo, GitChange } from "../../shared/ipc";
 import { useT } from "../lib/i18n";
-import { formatRelative } from "../lib/utils";
+import { formatRelative, shouldSubmitOnEnter } from "../lib/utils";
 import { useJin } from "../state/useJin";
 import { Modal, ModalHeader, Spinner } from "./ui";
 
@@ -490,7 +490,14 @@ export function GitPanel() {
                   value={newBranch}
                   onChange={(event) => setNewBranch(event.target.value)}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter") {
+                    if (
+                      shouldSubmitOnEnter({
+                        key: event.key,
+                        shiftKey: event.shiftKey,
+                        isComposing: event.nativeEvent.isComposing,
+                        keyCode: event.nativeEvent.keyCode,
+                      })
+                    ) {
                       event.preventDefault();
                       void createBranch();
                     }

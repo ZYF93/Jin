@@ -10,10 +10,34 @@ import type {
   NodeKind,
   NodeStatus,
 } from "../../../shared/ledger/types";
+import { translate, type Language } from "../../../shared/i18n";
 import { hashEdgeForWrite, hashNodeForWrite } from "../arch/snapshot";
 import { isStableId, stableIds } from "../ids/stable";
 import { isUlid } from "../ids/ulid";
+import { implementationScopePaths, implementationTaskPaths } from "./implementation-scope";
 import type { NodePatch, NormalizedPlan, PlanDraft } from "./plan-types";
+
+/**
+ * Blocking problems that make a code plan unimplementable no matter how the
+ * agent run goes: no authorized source path (implementation can only throw)
+ * or no acceptance criterion (the acceptance review can only fail). Shared
+ * by normalize (warn at review time) and the approve guard in session.ts
+ * (refuse approval), so the wording the user sees is identical in both
+ * places. The 【阻断】/[Blocking] prefix lets the review UI flag these
+ * without parsing prose.
+ */
+export function planApprovalBlockers(
+  input: {
+    scopeEmpty: boolean;
+    acceptanceEmpty: boolean;
+  },
+  language: Language = "zh",
+): string[] {
+  const blockers: string[] = [];
+  if (input.scopeEmpty) blockers.push(translate(language, "error.planNoScope"));
+  if (input.acceptanceEmpty) blockers.push(translate(language, "error.planNoAcceptance"));
+  return blockers;
+}
 
 const L0_KINDS = new Set<string>(["system", "domain", "module", "layer", "external"]);
 const L1_KINDS = new Set<string>([
@@ -65,8 +89,11 @@ export function normalizePlan(
   plan: PlanDraft,
   snapshot: ArchSnapshot,
   _versionId: string,
+  language: Language = "zh",
 ): NormalizedPlan {
-  const warnings: string[] = [];
+  // Planner-side parse warnings (dropped ops/fields, empty plan) ride on the
+  // draft; merge them so the review surface sees one warnings list.
+  const warnings: string[] = [...((plan as PlanDraft & { warnings?: string[] }).warnings ?? [])];
   const idMap = new Map<string, string>();
   const fallbackParent = findSystemId(snapshot);
   const draftAdds = new Map<string, DraftAdd>();
@@ -318,6 +345,63 @@ export function normalizePlan(
       invariants: planned.invariants ?? [],
       acceptance: planned.acceptance ?? [],
     });
+  }
+
+  // Block the two deterministic dead loops at review time instead of after
+  // approval: an empty authorized scope can only throw in implementation,
+  // and empty acceptance criteria can only fail the acceptance review after
+  // a full agent run. An entirely empty plan is annotated by the planner /
+  // session downgrade path, so it is not double-reported here.
+  if (plan.tasks.length > 0 || ops.length > 0 || nodeIntents.length > 0) {
+    const scope = implementationScopePaths(
+      {
+        id: "",
+        versionId: _versionId,
+        title: plan.title,
+        goal: plan.goal,
+        tasks: plan.tasks.map((task) => ({
+          id: "",
+          title: task.title,
+          status: "pending" as const,
+          dependsOn: [],
+          acceptance: task.acceptance,
+          files: task.files,
+        })),
+        nodeIntents,
+        author: { id: "", kind: "agent" as const, name: "" },
+        createdAt: "",
+        mode: "code" as const,
+      },
+      ops,
+      [],
+      snapshot,
+      snapshot,
+    );
+    // A node.update that moves a node to a new file authorizes that file via
+    // the target snapshot, which normalize does not build; count it here so
+    // the warning does not fire on a plan the approve guard would accept.
+    const patchAuthorizesFile = ops.some(
+      (op) =>
+        op.op === "node.update" &&
+        typeof op.patch.file === "string" &&
+        implementationTaskPaths([op.patch.file]).size > 0,
+    );
+    const criteriaCount = [
+      ...plan.tasks.flatMap((task) => task.acceptance),
+      ...nodeIntents.flatMap((intent) => [...intent.invariants, ...intent.acceptance]),
+    ].filter((item) => item.trim()).length;
+    warnings.push(
+      ...planApprovalBlockers(
+        {
+          scopeEmpty: scope.size === 0 && !patchAuthorizesFile,
+          // With no tasks the session synthesizes a fallback task carrying a
+          // default acceptance criterion, so criteria are only truly empty
+          // when tasks exist but none of them (or the node intents) state one.
+          acceptanceEmpty: plan.tasks.length > 0 && criteriaCount === 0,
+        },
+        language,
+      ),
+    );
   }
 
   return { ops, nodeIntents, warnings };

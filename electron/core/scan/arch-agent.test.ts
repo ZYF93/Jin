@@ -578,3 +578,157 @@ describe("runArchitectureDesignAgent (layered L0/L1/facets)", () => {
     expect(calls[2].user).toContain("chargeCardLsp");
   });
 });
+
+describe("runArchitectureDesignAgent completeness verdict (issue 10)", () => {
+  it("a failed L1 round makes the design incomplete and keeps the warning", async () => {
+    const complete = async (system: string): Promise<Record<string, unknown>> => {
+      if (/L0 module layer/i.test(system)) {
+        return {
+          modules: [{ path: "src", name: "src", kind: "module", responsibility: "Holds things." }],
+        };
+      }
+      if (/L1 entity layer/i.test(system)) {
+        const error = new Error("Provider 503 unavailable") as Error & {
+          retryAfterSeconds: number;
+        };
+        error.retryAfterSeconds = 0.001;
+        throw error;
+      }
+      return {};
+    };
+    const result = await runArchitectureDesignAgent(baseInput(complete));
+    expect(result.applied).toBe(true);
+    expect(result.complete).toBe(false);
+    expect(result.failedRounds.some((label) => label.startsWith("L1/"))).toBe(true);
+    expect(result.warnings.join("\n")).toMatch(/503/);
+  });
+
+  it("reports batch x/y progress for L1 and facets", async () => {
+    const progress: Array<{ stage: string; current: number; total: number }> = [];
+    const input = baseInput(
+      completeStub({
+        modules: [{ path: "src", name: "src", kind: "module", responsibility: "Holds things." }],
+        entities: [
+          {
+            name: "BillingService",
+            kind: "service",
+            responsibility: "Charges.",
+            files: ["src/billing.ts"],
+          },
+        ],
+        facets: [
+          {
+            parent: "BillingService",
+            name: "charge",
+            kind: "method",
+            file: "src/billing.ts",
+            responsibility: "Charges.",
+          },
+        ],
+      }),
+    );
+    input.onProgress = (entry) => progress.push(entry);
+    const result = await runArchitectureDesignAgent(input);
+    expect(result.complete).toBe(true);
+    expect(progress).toContainEqual(expect.objectContaining({ stage: "l1", current: 1, total: 1 }));
+    expect(progress).toContainEqual(
+      expect.objectContaining({ stage: "facets", current: 1, total: 1 }),
+    );
+  });
+
+  it("half-finished module: committed L1 does not skip uncovered files; L0 is not re-run", async () => {
+    const committed = scanFixture()
+      .nodes.filter((n) => n.level === "L0" && n.path === "src")
+      .map((n) => ({ ...n, metadata: { ...n.metadata, semantic: true } }));
+    const committedL1 = {
+      id: "l1-billing",
+      level: "L1" as const,
+      kind: "service" as const,
+      parentId: null,
+      name: "BillingService",
+      path: "src/billing.ts",
+      file: "src/billing.ts",
+      symbol: "",
+      responsibility: "Charges cards.",
+      intentId: null,
+      status: "active" as const,
+      metadata: {
+        origin: "scan",
+        scanned: true,
+        semantic: true,
+        files: ["src/billing.ts"],
+        module: "src",
+      },
+    };
+    committed.push(committedL1 as unknown as (typeof committed)[number]);
+    const systems: string[] = [];
+    const users: string[] = [];
+    const complete = async (system: string, user: string): Promise<Record<string, unknown>> => {
+      systems.push(system);
+      users.push(user);
+      if (/L1 entity layer/i.test(system)) {
+        return {
+          entities: [
+            {
+              name: "Router",
+              kind: "route",
+              responsibility: "Routes.",
+              files: ["src/router.ts"],
+            },
+          ],
+        };
+      }
+      return {};
+    };
+    const input = baseInput(complete);
+    input.existingNodes = committed;
+    const result = await runArchitectureDesignAgent(input);
+    // L0 layer already covers every file: no L0 round is burned again.
+    expect(systems.some((system) => /L0 module layer/i.test(system))).toBe(false);
+    // The uncovered router file is offered for completion; billing is not.
+    const l1User = users.find((user) => user.includes("router.ts")) ?? "";
+    expect(l1User).toContain("src/router.ts");
+    expect(l1User).not.toContain("src/billing.ts");
+    expect(result.scan.nodes.some((n) => n.name === "Router")).toBe(true);
+    expect(result.scan.nodes.some((n) => n.name === "BillingService")).toBe(true);
+    expect(result.complete).toBe(true);
+  });
+
+  it("round-cap truncation is incomplete, not complete", async () => {
+    // 25 modules x 40 files each exceeds the 24-round L1 cap.
+    const scan = scanFixture();
+    const files = [];
+    const modules = [];
+    for (let m = 0; m < 25; m += 1) {
+      modules.push({
+        path: `mod${m}`,
+        name: `mod${m}`,
+        kind: "module",
+        responsibility: `Module ${m}.`,
+      });
+      for (let f = 0; f < 40; f += 1) {
+        files.push({
+          path: `mod${m}/f${f}.ts`,
+          absolute: `/tmp/p/mod${m}/f${f}.ts`,
+          language: "typescript",
+          lines: 1,
+          symbolLocations: {},
+          bytes: 10,
+          imports: [] as string[],
+          exports: [] as string[],
+          members: [] as Array<{ name: string; kind: "method" }>,
+          kind: "function" as const,
+          title: `f${f}`,
+          responsibility: "",
+        });
+      }
+    }
+    scan.files = files as typeof scan.files;
+    const input = baseInput(completeStub({ modules, entities: [] }));
+    input.scan = scan;
+    const result = await runArchitectureDesignAgent(input);
+    expect(result.truncated).toBe(true);
+    expect(result.complete).toBe(false);
+    expect(result.warnings.join("\n")).toMatch(/truncated/);
+  });
+});

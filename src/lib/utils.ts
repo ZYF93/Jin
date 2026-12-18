@@ -1,7 +1,14 @@
 import type { ArchDiff, ChangeKind, RiskHint } from "../../shared/arch/diff";
+import type { IntentTask } from "../../shared/arch/types";
 import type { MessageKey } from "../../shared/i18n";
 import type { NodeStatus } from "../../shared/ledger/types";
-import type { ArchSnapshot, ProposalView, VersionStatus } from "../../shared/ipc";
+import type {
+  AgentPhase,
+  ArchSnapshot,
+  ChatMessage,
+  ProposalView,
+  VersionStatus,
+} from "../../shared/ipc";
 import { localeTag, t } from "./i18n";
 
 type Translator = (key: MessageKey, params?: Record<string, string | number | undefined>) => string;
@@ -183,10 +190,240 @@ export function localizeCheckDetail(detail: string, t: Translator): string {
   return detail;
 }
 
+/**
+ * Strip Electron's IPC wrapper ("Error invoking remote method 'jin:…':
+ * Error: <message>") so toasts show only the readable failure. Applied
+ * repeatedly in case a wrapped error was wrapped again on the way back.
+ */
+export function stripIpcErrorPrefix(message: string): string {
+  let text = message.trim();
+  for (;;) {
+    const stripped = text.replace(
+      /^Error invoking remote method\s+(?:'[^']*'|"[^"]*")\s*:\s*(?:Error:\s*)?/,
+      "",
+    );
+    if (stripped === text) return text;
+    text = stripped.trim();
+  }
+}
+
 export function errorMessage(error: unknown): string {
-  if (error instanceof Error && error.message) return error.message;
+  if (error instanceof Error && error.message) return stripIpcErrorPrefix(error.message);
   const text = String(error);
-  return text === "[object Object]" ? t("error.unexpected") : text;
+  return text === "[object Object]" ? t("error.unexpected") : stripIpcErrorPrefix(text);
+}
+
+/** Minimal keyboard-event shape shared by React and native keydown events. */
+export interface EnterKeyEvent {
+  key: string;
+  shiftKey?: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
+}
+
+/**
+ * True while an IME composition is active. Enter during composition confirms
+ * the candidate word; it must never send/submit. keyCode 229 is the legacy
+ * signal some IMEs still emit for composition keystrokes.
+ */
+export function isImeComposing(
+  event: Pick<EnterKeyEvent, "isComposing" | "keyCode"> | null | undefined,
+): boolean {
+  return Boolean(event?.isComposing) || event?.keyCode === 229;
+}
+
+/** Enter-to-send decision: plain Enter only, never mid-composition. */
+export function shouldSubmitOnEnter(event: EnterKeyEvent): boolean {
+  return event.key === "Enter" && !event.shiftKey && !isImeComposing(event);
+}
+
+/** Phases during which the agent owns the conversation and new turns queue. */
+export function isAgentWorkingPhase(phase: AgentPhase | undefined): boolean {
+  return phase === "planning" || phase === "implementing" || phase === "verifying";
+}
+
+/**
+ * True when the agent owns nothing and a queued turn may start right away.
+ * An errored turn is settled too: it will never finish on its own, so queued
+ * turns must flush instead of waiting forever behind the failure.
+ */
+export function isAgentSettledPhase(phase: AgentPhase | undefined): boolean {
+  return phase === undefined || phase === "idle" || phase === "error";
+}
+
+/** Append a queued turn; `count` is the queue length after enqueueing. */
+export function enqueueTurn<T>(queue: readonly T[], turn: T): { queue: T[]; count: number } {
+  const next = [...queue, turn];
+  return { queue: next, count: next.length };
+}
+
+/**
+ * Whether a queued turn may auto-send now. After the user presses Stop the
+ * queue is held (`heldAfterStop`): stopping must mean everything stops, so
+ * queued turns wait for an explicit resume instead of auto-running.
+ */
+export function shouldFlushQueue(state: {
+  busy: string | null | undefined;
+  phase: AgentPhase | undefined;
+  reviewing: boolean;
+  heldAfterStop: boolean;
+  queueLength: number;
+}): boolean {
+  if (state.queueLength === 0 || state.heldAfterStop) return false;
+  if (state.busy || state.reviewing) return false;
+  return isAgentSettledPhase(state.phase);
+}
+
+/** Minimal event shape for the stale-event gate (see shared/ipc JinEvent). */
+export interface StampedEvent {
+  type: string;
+  projectRoot?: string;
+  seq?: number;
+}
+
+/**
+ * Drop expired / previous-project events. Project events carry a monotonic
+ * seq and their projectRoot: anything at or below the last applied seq is
+ * stale, and stream/chat-delete events for a different project than the one
+ * on screen belong to the project the user switched away from. State/agent
+ * events with a fresh seq may legitimately switch the project (the main
+ * process seals the old session's emit, so a fresh-seq state event is the
+ * new project's). Unstamped app events (menu/update/error) always pass.
+ */
+export function shouldAcceptJinEvent(
+  current: { projectRoot: string | null; lastSeq: number },
+  event: StampedEvent,
+): boolean {
+  if (event.seq !== undefined && event.seq <= current.lastSeq) return false;
+  if (
+    (event.type === "stream" || event.type === "chat-delete") &&
+    event.projectRoot !== undefined &&
+    current.projectRoot !== null &&
+    event.projectRoot !== current.projectRoot
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** Composer drafts keyed by project root, so text never leaks across projects. */
+export type ProjectDrafts = Readonly<Record<string, string>>;
+
+export function draftForProject(drafts: ProjectDrafts, root: string | null): string {
+  if (!root) return "";
+  return drafts[root] ?? "";
+}
+
+/** Return a new draft map with `root`'s draft set (empty text clears it). */
+export function withProjectDraft(
+  drafts: ProjectDrafts,
+  root: string | null,
+  text: string,
+): Record<string, string> {
+  if (!root) return { ...drafts };
+  const next = { ...drafts };
+  if (text) next[root] = text;
+  else delete next[root];
+  return next;
+}
+
+/**
+ * Unified retry-button gate: no retry of any kind while another operation
+ * holds the busy flag, the agent is generating, or a scan is running.
+ */
+export function isRetryDisabled(state: {
+  busy: string | null | undefined;
+  phase: AgentPhase | undefined;
+  scanPhase: string | undefined;
+}): boolean {
+  return Boolean(state.busy) || isAgentWorkingPhase(state.phase) || state.scanPhase === "scanning";
+}
+
+/** Why withdrawing a user message is currently blocked, or null if allowed. */
+export function undoBlockedReason(state: {
+  busy: string | null | undefined;
+  phase: AgentPhase | undefined;
+  reviewing: boolean;
+}): "reviewing" | "working" | null {
+  if (state.reviewing) return "reviewing";
+  if (state.busy || isAgentWorkingPhase(state.phase)) return "working";
+  return null;
+}
+
+/** The user turn an error at `index` belongs to (nearest preceding user row). */
+export function precedingUserMessage(
+  messages: readonly ChatMessage[],
+  index: number,
+): ChatMessage | null {
+  for (let cursor = Math.min(index, messages.length) - 1; cursor >= 0; cursor -= 1) {
+    const message = messages[cursor];
+    if (message?.role === "user") return message;
+  }
+  return null;
+}
+
+export interface ProposalTaskIssue {
+  taskId: string;
+  title: string;
+  missingFiles: boolean;
+  missingAcceptance: boolean;
+}
+
+/**
+ * Deterministic dead ends in a proposal's tasks: a task with no authorized
+ * files can never write anything, and one with no acceptance criteria can
+ * never pass verification. Architecture-only proposals never implement code
+ * (their sync tasks legitimately carry no files), so they are exempt.
+ */
+export function proposalTaskIssues(
+  proposal: Pick<ProposalView, "intent" | "architectureOnly"> | null | undefined,
+): { issues: ProposalTaskIssue[]; noTasks: boolean; blocked: boolean } {
+  if (!proposal || proposal.architectureOnly) {
+    return { issues: [], noTasks: false, blocked: false };
+  }
+  const tasks: IntentTask[] = proposal.intent.tasks ?? [];
+  const issues = tasks
+    .map((task) => ({
+      taskId: task.id,
+      title: task.title,
+      missingFiles: !(task.files ?? []).some((file) => file.trim()),
+      missingAcceptance: !(task.acceptance ?? []).some((item) => item.trim()),
+    }))
+    .filter((issue) => issue.missingFiles || issue.missingAcceptance);
+  const noTasks = tasks.length === 0;
+  return { issues, noTasks, blocked: noTasks || issues.length > 0 };
+}
+
+/**
+ * Planner warnings attached to a proposal (dropped ops, validation notes).
+ * Read defensively: older main processes may not send the field yet.
+ */
+export function proposalWarnings(proposal: unknown): string[] {
+  const read = (value: unknown): string[] =>
+    Array.isArray(value)
+      ? value.filter((item): item is string => typeof item === "string" && item.trim() !== "")
+      : [];
+  if (!proposal || typeof proposal !== "object") return [];
+  const record = proposal as { warnings?: unknown; intent?: { warnings?: unknown } };
+  const own = read(record.warnings);
+  return own.length > 0 ? own : read(record.intent?.warnings);
+}
+
+/**
+ * How many diff rows to render. Collapsed long lists preview the first 10
+ * rows (nodes first, then edges); expanding always reveals every row.
+ * Short lists collapse to nothing and expand to everything.
+ */
+export function diffVisibleCounts(
+  nodeCount: number,
+  edgeCount: number,
+  expanded: boolean,
+): { nodeShown: number; edgeShown: number; hidden: number; total: number } {
+  const total = nodeCount + edgeCount;
+  const limit = expanded ? total : total > 14 ? 10 : 0;
+  const nodeShown = Math.min(nodeCount, limit);
+  const edgeShown = Math.min(edgeCount, Math.max(0, limit - nodeShown));
+  return { nodeShown, edgeShown, hidden: total - nodeShown - edgeShown, total };
 }
 
 export function formatDate(value: string | null | undefined): string {

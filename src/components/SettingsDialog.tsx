@@ -43,7 +43,7 @@ import type {
 import type { MessageKey, TranslationParams } from "../../shared/i18n";
 import type { SettingsTab } from "../state/useJin";
 import { useT } from "../lib/i18n";
-import { copyText, formatCount } from "../lib/utils";
+import { copyText, errorMessage, formatCount, isImeComposing } from "../lib/utils";
 import { useJin } from "../state/useJin";
 import { ModelField } from "./ModelField";
 import { presetFor } from "../../shared/model-presets";
@@ -196,7 +196,7 @@ function RulesSection() {
       setSavedContent(content);
       setPath(result.path);
     } catch (error) {
-      setSaveError(error instanceof Error ? error.message : String(error));
+      setSaveError(errorMessage(error));
     } finally {
       setSaving(false);
     }
@@ -621,7 +621,7 @@ function ProviderTab({
       setModelsMessage(catalog.warning ?? null);
     } catch (error) {
       setModels([]);
-      setModelsMessage(error instanceof Error ? error.message : String(error));
+      setModelsMessage(errorMessage(error));
     } finally {
       setModelsLoading(false);
     }
@@ -1720,6 +1720,12 @@ function ToolsTab() {
             className="field"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              // Keep IME candidate-confirm Enter from submitting the search.
+              if (event.key === "Enter" && isImeComposing(event.nativeEvent)) {
+                event.preventDefault();
+              }
+            }}
             placeholder={t("settings.marketplace.placeholder")}
           />
           <button

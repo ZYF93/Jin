@@ -2,10 +2,13 @@ import { describe, expect, it } from "vite-plus/test";
 import type { ArchNode, Intent } from "../../../shared/ledger/types";
 import { emptySnapshot } from "../arch/snapshot";
 import {
+  formatApprovedWriteScope,
   formatFacetIntents,
   implementationScopePaths,
   independentImplementationTasks,
   intentsForScope,
+  normalizeScopePaths,
+  outOfScopeMessage,
 } from "./implementation-scope";
 
 const node: ArchNode = {
@@ -146,5 +149,51 @@ describe("intentsForScope / formatFacetIntents", () => {
 
   it("returns an empty string for no intents", () => {
     expect(formatFacetIntents([], snapshot)).toBe("");
+  });
+});
+
+describe("approved write scope helpers", () => {
+  it("canonicalizes scope entries and drops unwritable paths", () => {
+    const paths = normalizeScopePaths([
+      "./src/a.ts",
+      "src/./a.ts",
+      "src//b.ts",
+      "../outside.ts",
+      ".git/config",
+      "",
+    ]);
+    expect([...paths].sort()).toEqual(["src/a.ts", "src/b.ts"]);
+  });
+
+  it("renders the exact whitelist for the task, sorted", () => {
+    const text = formatApprovedWriteScope(new Set(["src/b.ts", "src/a.ts"]));
+    expect(text).toContain("APPROVED WRITE SCOPE");
+    expect(text.indexOf("- src/a.ts")).toBeLessThan(text.indexOf("- src/b.ts"));
+    expect(text).toContain("rejected immediately");
+  });
+
+  it("renders a deny-all block for an empty scope", () => {
+    const text = formatApprovedWriteScope(new Set());
+    expect(text).toContain("No paths are approved");
+  });
+
+  it("names the rejected path and the approved range in the rejection", () => {
+    const message = outOfScopeMessage("src/helper.ts", new Set(["src/a.ts", "src/b.ts"]));
+    expect(message).toContain("outside the approved implementation scope: src/helper.ts");
+    expect(message).toContain("src/a.ts, src/b.ts");
+    expect(message).toContain("do not retry src/helper.ts");
+  });
+
+  it("caps very long approved lists in the rejection but points at the task block", () => {
+    const many = new Set(
+      Array.from({ length: 85 }, (_, index) => `src/file-${String(index).padStart(3, "0")}.ts`),
+    );
+    const message = outOfScopeMessage("src/helper.ts", many);
+    expect(message).toContain("and 5 more approved paths");
+    expect(message).toContain("APPROVED WRITE SCOPE");
+  });
+
+  it("explains an empty scope in the rejection", () => {
+    expect(outOfScopeMessage("src/a.ts", new Set())).toContain("No paths are approved");
   });
 });

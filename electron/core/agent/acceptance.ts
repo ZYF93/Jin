@@ -1,12 +1,15 @@
 import type {
   ArchOp,
   ArchSnapshot,
+  ConformanceResult,
   ImplementationCheck,
   Intent,
 } from "../../../shared/ledger/types";
 import type { StagedFileEdit } from "./file-transaction";
 import type { ProviderConfig, ProviderTokenUsage } from "./provider";
+import { translate, type Language } from "../../../shared/i18n";
 import { completeJson } from "./provider";
+import { truncateEvidence } from "./implementation-pipeline";
 
 export interface AcceptanceResult {
   index: number;
@@ -63,19 +66,66 @@ export function validateAcceptanceResults(
   };
 }
 
-function acceptanceCriteria(intent: Intent): string[] {
+/**
+ * Every verifiable criterion an approved intent carries: task acceptance plus
+ * node-intent invariants/acceptance. Empty means the acceptance review can
+ * only fail deterministically, so callers must block before implementation
+ * instead of burning a full agent run to discover it.
+ */
+export function acceptanceCriteria(intent: Intent): string[] {
+  // Filter blank items before prefixing: a whitespace-only criterion would
+  // otherwise become a non-empty "Task “X”:" string and slip past the
+  // empty-acceptance guard.
   const criteria = [
     ...intent.tasks.flatMap((task) =>
-      task.acceptance.map((item) => `Task “${task.title}”: ${item}`),
+      task.acceptance
+        .map((item) => item.trim())
+        .filter(Boolean)
+        .map((item) => `Task “${task.title}”: ${item}`),
     ),
     ...intent.nodeIntents.flatMap((node) => [
-      ...node.invariants.map((item) => `Invariant for ${node.nodeId}: ${item}`),
-      ...node.acceptance.map((item) => `Node ${node.nodeId}: ${item}`),
+      ...node.invariants
+        .map((item) => item.trim())
+        .filter(Boolean)
+        .map((item) => `Invariant for ${node.nodeId}: ${item}`),
+      ...node.acceptance
+        .map((item) => item.trim())
+        .filter(Boolean)
+        .map((item) => `Node ${node.nodeId}: ${item}`),
     ]),
-  ]
-    .map((item) => item.trim())
-    .filter(Boolean);
+  ];
   return [...new Set(criteria)];
+}
+
+export const ACCEPTANCE_EVIDENCE_LIMIT = 12_000;
+
+/**
+ * Per-file before/after evidence for the acceptance reviewer. Each side is
+ * capped at 12k characters, but the cap is labelled in the text and in the
+ * `*Truncated` flags: evidence cut mid-file must never look complete, or the
+ * reviewer judges code it cannot see.
+ */
+export function acceptanceEvidenceFiles(edits: readonly StagedFileEdit[]): Array<{
+  path: string;
+  before: string;
+  beforeTruncated: boolean;
+  after: string;
+  afterTruncated: boolean;
+}> {
+  return edits.map((edit) => {
+    const before = edit.originalExists
+      ? truncateEvidence(edit.originalContent, ACCEPTANCE_EVIDENCE_LIMIT)
+      : null;
+    const after =
+      edit.content === null ? null : truncateEvidence(edit.content, ACCEPTANCE_EVIDENCE_LIMIT);
+    return {
+      path: edit.path,
+      before: before ? before.text : "(new file)",
+      beforeTruncated: before?.truncated ?? false,
+      after: after ? after.text : "(deleted)",
+      afterTruncated: after?.truncated ?? false,
+    };
+  });
 }
 
 export async function reviewProposalAcceptance(input: {
@@ -86,13 +136,15 @@ export async function reviewProposalAcceptance(input: {
   edits: readonly StagedFileEdit[];
   signal: AbortSignal;
   onUsage?: (usage: ProviderTokenUsage) => void;
+  onRetryWait?: import("./provider").CompletionOptions["onRetryWait"];
+  language?: Language;
 }): Promise<ImplementationCheck> {
   const criteria = acceptanceCriteria(input.intent);
   if (criteria.length === 0) {
     return {
       name: "proposal acceptance",
       status: "fail",
-      detail: "The approved proposal contains no verifiable acceptance criteria.",
+      detail: translate(input.language ?? "zh", "error.acceptanceNoCriteria"),
     };
   }
   const paths = new Set(input.edits.map((edit) => edit.path));
@@ -106,13 +158,9 @@ export async function reviewProposalAcceptance(input: {
       file: node.file,
       responsibility: node.responsibility,
     }));
-  const files = input.edits.map((edit) => ({
-    path: edit.path,
-    before: edit.originalExists ? edit.originalContent.slice(0, 12_000) : "(new file)",
-    after: edit.content === null ? "(deleted)" : edit.content.slice(0, 12_000),
-  }));
+  const files = acceptanceEvidenceFiles(input.edits);
   const system = `You are an independent acceptance reviewer for an architecture-first coding workflow.
-Compare the proposed source edits against every approved criterion. Use only the supplied proposal and code. Mark a criterion pass only when the code shown provides concrete evidence; otherwise mark it fail. Do not infer behavior from file names or summaries. Return JSON only with exactly one result for each zero-based criterion index: {"results":[{"index":0,"status":"pass","evidence":"..."}]}.`;
+Compare the proposed source edits against every approved criterion. Use only the supplied proposal and code. Mark a criterion pass only when the code shown provides concrete evidence; otherwise mark it fail. A file side marked truncated (beforeTruncated/afterTruncated, with a '[truncated: ...]' note) is only partially shown; do not fail a criterion solely because the relevant code may lie beyond the truncation point, and say so in the evidence when truncation prevents a judgement. Do not infer behavior from file names or summaries. Return JSON only with exactly one result for each zero-based criterion index: {"results":[{"index":0,"status":"pass","evidence":"..."}]}.`;
   const review = await completeJson(
     input.provider,
     system,
@@ -134,7 +182,35 @@ Compare the proposed source edits against every approved criterion. Use only the
       phase: "acceptance",
       signal: input.signal,
       onUsage: input.onUsage,
+      onRetryWait: input.onRetryWait,
     },
   );
   return validateAcceptanceResults(criteria, review);
+}
+
+/** Checks that did not run (no scripts, LSP unavailable, …), for display. */
+export function skippedChecks(checks: readonly ImplementationCheck[]): ImplementationCheck[] {
+  return checks.filter((check) => check.status === "skip");
+}
+
+/**
+ * Whether an implementation counts as verified. A skipped check (project has
+ * no typecheck/test/lint scripts, language server unavailable, reuse guard
+ * had nothing to compare) must not block verification forever — those are
+ * properties of the project, not of the change — but a real failure always
+ * blocks, and at least one check must actually have passed so an all-skip
+ * record cannot verify vacuously. Conformance must be present and passing.
+ *
+ * NOTE: the WAL fold derives the persisted version status with its own
+ * all-pass rule (electron/core/wal/fold.ts `isVerified`); keep the two in
+ * sync or the chat message and the version status will disagree.
+ */
+export function implementationVerified(
+  checks: readonly ImplementationCheck[],
+  conformance: readonly ConformanceResult[],
+): boolean {
+  if (conformance.length === 0) return false;
+  if (!conformance.every((result) => result.status === "pass")) return false;
+  if (checks.some((check) => check.status === "fail")) return false;
+  return checks.some((check) => check.status === "pass");
 }

@@ -25,7 +25,18 @@ import type {
   VersionReplay,
 } from "../../shared/ipc";
 import { setLanguage, t } from "../lib/i18n";
-import { errorMessage, isReviewing } from "../lib/utils";
+import {
+  enqueueTurn,
+  errorMessage,
+  isAgentSettledPhase,
+  isAgentWorkingPhase,
+  isReviewing,
+  shouldAcceptJinEvent,
+  shouldFlushQueue,
+  stripIpcErrorPrefix,
+  withProjectDraft,
+  type ProjectDrafts,
+} from "../lib/utils";
 
 export type LeftTab = "intents" | "files" | "git";
 export type SettingsTab = "general" | "provider" | "team" | "tools";
@@ -46,14 +57,14 @@ export interface QueuedTurn {
 }
 
 /** Phases during which the agent owns the conversation and new turns queue. */
-export function isAgentWorking(phase: AppState["agent"]["phase"] | undefined): boolean {
-  return phase === "planning" || phase === "implementing" || phase === "verifying";
-}
+export const isAgentWorking = isAgentWorkingPhase;
 
-/** True when the agent owns nothing and a queued turn may start right away. */
-export function isAgentSettled(phase: AppState["agent"]["phase"] | undefined): boolean {
-  return phase === undefined || phase === "idle";
-}
+/**
+ * True when the agent owns nothing and a queued turn may start right away.
+ * Includes the error phase: a failed turn is finished, so queued turns flush
+ * instead of being stranded behind it.
+ */
+export const isAgentSettled = isAgentSettledPhase;
 
 interface JinStore {
   app: AppState | null;
@@ -89,9 +100,16 @@ interface JinStore {
   stream: ChatStream | null;
   /**
    * Turns typed while the agent was still working. They flush automatically
-   * once the agent settles — including right after the user presses Stop.
+   * once the agent settles — unless the user pressed Stop, which holds the
+   * queue (`queueHeldAfterStop`) until an explicit resume.
    */
   queue: QueuedTurn[];
+  /** True after Stop with queued turns pending: they must not auto-send. */
+  queueHeldAfterStop: boolean;
+  /** True while a Stop press is tearing the running operation down. */
+  cancelling: boolean;
+  /** Composer drafts isolated per project root. */
+  drafts: ProjectDrafts;
   /** Text to refill the composer with (e.g. after undoing a message). */
   composerSeed: string;
   update: UpdateState | null;
@@ -118,18 +136,33 @@ interface JinStore {
   retrySemantic: () => Promise<void>;
   amendArchitecture: (versionId: string) => Promise<void>;
   mergeIntent: () => Promise<void>;
-  sendMessage: (text: string, images?: string[]) => Promise<void>;
+  /** True when the turn was sent or queued; false keeps composer text. */
+  sendMessage: (text: string, images?: string[]) => Promise<boolean>;
   /** Send the oldest queued turn when the agent has settled; no-op otherwise. */
   flushQueue: () => Promise<void>;
   /** Drop every queued turn without sending. */
   clearQueue: () => void;
+  /** Explicitly resume a queue held after Stop. */
+  resumeQueue: () => void;
+  /** Store the composer draft for one project (isolated from other projects). */
+  setDraft: (root: string | null, text: string) => void;
   /** Drop one queued turn without sending. */
   removeQueued: (index: number) => void;
   /** Swap two queued turns so the user controls the send order. */
   moveQueued: (from: number, to: number) => void;
   approveProposal: (note?: string) => Promise<void>;
   rejectProposal: (note?: string) => Promise<void>;
+  /** One-click re-plan of the stale proposal with its original plan as context. */
+  replanStaleProposal: (note?: string) => Promise<void>;
+  /**
+   * Request changes to the pending proposal: incremental revision from the
+   * original plan + feedback. Resolves true only when a revised proposal
+   * replaced the original (so callers can clear their feedback draft).
+   */
+  requestProposalChanges: (feedback: string) => Promise<boolean>;
   retryImplementation: (versionId?: string) => Promise<void>;
+  /** Acceptance-only re-run against retained staged edits. */
+  reacceptImplementation: (versionId?: string) => Promise<void>;
   undoImplementation: (versionId?: string) => Promise<void>;
   /** Recall a chat message: drop it and every later message from the history. */
   deleteMessage: (id: string, versionId?: string) => Promise<void>;
@@ -211,9 +244,13 @@ interface JinStore {
 let started: Promise<void> | null = null;
 let unsubscribe: (() => void) | null = null;
 let toastSequence = 0;
+/** Last applied project-event seq; older events are dropped as stale. */
+let lastEventSeq = 0;
 
 export const useJin = create<JinStore>((set, get) => {
-  const notify = (kind: ToastKind, message: string): void => {
+  const notify = (kind: ToastKind, rawMessage: string): void => {
+    // Error toasts never show Electron's raw IPC wrapper string.
+    const message = kind === "error" ? stripIpcErrorPrefix(rawMessage) : rawMessage;
     const id = ++toastSequence;
     set((state) => ({ toasts: [...state.toasts, { id, kind, message }] }));
     window.setTimeout(() => get().dismissToast(id), kind === "error" ? 7200 : 4200);
@@ -280,7 +317,15 @@ export const useJin = create<JinStore>((set, get) => {
       .sort((left, right) => (right.ordinal ?? 0) - (left.ordinal ?? 0))[0];
 
     const patch: Partial<JinStore> = { app: next };
-    if (projectChanged) patch.queue = [];
+    // Cancelling mirrors the backend operation state; a settled phase (or a
+    // project switch) clears it.
+    patch.cancelling = Boolean(next.agent?.cancelling) && isAgentWorking(next.agent?.phase);
+    if (projectChanged) {
+      patch.queue = [];
+      patch.queueHeldAfterStop = false;
+      patch.cancelling = false;
+      patch.stream = null;
+    }
     if (newProposal) {
       patch.expandedL0 = {};
       patch.selectedVersionId = null;
@@ -334,8 +379,9 @@ export const useJin = create<JinStore>((set, get) => {
       void get().loadFileTree();
     }
 
-    // The agent just settled (turn finished, or the user pressed Stop): flush
-    // whatever the user queued while it was working.
+    // The agent just settled: flush whatever the user queued while it was
+    // working — unless Stop held the queue, in which case flushQueue is a
+    // no-op until the user explicitly resumes it.
     if (isAgentWorking(previous?.agent?.phase) && !isAgentWorking(next.agent?.phase)) {
       void get().flushQueue();
     }
@@ -356,6 +402,9 @@ export const useJin = create<JinStore>((set, get) => {
     busy: null,
     toasts: [],
     queue: [],
+    queueHeldAfterStop: false,
+    cancelling: false,
+    drafts: {},
     intentsCollapsed: false,
     expandedL0: {},
     leftTab: "intents",
@@ -406,6 +455,20 @@ export const useJin = create<JinStore>((set, get) => {
           }
           unsubscribe?.();
           unsubscribe = window.jin.onEvent((event: JinEvent) => {
+            // Drop expired / previous-project events: a late stream or state
+            // from the project the user switched away from must not paint
+            // over the current one.
+            if (
+              !shouldAcceptJinEvent(
+                { projectRoot: get().app?.project?.root ?? null, lastSeq: lastEventSeq },
+                event,
+              )
+            ) {
+              return;
+            }
+            if ("seq" in event && typeof event.seq === "number") {
+              lastEventSeq = Math.max(lastEventSeq, event.seq);
+            }
             if (event.type === "state") {
               acceptState(event.state);
             } else if (event.type === "chat-delete") {
@@ -522,29 +585,41 @@ export const useJin = create<JinStore>((set, get) => {
 
     sendMessage: async (text, images) => {
       const request = text.trim();
-      if (!request && !images?.length) return;
+      if (!request && !images?.length) return false;
       // While the agent owns the conversation (or any other operation holds
       // the busy flag) the turn queues instead of colliding; it flushes when
-      // the agent settles — including right after the user presses Stop.
+      // the agent settles, unless Stop held the queue.
       if (isAgentWorking(get().app?.agent?.phase) || get().busy) {
-        set((state) => ({
-          queue: [...state.queue, { text: request, ...(images?.length ? { images } : {}) }],
-        }));
-        notify("info", t("chat.queued", { count: get().queue.length + 1 }));
-        return;
+        const { queue, count } = enqueueTurn(get().queue, {
+          text: request,
+          ...(images?.length ? { images } : {}),
+        });
+        set({ queue });
+        notify("info", t("chat.queued", { count }));
+        return true;
       }
-      await execute(t("busy.thinking"), () =>
+      const app = await execute(t("busy.thinking"), () =>
         window.jin.sendMessage(request, images?.length ? images : undefined),
       );
+      return app !== undefined;
     },
 
     flushQueue: async () => {
       const state = get();
-      // Busy means another operation owns the UI; the next opportunity retries.
-      // A review gate also holds the turn back: approving it starts the next
-      // phase, and the queued turn follows when that settles.
-      if (state.busy || !isAgentSettled(state.app?.agent?.phase)) return;
-      if (isReviewing(state.app?.proposal ?? null)) return;
+      // Busy means another operation owns the UI; the next opportunity
+      // retries. A review gate also holds the turn back. And a queue held
+      // after Stop never auto-sends: the user resumes it explicitly.
+      if (
+        !shouldFlushQueue({
+          busy: state.busy,
+          phase: state.app?.agent?.phase,
+          reviewing: isReviewing(state.app?.proposal ?? null),
+          heldAfterStop: state.queueHeldAfterStop,
+          queueLength: state.queue.length,
+        })
+      ) {
+        return;
+      }
       const next = state.queue[0];
       if (!next) return;
       // Take the turn out first so a re-entrant flush cannot send it twice.
@@ -553,13 +628,23 @@ export const useJin = create<JinStore>((set, get) => {
     },
 
     clearQueue: () => {
-      set({ queue: [] });
+      set({ queue: [], queueHeldAfterStop: false });
+    },
+
+    resumeQueue: () => {
+      set({ queueHeldAfterStop: false });
+      void get().flushQueue();
+    },
+
+    setDraft: (root, text) => {
+      set((state) => ({ drafts: withProjectDraft(state.drafts, root, text) }));
     },
 
     removeQueued: (index) => {
       set((state) => {
         if (index < 0 || index >= state.queue.length) return state;
-        return { queue: state.queue.filter((_, i) => i !== index) };
+        const queue = state.queue.filter((_, i) => i !== index);
+        return { queue, queueHeldAfterStop: queue.length > 0 && state.queueHeldAfterStop };
       });
     },
 
@@ -629,10 +714,44 @@ export const useJin = create<JinStore>((set, get) => {
       }
     },
 
+    replanStaleProposal: async (note) => {
+      const proposal = get().app?.proposal;
+      if (!proposal || proposal.status !== "stale") {
+        notify("info", t("toast.noProposalReject"));
+        return;
+      }
+      const app = await execute(t("busy.replanning"), () =>
+        window.jin.replanStaleProposal(proposal.id, note),
+      );
+      if (app?.proposal && app.proposal.id !== proposal.id) {
+        set({ reviewOpen: false });
+      }
+    },
+
+    requestProposalChanges: async (feedback) => {
+      const proposal = get().app?.proposal;
+      const requested = feedback.trim();
+      if (!proposal || !isReviewing(proposal) || proposal.architectureOnly || !requested) {
+        notify("info", t("toast.noProposalReject"));
+        return false;
+      }
+      const app = await execute(t("busy.revising"), () =>
+        window.jin.requestProposalChanges(proposal.id, requested),
+      );
+      if (!app) return false;
+      const revised = Boolean(app.proposal && app.proposal.id !== proposal.id);
+      notify(revised ? "success" : "info", t(revised ? "toast.revised" : "toast.revisionKept"));
+      return revised;
+    },
+
     retryImplementation: async (versionId) => {
       await execute(t("busy.startingImplementation"), () =>
         window.jin.retryImplementation(versionId),
       );
+    },
+
+    reacceptImplementation: async (versionId) => {
+      await execute(t("busy.reaccepting"), () => window.jin.reacceptImplementation(versionId));
     },
 
     undoImplementation: async (versionId) => {
@@ -681,10 +800,25 @@ export const useJin = create<JinStore>((set, get) => {
     },
 
     cancelAgent: async () => {
+      // Repeat Stop presses while cancelling are no-ops: the UI already
+      // shows the cancelling state, no toast stacking.
+      if (get().cancelling) return;
+      const queued = get().queue.length;
+      set({
+        cancelling: true,
+        // Stop means stop: queued turns are held, not auto-sent when the
+        // cancelled operation settles. The user resumes them explicitly.
+        ...(queued > 0 ? { queueHeldAfterStop: true } : {}),
+      });
       try {
         await window.jin.cancelAgent();
-        notify("info", t("toast.cancellationRequested"));
+        if (queued > 0) {
+          notify("info", t("toast.queueHeldAfterStop", { count: queued }));
+        } else {
+          notify("info", t("toast.cancellationRequested"));
+        }
       } catch (error) {
+        set({ cancelling: false });
         notify("error", errorMessage(error));
       }
     },

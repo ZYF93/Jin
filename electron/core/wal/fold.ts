@@ -47,8 +47,13 @@ function latestImplementation(
 function isVerified(implementation: ImplementationRecord | null): boolean {
   if (!implementation) return false;
   if (implementation.conformance.length === 0) return false;
+  // Skipped checks (no script, LSP unavailable, no reuse candidates) do not
+  // block verification, but at least one check must actually pass so an
+  // all-skip run cannot verify vacuously. Mirrors implementationVerified()
+  // in electron/core/agent/acceptance.ts.
   return (
-    implementation.checks.every((check) => check.status === "pass") &&
+    implementation.checks.some((check) => check.status === "pass") &&
+    implementation.checks.every((check) => check.status === "pass" || check.status === "skip") &&
     implementation.conformance.every((result) => result.status === "pass")
   );
 }

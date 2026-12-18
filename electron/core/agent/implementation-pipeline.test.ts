@@ -1,0 +1,319 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vite-plus/test";
+import type { ImplementationCheck } from "../../../shared/ledger/types";
+import {
+  formatFailureEvidence,
+  ImplementationPipelineError,
+  materializeStagedEdits,
+  runVerificationPipeline,
+  truncateEvidence,
+  type RetainedImplementation,
+  type VerificationPipelineDeps,
+} from "./implementation-pipeline";
+
+const pass = (name: string): ImplementationCheck => ({ name, status: "pass", detail: "ok" });
+const fail = (name: string, detail = "boom"): ImplementationCheck => ({
+  name,
+  status: "fail",
+  detail,
+});
+const skip = (name: string): ImplementationCheck => ({ name, status: "skip", detail: "n/a" });
+
+type Edits = string[];
+
+function deps(overrides: Partial<VerificationPipelineDeps<Edits>> = {}): {
+  deps: VerificationPipelineDeps<Edits>;
+  order: string[];
+} {
+  const order: string[] = [];
+  const base: VerificationPipelineDeps<Edits> = {
+    materialize: () => {
+      order.push("materialize");
+    },
+    runChecks: async () => {
+      order.push("checks");
+      return [pass("test")];
+    },
+    repair: async () => {
+      order.push("repair");
+      return { edits: ["fix"], summary: "fixed it", warnings: [] };
+    },
+    mergeRepair: (edits) => {
+      order.push("merge");
+      return { staged: [...(edits as string[])], errors: [] };
+    },
+    acceptance: async () => {
+      order.push("acceptance");
+      return pass("proposal acceptance");
+    },
+    commit: async () => {
+      order.push("commit");
+    },
+  };
+  return { deps: { ...base, ...overrides }, order };
+}
+
+describe("runVerificationPipeline order", () => {
+  it("materializes, checks, accepts, and only then commits", async () => {
+    const { deps: d, order } = deps();
+    const result = await runVerificationPipeline(["a.ts"], d);
+    expect(order).toEqual(["materialize", "checks", "acceptance", "commit"]);
+    expect(result.repairRounds).toBe(0);
+  });
+
+  it("does not commit when acceptance fails, and retains staged edits + opinion", async () => {
+    const { deps: d, order } = deps({
+      acceptance: async () => {
+        order.push("acceptance");
+        return fail("proposal acceptance", "criterion 2 not met");
+      },
+    });
+    const error = await runVerificationPipeline(["a.ts"], d).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ImplementationPipelineError);
+    const pipelineError = error as ImplementationPipelineError<Edits>;
+    expect(pipelineError.stage).toBe("acceptance");
+    expect(pipelineError.staged).toEqual(["a.ts"]);
+    expect(pipelineError.acceptanceCheck?.detail).toContain("criterion 2");
+    expect(order).not.toContain("commit");
+  });
+
+  it("tags an acceptance-call failure separately so it can be re-accepted alone", async () => {
+    const { deps: d, order } = deps({
+      acceptance: async () => {
+        throw new Error("429 rate limited");
+      },
+    });
+    const error = (await runVerificationPipeline(["a.ts"], d).catch(
+      (e: unknown) => e,
+    )) as ImplementationPipelineError<Edits>;
+    expect(error.stage).toBe("acceptance-call");
+    expect(error.message).toContain("429");
+    expect(error.staged).toEqual(["a.ts"]);
+    expect(error.projectChecks).toEqual([pass("test")]);
+    expect(order).not.toContain("commit");
+  });
+
+  it("tags a commit conflict as integration and keeps the staged edits", async () => {
+    const { deps: d } = deps({
+      commit: async () => {
+        throw new Error("Implementation conflict: a.ts changed");
+      },
+    });
+    const error = (await runVerificationPipeline(["a.ts"], d).catch(
+      (e: unknown) => e,
+    )) as ImplementationPipelineError<Edits>;
+    expect(error.stage).toBe("integration");
+    expect(error.staged).toEqual(["a.ts"]);
+  });
+});
+
+describe("repair loop", () => {
+  it("merges repair edits into staging and re-checks before acceptance", async () => {
+    let checkRuns = 0;
+    const { deps: d, order } = deps({
+      runChecks: async () => {
+        order.push("checks");
+        checkRuns += 1;
+        return checkRuns === 1 ? [fail("test", "expected 1 got 2")] : [pass("test")];
+      },
+      mergeRepair: (edits) => {
+        order.push("merge");
+        return { staged: ["a.ts", ...(edits as string[])], errors: [] };
+      },
+    });
+    const result = await runVerificationPipeline(["a.ts"], d);
+    expect(order).toEqual([
+      "materialize",
+      "checks",
+      "repair",
+      "merge",
+      "materialize",
+      "checks",
+      "acceptance",
+      "commit",
+    ]);
+    expect(result.staged).toEqual(["a.ts", "fix"]);
+    expect(result.repairRounds).toBe(1);
+    expect(result.repairSummaries).toEqual(["fixed it"]);
+  });
+
+  it("bounds repair rounds and never commits code that still fails checks", async () => {
+    let repairs = 0;
+    const { deps: d, order } = deps({
+      runChecks: async () => [fail("test")],
+      repair: async () => {
+        repairs += 1;
+        return { edits: [`fix-${repairs}`], summary: "fixed, trust me", warnings: [] };
+      },
+      mergeRepair: (edits) => ({ staged: [...(edits as string[])], errors: [] }),
+    });
+    const error = (await runVerificationPipeline(["a.ts"], d).catch(
+      (e: unknown) => e,
+    )) as ImplementationPipelineError<Edits>;
+    expect(repairs).toBe(2);
+    expect(error.stage).toBe("project-checks");
+    expect(error.repairRounds).toBe(2);
+    expect(error.projectChecks[0]?.status).toBe("fail");
+    expect(order).not.toContain("acceptance");
+    expect(order).not.toContain("commit");
+  });
+
+  it("discards a repair summary that staged no edits and keeps the failure", async () => {
+    const { deps: d, order } = deps({
+      runChecks: async () => [fail("test")],
+      repair: async () => ({ edits: [], summary: "all fixed!", warnings: [] }),
+    });
+    const error = (await runVerificationPipeline(["a.ts"], d).catch(
+      (e: unknown) => e,
+    )) as ImplementationPipelineError<Edits>;
+    expect(error.stage).toBe("project-checks");
+    expect(error.warnings.join("\n")).toContain("produced no edits");
+    expect(order).not.toContain("commit");
+  });
+
+  it("surfaces repair staging errors with the partially merged staging retained", async () => {
+    const { deps: d, order } = deps({
+      runChecks: async () => [fail("test")],
+      mergeRepair: () => ({ staged: ["a.ts", "partial.ts"], errors: ["patch failed: b.ts"] }),
+    });
+    const error = (await runVerificationPipeline(["a.ts"], d).catch(
+      (e: unknown) => e,
+    )) as ImplementationPipelineError<Edits>;
+    expect(error.stage).toBe("staging");
+    expect(error.staged).toEqual(["a.ts", "partial.ts"]);
+    expect(order).not.toContain("commit");
+  });
+
+  it("treats skipped checks as non-blocking (no repair, still verifies)", async () => {
+    const { deps: d, order } = deps({
+      runChecks: async () => {
+        order.push("checks");
+        return [skip("project checks")];
+      },
+    });
+    const result = await runVerificationPipeline(["a.ts"], d);
+    expect(result.repairRounds).toBe(0);
+    expect(order).toEqual(["materialize", "checks", "acceptance", "commit"]);
+  });
+});
+
+describe("acceptance-only re-run", () => {
+  it("skips checks and repair, re-runs acceptance, then commits retained edits", async () => {
+    const { deps: d, order } = deps();
+    const prior = [pass("test")];
+    const result = await runVerificationPipeline(["a.ts"], d, {
+      skipProjectChecks: true,
+      priorProjectChecks: prior,
+    });
+    expect(order).toEqual(["acceptance", "commit"]);
+    expect(result.projectChecks).toEqual(prior);
+    expect(result.staged).toEqual(["a.ts"]);
+  });
+});
+
+describe("materializeStagedEdits", () => {
+  const roots: string[] = [];
+  afterEach(() => {
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  it("writes new code (and deletions) into the isolated workspace for checks", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-pipeline-test-"));
+    roots.push(root);
+    writeFileSync(join(root, "old.ts"), "export const value = 0;\n");
+    writeFileSync(join(root, "gone.ts"), "export const gone = true;\n");
+    materializeStagedEdits(root, [
+      {
+        path: "old.ts",
+        content: "export const value = 1;\n",
+        originalExists: true,
+        originalContent: "export const value = 0;\n",
+      },
+      {
+        path: "src/new.ts",
+        content: "export const fresh = true;\n",
+        originalExists: false,
+        originalContent: "",
+      },
+      {
+        path: "gone.ts",
+        content: null,
+        originalExists: true,
+        originalContent: "export const gone = true;\n",
+      },
+    ]);
+    // Checks reading the workspace now see the new code, not the snapshot.
+    expect(readFileSync(join(root, "old.ts"), "utf8")).toContain("= 1");
+    expect(readFileSync(join(root, "src/new.ts"), "utf8")).toContain("fresh");
+    expect(existsSync(join(root, "gone.ts"))).toBe(false);
+  });
+});
+
+describe("failure evidence for retry", () => {
+  const retained: RetainedImplementation = {
+    versionId: "v1",
+    stage: "acceptance",
+    reason: "criterion 2 not met",
+    acceptanceDetail: "2. preserves count: no evidence",
+    projectChecks: [fail("test", "expected 1 got 2")],
+    edits: [{ path: "src/a.ts", content: "x", originalExists: true, originalContent: "y" }],
+    summary: "added reset",
+    notes: [],
+    warnings: [],
+    reacceptOnly: false,
+    retainedAt: "2026-12-18T00:00:00.000Z",
+  };
+
+  it("injects stage, reason, acceptance opinion, check output and seeded files", () => {
+    const evidence = formatFailureEvidence(retained);
+    expect(evidence).toContain("Failure stage: acceptance");
+    expect(evidence).toContain("criterion 2 not met");
+    expect(evidence).toContain("preserves count");
+    expect(evidence).toContain("expected 1 got 2");
+    expect(evidence).toContain("src/a.ts");
+    expect(evidence).toContain("already seeded");
+    expect(evidence).toContain("added reset");
+  });
+
+  it("labels truncated evidence instead of cutting silently", () => {
+    const long = "x".repeat(20_000);
+    const cut = truncateEvidence(long, 12_000);
+    expect(cut.truncated).toBe(true);
+    expect(cut.originalLength).toBe(20_000);
+    expect(cut.text).toContain("[truncated: showing first 12000 of 20000 characters]");
+    const short = truncateEvidence("short", 12_000);
+    expect(short).toEqual({ text: "short", truncated: false, originalLength: 5 });
+  });
+});
+
+describe("runVerificationPipeline cancellation", () => {
+  it("aborted during checks never reaches acceptance or commit", async () => {
+    let aborted = false;
+    const { deps: d, order } = deps({
+      runChecks: async () => {
+        order.push("checks");
+        aborted = true;
+        return [pass("test")];
+      },
+      isAborted: () => aborted,
+    });
+    await expect(runVerificationPipeline(["a.ts"], d)).rejects.toThrow(/cancelled/i);
+    expect(order).toEqual(["materialize", "checks"]);
+  });
+
+  it("aborted during acceptance never commits", async () => {
+    let aborted = false;
+    const { deps: d, order } = deps({
+      acceptance: async () => {
+        order.push("acceptance");
+        aborted = true;
+        return pass("proposal acceptance");
+      },
+      isAborted: () => aborted,
+    });
+    await expect(runVerificationPipeline(["a.ts"], d)).rejects.toThrow(/cancelled/i);
+    expect(order).not.toContain("commit");
+  });
+});

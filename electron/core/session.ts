@@ -3,7 +3,6 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  statSync,
   realpathSync,
   renameSync,
   unlinkSync,
@@ -55,7 +54,12 @@ import type {
   AppSettings,
 } from "../../shared/ipc";
 import { commitFileTransaction, type StagedFileEdit } from "./agent/file-transaction";
-import { reviewProposalAcceptance } from "./agent/acceptance";
+import {
+  acceptanceCriteria,
+  implementationVerified,
+  reviewProposalAcceptance,
+  skippedChecks,
+} from "./agent/acceptance";
 import {
   applyIntent,
   applyTouch,
@@ -76,7 +80,7 @@ import { LspMarketplace } from "./lsp/marketplace";
 import { LspStore } from "./lsp/store";
 import type { LspFacts } from "./lsp/client";
 import { planWithProvider } from "./agent/llm-planner";
-import { normalizePlan } from "./agent/normalize-plan";
+import { normalizePlan, planApprovalBlockers } from "./agent/normalize-plan";
 import type { PlanDraft } from "./agent/plan-types";
 import { clipPreview, logLlm } from "./log/llm-log";
 import { readProjectAgentsMd } from "./rules/agents-md";
@@ -122,6 +126,21 @@ import {
   withProjectWriteLock,
 } from "./agent/workspace";
 import { applyUnifiedPatchFile, parseUnifiedPatch } from "./agent/patch";
+import {
+  formatFailureEvidence,
+  ImplementationPipelineError,
+  materializeStagedEdits,
+  runVerificationPipeline,
+  toRetainedEdits,
+  type ImplementationFailureStage,
+  type RetainedImplementation,
+} from "./agent/implementation-pipeline";
+import {
+  OperationRegistry,
+  abortError,
+  type OperationHandle,
+  type OperationKind,
+} from "./agent/operation";
 import { SkillManager } from "./skills/manager";
 import { McpManager } from "./mcp/manager";
 import { diffScanToOps, scanNodeIntents } from "./scan/import";
@@ -134,6 +153,7 @@ import type { SettingsStore } from "./settings/app-settings";
 import {
   compactionThreshold,
   estimateMessagesTokens,
+  estimateTokens,
   clipSummary,
   shouldCompact,
   splitForCompaction,
@@ -141,12 +161,38 @@ import {
   summaryPrompt,
   trimConversation,
   chooseCompaction,
+  mergeSummaries,
+  implementationContextBlock,
   type CompactableMessage,
   type CompactionPolicy,
 } from "./session/compaction";
+import {
+  buildRejectedContext,
+  buildReplanContext,
+  buildRevisionContext,
+  captureCodeBaseline,
+  codeDriftPaths,
+  parseProposalFile,
+  restoreDecision,
+  serializeProposalFile,
+  type CodeBaseline,
+  type ProposalStaleReason,
+} from "./session/proposal-store";
+import { compactionThresholdTokens, selectHistoryWithinBudget } from "../../shared/context-budget";
+import { trimChatMessages } from "../../shared/chat";
+import {
+  advanceWaitProgress,
+  renderWorkerSections,
+  upsertWorkerSection,
+  type WaitStage,
+  type WorkerStreamSection,
+} from "../../shared/wait-progress";
+import { mentionContext, migrateMessageImages, prepareChatImages } from "./session/chat-input";
+import { StatePushCoalescer } from "./session/state-push";
+import { diffProposalRevision, type ProposalRevisionDiff } from "../../shared/plan-revision-diff";
 
 const CHAT_FILE = "chat.json";
-const MAX_CHAT_MESSAGES = 240;
+const PROPOSAL_FILE = "proposal.json";
 const MAX_EDIT_BYTES = 2 * 1024 * 1024;
 
 export interface SessionDeps {
@@ -181,9 +227,34 @@ interface InternalProposal {
   reusePlan: ReusePlan | null;
   createdAt: string;
   status: "in_review" | "stale" | "approved" | "rejected";
+  /**
+   * Normalize/planner warnings for this proposal (dropped ops, blocking
+   * scope/acceptance problems). ProposalView does not expose them yet, so
+   * they currently reach the user only via the proposal chat message.
+   */
+  warnings?: string[];
   opRecordIds?: string[];
   /** Scan syncs and imports are graph-only; drift amendments also trigger implementation. */
   architectureOnly?: boolean;
+  /**
+   * Hashes of every in-scope source file at proposal creation. Approving
+   * re-hashes them: hand edits during review mark the proposal stale
+   * instead of silently implementing against new code. Absent for
+   * architecture-only proposals (nothing implements) and legacy restores.
+   */
+  codeBaseline?: CodeBaseline;
+  /** Why the proposal went stale, when it has. */
+  staleReason?: ProposalStaleReason;
+  /** In-scope files that drifted from codeBaseline, when staleReason is code. */
+  driftedPaths?: string[];
+  /** Original user request that produced this proposal (re-plan context). */
+  originalRequest?: string;
+  /**
+   * Old-vs-new summary when this proposal replaced a previous one via
+   * "request changes" / stale re-plan, so review shows what moved instead
+   * of forcing a full re-read. Persisted with the proposal.
+   */
+  revisionDiff?: ProposalRevisionDiff;
 }
 
 function nowIso(): string {
@@ -255,6 +326,18 @@ export function stoppedMessage(partial: string | undefined, marker: string): str
   return kept ? `${kept}\n\n${marker}` : marker;
 }
 
+/**
+ * Message key for a cancellation that arrived after the file transaction
+ * committed. It must never read as a plain "cancelled": the files already
+ * landed, and whether a WAL implementation record exists decides what the
+ * user needs to check next.
+ */
+export function committedCancellationKey(walRecorded: boolean): MessageKey {
+  return walRecorded
+    ? "session.implementationCommittedWalRecorded"
+    : "session.implementationCommittedCancelled";
+}
+
 function latestHlc(records: readonly WalRecord[]): Hlc | null {
   let best: Hlc | null = null;
   for (const record of records) {
@@ -294,6 +377,73 @@ function isChatMessage(value: unknown): value is ChatMessage {
   );
 }
 
+export interface ChatCache {
+  messages: ChatMessage[];
+  /** Handoff summary of compacted older turns; persisted with the messages
+   * so a restart keeps both (previously the summary was memory-only while
+   * the compacted messages were already deleted on disk — both were lost). */
+  conversationSummary: string;
+  compactionCount: number;
+  /**
+   * Rejected-plan structure + rejection reason awaiting the next planning
+   * turn (mid-change 13). Persisted with the chat so reject → restart →
+   * re-describe still cannot regenerate the rejected plan verbatim;
+   * cleared once a fresh proposal is produced.
+   */
+  pendingPlanFeedback: string;
+  /** Cumulative older messages trimmed by the history cap. */
+  chatTruncatedCount: number;
+  /** True when chat.json existed but could not be parsed as a chat cache. */
+  corrupt?: boolean;
+  /** Backup file name when a corrupt chat.json was preserved. */
+  corruptBackup?: string;
+  /** Legacy data-URL images migrated to files during load. */
+  migratedImages?: number;
+}
+
+/** Parse chat.json: current object format, or the legacy bare message array. */
+export function parseChatCache(text: string): ChatCache {
+  const empty: ChatCache = {
+    messages: [],
+    conversationSummary: "",
+    compactionCount: 0,
+    pendingPlanFeedback: "",
+    chatTruncatedCount: 0,
+  };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // Corrupt is reported, never silently treated as an empty history:
+    // loadChat backs the file up and tells the user.
+    return { ...empty, corrupt: true };
+  }
+  if (Array.isArray(parsed)) {
+    const trimmed = trimChatMessages(parsed.filter(isChatMessage));
+    return { ...empty, messages: trimmed.messages, chatTruncatedCount: trimmed.dropped };
+  }
+  if (typeof parsed !== "object" || parsed === null) return { ...empty, corrupt: true };
+  const record = parsed as Record<string, unknown>;
+  const trimmed = trimChatMessages(
+    Array.isArray(record.messages) ? record.messages.filter(isChatMessage) : [],
+  );
+  return {
+    messages: trimmed.messages,
+    chatTruncatedCount:
+      (typeof record.chatTruncatedCount === "number" && record.chatTruncatedCount > 0
+        ? Math.floor(record.chatTruncatedCount)
+        : 0) + trimmed.dropped,
+    conversationSummary:
+      typeof record.conversationSummary === "string" ? record.conversationSummary : "",
+    compactionCount:
+      typeof record.compactionCount === "number" && record.compactionCount > 0
+        ? Math.floor(record.compactionCount)
+        : 0,
+    pendingPlanFeedback:
+      typeof record.pendingPlanFeedback === "string" ? record.pendingPlanFeedback : "",
+  };
+}
+
 function emptyAgentStatus(message: string): AgentStatus {
   return { phase: "idle", message };
 }
@@ -322,13 +472,20 @@ export class ProjectSession {
   private readonly usage: UsageLedger;
   private tools: ToolsInfo;
   private agentStatus: AgentStatus;
-  private lastContext: ContextUsage = {
+  /** Last provider call's usage; diagnostic only — the context bar口径 is
+   * the estimated conversation size computed in getState(). */
+  private lastContext: Pick<
+    ContextUsage,
+    "promptTokens" | "completionTokens" | "totalTokens" | "model" | "updatedAt"
+  > = {
     promptTokens: 0,
     completionTokens: 0,
     totalTokens: 0,
     model: "",
     updatedAt: null,
   };
+  /** Short-TTL cache so getState() does not re-hash scope files every emit. */
+  private codeDriftCache: { proposalId: string; at: number; paths: string[] } | null = null;
   private clock: HlcClock;
   private actor: Actor;
   private watcher: FSWatcher | null = null;
@@ -336,7 +493,24 @@ export class ProjectSession {
   private refreshTimer: NodeJS.Timeout | null = null;
   private sourceTimer: NodeJS.Timeout | null = null;
   private factsRefresh: Promise<void> | null = null;
-  private abortController: AbortController | null = null;
+  /**
+   * One-operation-at-a-time registry (mid-change 14). Replaces the old
+   * single abortController slot every entry point overwrote: each operation
+   * (planning/scan/implement/…) owns its controller, conflicting entries
+   * are refused, and Stop always cancels the operation that is running.
+   */
+  private readonly operations = new OperationRegistry();
+  /** Monotonic per-session event sequence, stamped on every emitted event. */
+  private eventSeq = 0;
+  /**
+   * Progress pushes carry the full AppState over IPC, so high-frequency
+   * progress callbacks (worker onProgress/onStep, design onProgress) go
+   * through this coalescer instead of emitting per tick. Structural
+   * emitState() calls flush immediately and supersede pending progress.
+   */
+  private readonly statePush = new StatePushCoalescer(100, () =>
+    this.emitEvent({ type: "state", state: this.getState() }),
+  );
   private stream: ChatStream | null = null;
   private streamTimer: NodeJS.Timeout | null = null;
   private readonly streamId = ulid();
@@ -344,10 +518,21 @@ export class ProjectSession {
   private conversationSummary = "";
   /** How many times the conversation has been compacted this session. */
   private compactionCount = 0;
+  /** Rejected plan + reason injected into the next planning turn (see ChatCache). */
+  private pendingPlanFeedback = "";
+  /** Cumulative chat messages trimmed by the history cap (UI notice). */
+  private chatTruncatedCount = 0;
   /** Pre-implementation Git checkpoints by version id (best-effort; may be empty). */
   private readonly checkpoints = new Map<string, { hash: string; createdAt: string }>();
   /** Most recent checkpoint version, used by the default undo. */
   private lastCheckpointVersionId: string | null = null;
+  /**
+   * Staged edits + failure evidence retained per version after a failed
+   * implementation, so a retry seeds the staging back and injects the
+   * failure reason instead of re-running blind, and an acceptance-call
+   * failure can be re-accepted alone. In-memory only, like checkpoints.
+   */
+  private readonly retainedImplementations = new Map<string, RetainedImplementation>();
   /** Images attached to the most recent user turn, forwarded to implementations. */
   private lastUserImages: import("./agent/provider").ImageAttachment[] = [];
   /**
@@ -407,9 +592,37 @@ export class ProjectSession {
     this.rag = new RagService(new RagStore(this.index.db));
     this.lspStore = new LspStore(this.index.db);
     this.loadWalIntoState();
-    this.messages = this.loadChat();
+    this.applyLoadedChat(this.loadChat());
+    // Restore a pending-review proposal left by a previous session/project
+    // visit, re-validated against the current architecture + code baseline.
+    this.proposal = this.loadPersistedProposal();
     this.lsp = detectLanguageServers([], this.marketplace.specs());
     this.startWatcher();
+  }
+
+  /** Adopt a loaded chat cache, announcing corruption / image migration. */
+  private applyLoadedChat(chat: ChatCache): void {
+    this.messages = chat.messages;
+    this.conversationSummary = chat.conversationSummary;
+    this.compactionCount = chat.compactionCount;
+    this.pendingPlanFeedback = chat.pendingPlanFeedback;
+    this.chatTruncatedCount = chat.chatTruncatedCount;
+    if (chat.corruptBackup) {
+      this.messages = [
+        {
+          id: ulid(),
+          role: "system",
+          kind: "text",
+          content: this.t("chat.cacheCorrupt", { backup: chat.corruptBackup }),
+          createdAt: nowIso(),
+        },
+        ...this.messages,
+      ];
+      this.persistChat();
+    } else if ((chat.migratedImages ?? 0) > 0) {
+      // Persist the data-URL → file-ref migration once, at load.
+      this.persistChat();
+    }
   }
 
   /**
@@ -462,13 +675,21 @@ export class ProjectSession {
     state.refreshTimer = null;
     state.sourceTimer = null;
     state.factsRefresh = null;
-    state.abortController = null;
+    state.operations = new OperationRegistry();
+    state.eventSeq = 0;
+    state.statePush = new StatePushCoalescer(100, () =>
+      session.emitEvent({ type: "state", state: session.getState() }),
+    );
     state.stream = null;
     state.streamTimer = null;
     state.streamId = ulid();
     state.conversationSummary = "";
     state.compactionCount = 0;
+    state.pendingPlanFeedback = "";
+    state.chatTruncatedCount = 0;
+    state.codeDriftCache = null;
     state.checkpoints = new Map();
+    state.retainedImplementations = new Map();
     state.lastCheckpointVersionId = null;
     state.lastUserImages = [];
     state.closed = false;
@@ -482,6 +703,18 @@ export class ProjectSession {
   }
 
   private errorMessage(error: unknown): string {
+    if (error instanceof ProviderError && error.code === "idle-timeout") {
+      return this.t("error.providerIdleTimeout", {
+        seconds: error.idleTimeoutSeconds ?? 120,
+      });
+    }
+    if (
+      error instanceof ProviderError &&
+      error.status === 429 &&
+      error.retryAfterSeconds !== undefined
+    ) {
+      return this.t("error.providerRateLimitWait", { seconds: error.retryAfterSeconds });
+    }
     if (error instanceof ProviderError && error.status === 429) {
       return this.t("error.providerRateLimit");
     }
@@ -563,7 +796,7 @@ export class ProjectSession {
    */
   resumePendingImplementation(): void {
     if (!this.scanResult) return;
-    if (this.agentStatus.phase !== "idle" && this.agentStatus.phase !== "error") return;
+    if (this.operations.busy) return;
     const pending = Object.values(this.snapshot.versions)
       .filter((version) => version.status === "pending_implementation")
       .sort((left, right) => (right.ordinal ?? 0) - (left.ordinal ?? 0));
@@ -700,7 +933,7 @@ export class ProjectSession {
       this.proposal?.status === "in_review" &&
       hashSnapshot(this.snapshot) !== this.proposal.baseHash
     ) {
-      this.proposal.status = "stale";
+      this.markProposalStale("architecture");
     }
     if (announce && previous.length > 0 && !this.closed) {
       const incoming = loaded.records.filter(
@@ -798,13 +1031,9 @@ export class ProjectSession {
     this.sourceTimer = setTimeout(() => {
       this.sourceTimer = null;
       if (this.closed || this.factsRefresh) return;
-      if (
-        this.agentStatus.phase === "planning" ||
-        this.agentStatus.phase === "implementing" ||
-        this.agentStatus.phase === "verifying"
-      ) {
-        return;
-      }
+      // A background facts refresh must never overwrite the scan state of
+      // an operation that owns the session (scan/planning/implement/…).
+      if (this.operations.busy) return;
       this.factsRefresh = this.refreshFacts()
         .then(() => undefined)
         .catch((error: unknown) => {
@@ -825,27 +1054,194 @@ export class ProjectSession {
     return join(cachePath(this.root), CHAT_FILE);
   }
 
-  private loadChat(): ChatMessage[] {
+  private loadChat(): ChatCache {
+    let text: string;
     try {
-      const text = readFileSync(this.chatPath(), "utf8");
-      const parsed = JSON.parse(text) as unknown;
-      if (!Array.isArray(parsed)) return [];
-      return parsed.filter(isChatMessage).slice(-MAX_CHAT_MESSAGES);
+      text = readFileSync(this.chatPath(), "utf8");
     } catch {
-      return [];
+      return {
+        messages: [],
+        conversationSummary: "",
+        compactionCount: 0,
+        pendingPlanFeedback: "",
+        chatTruncatedCount: 0,
+      };
     }
+    const chat = parseChatCache(text);
+    if (chat.corrupt) {
+      // Preserve the corrupt file for inspection instead of silently
+      // clearing history; the constructor surfaces a notice naming it.
+      const backup = `${CHAT_FILE}.corrupt-${new Date().toISOString().replace(/[:.]/g, "-")}.bak`;
+      try {
+        writeFileSync(join(cachePath(this.root), backup), text, "utf8");
+        chat.corruptBackup = backup;
+      } catch {
+        chat.corruptBackup = CHAT_FILE;
+      }
+      return chat;
+    }
+    // Legacy messages may embed data URLs; move the bytes to files once.
+    if (
+      chat.messages.some((message) => message.images?.some((image) => image.startsWith("data:")))
+    ) {
+      try {
+        writeFileSync(`${this.chatPath()}.pre-image-migration.bak`, text, "utf8");
+      } catch {
+        // Migration still proceeds; refs replace data URLs either way.
+      }
+      const migration = migrateMessageImages(chat.messages, cachePath(this.root));
+      chat.messages = migration.messages;
+      chat.migratedImages = migration.migrated + migration.failed;
+    }
+    return chat;
   }
 
+  /** Persist messages AND the compaction summary together, atomically. */
   private persistChat(): void {
     try {
       mkdirSync(cachePath(this.root), { recursive: true });
       const path = this.chatPath();
       const temp = `${path}.${process.pid}.${ulid()}.tmp`;
-      writeFileSync(temp, JSON.stringify(this.messages, null, 2), "utf8");
+      const cache: ChatCache & { version: 2 } = {
+        version: 2,
+        messages: this.messages,
+        conversationSummary: this.conversationSummary,
+        compactionCount: this.compactionCount,
+        pendingPlanFeedback: this.pendingPlanFeedback,
+        chatTruncatedCount: this.chatTruncatedCount,
+      };
+      writeFileSync(temp, JSON.stringify(cache, null, 2), "utf8");
       renameSync(temp, path);
     } catch {
       // Chat history is a convenience cache, not the architecture ledger.
     }
+  }
+
+  private proposalPath(): string {
+    return join(cachePath(this.root), PROPOSAL_FILE);
+  }
+
+  /**
+   * Persist the pending-review proposal (in_review/stale) so a restart or
+   * project switch restores the review entry point; decided or absent
+   * proposals clear the file. Best-effort cache, like chat.json.
+   */
+  private persistProposal(): void {
+    try {
+      const proposal = this.proposal;
+      if (!proposal || (proposal.status !== "in_review" && proposal.status !== "stale")) {
+        try {
+          unlinkSync(this.proposalPath());
+        } catch {
+          // No persisted proposal to clear.
+        }
+        return;
+      }
+      mkdirSync(cachePath(this.root), { recursive: true });
+      const path = this.proposalPath();
+      const temp = `${path}.${process.pid}.${ulid()}.tmp`;
+      writeFileSync(temp, serializeProposalFile(proposal), "utf8");
+      renameSync(temp, path);
+    } catch {
+      // A failed cache write must not break the review flow itself.
+    }
+  }
+
+  /** Replace the current proposal and persist the change in one step. */
+  private setProposal(proposal: InternalProposal | null): void {
+    this.proposal = proposal;
+    this.codeDriftCache = null;
+    this.persistProposal();
+  }
+
+  /**
+   * Restore a persisted pending proposal, re-validated: already decided in
+   * the WAL → discard; architecture baseHash moved or in-scope code drifted
+   * → restore marked stale (visible, re-plannable), never silently
+   * approvable against the wrong base.
+   */
+  private loadPersistedProposal(): InternalProposal | null {
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = parseProposalFile(readFileSync(this.proposalPath(), "utf8"));
+    } catch {
+      return null;
+    }
+    if (!parsed) return null;
+    const proposal = parsed as unknown as InternalProposal;
+    const version = this.snapshot.versions[proposal.id];
+    const decision = restoreDecision({
+      baseHash: proposal.baseHash,
+      currentBaseHash: hashSnapshot(this.snapshot),
+      driftedPaths: codeDriftPaths(this.root, proposal.codeBaseline),
+      alreadyDecided: Boolean(
+        version &&
+        ["approved", "rejected", "pending_implementation", "implemented", "verified"].includes(
+          version.status,
+        ),
+      ),
+    });
+    if (decision.action === "discard") {
+      this.proposal = null;
+      this.persistProposal();
+      return null;
+    }
+    proposal.status = decision.status;
+    if (decision.staleReason) {
+      proposal.staleReason = decision.staleReason;
+      if (decision.staleReason === "code") {
+        proposal.driftedPaths = codeDriftPaths(this.root, proposal.codeBaseline);
+      }
+    }
+    this.proposal = proposal;
+    // Write back the re-validated status so the file never claims in_review
+    // for a proposal that restored stale.
+    this.persistProposal();
+    return proposal;
+  }
+
+  /** True while a proposal awaits a decision (in review or stale). */
+  private hasPendingProposal(): boolean {
+    return this.proposal?.status === "in_review" || this.proposal?.status === "stale";
+  }
+
+  /**
+   * Refuse an entry point that would overwrite a pending proposal. Covers
+   * stale too: a menu scan (or a fresh chat turn) must not silently replace
+   * a stale proposal the user has not decided on.
+   */
+  private assertNoPendingProposal(errorKey: MessageKey): void {
+    if (this.hasPendingProposal()) throw new Error(this.t(errorKey));
+  }
+
+  /** Mark the current proposal stale with a reason and persist it. */
+  private markProposalStale(reason: ProposalStaleReason, driftedPaths?: string[]): void {
+    const proposal = this.proposal;
+    if (!proposal || proposal.status !== "in_review") return;
+    proposal.status = "stale";
+    proposal.staleReason = reason;
+    if (driftedPaths) proposal.driftedPaths = driftedPaths;
+    this.persistProposal();
+  }
+
+  /**
+   * In-scope files that drifted from the proposal's code baseline.
+   * Cached briefly for getState(); approval forces a fresh hash.
+   */
+  private proposalCodeDrift(force = false): string[] {
+    const proposal = this.proposal;
+    if (!proposal?.codeBaseline || proposal.architectureOnly) return [];
+    const now = Date.now();
+    if (
+      !force &&
+      this.codeDriftCache?.proposalId === proposal.id &&
+      now - this.codeDriftCache.at < 1_000
+    ) {
+      return this.codeDriftCache.paths;
+    }
+    const paths = codeDriftPaths(this.root, proposal.codeBaseline);
+    this.codeDriftCache = { proposalId: proposal.id, at: now, paths };
+    return paths;
   }
 
   private addMessage(
@@ -863,15 +1259,121 @@ export class ProjectSession {
       ...extra,
     };
     this.messages.push(message);
-    if (this.messages.length > MAX_CHAT_MESSAGES) {
-      this.messages = this.messages.slice(-MAX_CHAT_MESSAGES);
+    const trimmed = trimChatMessages(this.messages);
+    if (trimmed.dropped > 0) {
+      // Counted and persisted so the UI can say history was truncated
+      // instead of the head silently vanishing at 240 messages.
+      this.messages = trimmed.messages;
+      this.chatTruncatedCount += trimmed.dropped;
     }
     this.persistChat();
     return message;
   }
 
+  /**
+   * Stamp and forward one event. After close() the session is sealed: a
+   * previous project's late events (teardown of a cancelled implementation,
+   * watcher echoes) are dropped here instead of painting over the project
+   * the user switched to. projectRoot+seq let the renderer drop anything
+   * stale that still slips through.
+   */
+  private emitEvent(event: JinEvent): void {
+    if (this.closed) return;
+    this.eventSeq += 1;
+    this.deps.emit({ ...event, projectRoot: this.root, seq: this.eventSeq } as JinEvent);
+  }
+
   private emitState(): void {
-    this.deps.emit({ type: "state", state: this.getState() });
+    this.statePush.flushNow();
+  }
+
+  /**
+   * Throttled/deduped state push for progress ticks. `key` identifies the
+   * visible progress (label + counters); repeating it paints nothing new.
+   * The trailing emit always carries the latest state, and any structural
+   * emitState() supersedes a pending progress push.
+   */
+  private emitProgressState(key: string): void {
+    this.statePush.request(key);
+  }
+
+  private operationLabel(kind: OperationKind): string {
+    return this.t(`operation.${kind}` as MessageKey);
+  }
+
+  /**
+   * Acquire the session for one operation or refuse with an actionable
+   * message naming the running operation. Refusal never touches the running
+   * operation's controller, proposal, or status.
+   */
+  private acquireOperation(kind: OperationKind, within?: OperationHandle): OperationHandle {
+    const handle = this.operations.tryAcquire(kind, within);
+    if (!handle) {
+      const current = this.operations.current;
+      throw new Error(
+        this.t("error.operationBusy", {
+          current: current ? this.operationLabel(current.kind) : this.operationLabel(kind),
+          requested: this.operationLabel(kind),
+        }),
+      );
+    }
+    return handle;
+  }
+
+  /** Refuse a synchronous entry point while another operation is running. */
+  private assertOperationIdle(kind: OperationKind): void {
+    const current = this.operations.current;
+    if (current) {
+      throw new Error(
+        this.t("error.operationBusy", {
+          current: this.operationLabel(current.kind),
+          requested: this.operationLabel(kind),
+        }),
+      );
+    }
+  }
+
+  /** Announce a capped provider Retry-After wait instead of hanging silently. */
+  private retryWaitMessage(waitMs: number): string {
+    return this.t("session.providerRetryWait", { seconds: Math.ceil(waitMs / 1000) });
+  }
+
+  /**
+   * Unified waiting model (mid-change 18): stage + sub-progress + elapsed
+   * (from startedAt, ticked by the renderer) + cancellable, for both the
+   * agent and scan surfaces. Advancing a sub-step keeps the operation clock.
+   */
+  private setAgentWait(
+    stage: WaitStage,
+    label: string,
+    options: { current?: number; total?: number; detail?: string; fresh?: boolean } = {},
+  ): void {
+    const progress = advanceWaitProgress(options.fresh ? null : this.agentStatus.progress, {
+      stage,
+      label,
+      ...(options.current !== undefined ? { current: options.current } : {}),
+      ...(options.total !== undefined ? { total: options.total } : {}),
+      ...(options.detail ? { detail: options.detail } : {}),
+      cancellable: true,
+    });
+    this.agentStatus = { ...this.agentStatus, message: label, progress };
+    if (this.stream) this.stream = { ...this.stream, progress };
+  }
+
+  private setScanWait(
+    stage: WaitStage,
+    label: string,
+    options: { current?: number; total?: number; detail?: string; fresh?: boolean } = {},
+  ): void {
+    const progress = advanceWaitProgress(options.fresh ? null : this.scanStatus.progress, {
+      stage,
+      label,
+      ...(options.current !== undefined ? { current: options.current } : {}),
+      ...(options.total !== undefined ? { total: options.total } : {}),
+      ...(options.detail ? { detail: options.detail } : {}),
+      cancellable: true,
+    });
+    this.scanStatus = { ...this.scanStatus, phase: "scanning", message: label, progress };
   }
 
   private startStream(label: string, versionId?: string): void {
@@ -888,6 +1390,7 @@ export class ProjectSession {
       activity: [],
       createdAt: nowIso(),
       ...(versionId ? { versionId } : {}),
+      progress: this.agentStatus.progress ?? null,
     };
     this.emitStream();
   }
@@ -895,7 +1398,12 @@ export class ProjectSession {
   /** Replace the transient stream text. Provider deltas are accumulated by callers. */
   private updateStream(
     content: string,
-    options: { label?: string; phase?: ChatStream["phase"]; reasoning?: string } = {},
+    options: {
+      label?: string;
+      phase?: ChatStream["phase"];
+      reasoning?: string;
+      workerSections?: WorkerStreamSection[];
+    } = {},
   ): void {
     if (!this.stream) return;
     this.stream = {
@@ -911,6 +1419,8 @@ export class ProjectSession {
         : {}),
       label: options.label ?? this.stream.label,
       phase: options.phase ?? this.stream.phase,
+      ...(options.workerSections ? { workerSections: options.workerSections } : {}),
+      progress: this.agentStatus.progress ?? this.stream.progress ?? null,
     };
     this.scheduleStreamEmit();
   }
@@ -941,7 +1451,7 @@ export class ProjectSession {
   }
 
   private emitStream(): void {
-    this.deps.emit({ type: "stream", stream: this.stream });
+    this.emitEvent({ type: "stream", stream: this.stream });
   }
 
   private finishStream(): void {
@@ -957,8 +1467,15 @@ export class ProjectSession {
   private proposalStatus(): ProposalView["status"] {
     const proposal = this.proposal;
     if (!proposal) return "approved";
-    if (proposal.status === "in_review" && hashSnapshot(this.snapshot) !== proposal.baseHash) {
-      proposal.status = "stale";
+    if (proposal.status === "in_review") {
+      if (hashSnapshot(this.snapshot) !== proposal.baseHash) {
+        this.markProposalStale("architecture");
+      } else {
+        // Hand edits to in-scope code during review stale the proposal too:
+        // approving would otherwise silently implement against new code.
+        const drifted = this.proposalCodeDrift();
+        if (drifted.length > 0) this.markProposalStale("code", drifted);
+      }
     }
     return proposal.status;
   }
@@ -977,12 +1494,36 @@ export class ProjectSession {
       diffHash: this.proposal.diffHash,
       diff: this.proposal.diff,
       risks: this.proposal.risks,
+      warnings: this.proposal.warnings ?? [],
       reusePlan: this.proposal.reusePlan,
       createdAt: this.proposal.createdAt,
       status: this.proposalStatus(),
       architectureOnly: Boolean(
         this.proposal.architectureOnly || this.proposal.intent.mode === "architecture",
       ),
+      ...(this.proposal.revisionDiff ? { revisionDiff: this.proposal.revisionDiff } : {}),
+      ...(this.proposal.staleReason ? { staleReason: this.proposal.staleReason } : {}),
+      ...(this.proposal.driftedPaths?.length ? { driftedPaths: this.proposal.driftedPaths } : {}),
+      // Exact authorization, from the same scope function implementation
+      // enforces (task files + ops + touches + node intents + test
+      // companions) — the review whitelist must match what approval grants.
+      authorizedPaths: [
+        ...implementationScopePaths(
+          this.proposal.intent,
+          this.proposal.ops,
+          this.proposal.touches,
+          this.proposal.targetSnapshot,
+          this.proposal.baseSnapshot,
+        ),
+      ].sort(),
+      // One ordinal source for every surface: the proposal's base snapshot.
+      ordinal:
+        Math.max(
+          0,
+          ...Object.values(this.proposal.baseSnapshot.versions).map(
+            (version) => version.ordinal ?? 0,
+          ),
+        ) + 1,
     };
   }
 
@@ -1015,17 +1556,19 @@ export class ProjectSession {
   }
 
   private async refreshFacts(signal?: AbortSignal): Promise<ScanResult> {
-    this.scanStatus = {
-      ...this.scanStatus,
-      phase: "scanning",
-      message: this.t("scan.scanning"),
-    };
+    this.setScanWait("scan-files", this.t("wait.scanFiles"), { fresh: !this.scanStatus.progress });
     this.emitState();
     const listing = listSourceFiles(this.root, this.config, { signal });
+    this.setScanWait("scan-files", this.t("wait.scanFiles"), {
+      current: listing.files.length,
+      total: listing.files.length,
+    });
     const specs = this.marketplace.specs();
     this.lsp = detectLanguageServers(listing.files, specs);
     let lspFacts: LspFacts | null = null;
     if (!signal?.aborted && this.lsp.some((status) => status.status === "available")) {
+      this.setScanWait("scan-lsp", this.t("wait.scanLsp"));
+      this.emitState();
       try {
         lspFacts = await collectLspFacts(this.root, listing.files, this.lsp, {
           signal,
@@ -1069,6 +1612,11 @@ export class ProjectSession {
       if (list) list.push(fact);
       else lspByPath.set(symbol.path, [fact]);
     }
+    this.setScanWait("scan-files", this.t("wait.scanFiles"), {
+      current: listing.files.length,
+      total: listing.files.length,
+    });
+    this.emitState();
     const scan = scanProject(this.root, this.config, {
       signal,
       lspFacts: lspByPath,
@@ -1165,6 +1713,15 @@ export class ProjectSession {
     const diff = diffSnapshots(base, target);
     this.applyTouchColors(diff, touches, target);
     const risks = riskHints(base, target, diff);
+    // Code baseline for drift detection at approval/restore time. Graph-only
+    // (architecture-mode) proposals never implement, so they skip the hashing.
+    const codeBaseline =
+      intent.mode === "architecture"
+        ? undefined
+        : captureCodeBaseline(
+            this.root,
+            implementationScopePaths(intent, ops, touches, target, base),
+          );
     return {
       id: intent.versionId,
       intent,
@@ -1180,6 +1737,7 @@ export class ProjectSession {
       reusePlan,
       createdAt: nowIso(),
       status: "in_review",
+      ...(codeBaseline ? { codeBaseline } : {}),
     };
   }
 
@@ -1336,29 +1894,42 @@ export class ProjectSession {
     provider: ProviderConfig,
     policy: CompactionPolicy,
     mode: "auto" | "trim" | "llm" = "auto",
+    signal?: AbortSignal,
   ): Promise<void> {
     const compactable: CompactableMessage[] = this.messages
       .filter((message) => message.kind === "text" || message.kind === "proposal")
-      .map((message) => ({ role: message.role, content: message.content }));
+      .map((message) => ({ id: message.id, role: message.role, content: message.content }));
     const { older, recent } = splitForCompaction(compactable, policy.keepTurns);
     if (older.length === 0) return;
-    const before = estimateMessagesTokens(compactable);
+    const previousSummary = this.conversationSummary;
+    const before = estimateMessagesTokens(compactable) + estimateTokens(previousSummary);
     const afterTokens = estimateMessagesTokens(recent);
     // Local trim is deterministic and needs no model; escalate to an LLM
     // handoff summary only when trimming alone cannot fit the local budget.
     const localBudget = compactionThreshold(policy);
-    const strategy = chooseCompaction(older, mode, localBudget);
+    const strategy = chooseCompaction(older, mode, localBudget, previousSummary);
     if (strategy === "none") return;
+    if (signal?.aborted) throw abortError();
     let summary = "";
     if (strategy === "trim") {
-      summary = clipSummary(trimConversation(older));
+      // Merge, never overwrite: the previous summary holds the earliest
+      // decisions and must survive a second compaction.
+      summary = mergeSummaries(previousSummary, trimConversation(older));
     } else {
       try {
-        summary = clipSummary(await summarizeConversation(provider, older, {}));
+        // The previous summary is summarizer input, so the LLM folds the
+        // earliest decisions into the new summary instead of replacing them.
+        // The operation signal makes the (up to 90s) summary cancellable.
+        summary = clipSummary(
+          await summarizeConversation(provider, older, { signal, previousSummary }),
+        );
       } catch (error) {
+        // A user Stop during compaction deletes nothing and writes nothing:
+        // the caller settles the turn as cancelled with history intact.
+        if (signal?.aborted) throw abortError();
         // An LLM that refuses to compact must not deadlock the turn: fall
         // back to local trim so the conversation always gets smaller.
-        summary = clipSummary(trimConversation(older));
+        summary = mergeSummaries(previousSummary, trimConversation(older));
         logLlm({
           event: "error",
           phase: "compact",
@@ -1368,20 +1939,24 @@ export class ProjectSession {
         });
       }
     }
+    // Last abort check before any mutation: cancelling compaction must not
+    // delete messages or write a half-applied summary.
+    if (signal?.aborted) throw abortError();
     this.conversationSummary = summary;
     this.compactionCount += 1;
-    const olderIds = new Set(older.map((message) => message.content));
-    this.messages = this.messages.filter((message) => {
-      if (!(message.kind === "text" || message.kind === "proposal")) return true;
-      return !olderIds.has(message.content);
-    });
+    // Delete by message id, never by content: a recent "继续" must not be
+    // removed just because an older compacted turn said the same thing.
+    const olderIds = new Set(older.map((message) => message.id).filter(Boolean));
+    this.messages = this.messages.filter((message) => !olderIds.has(message.id));
+    // Summary + remaining messages persist together (persistChat), so a
+    // restart keeps both instead of losing the summary with the history.
     this.persistChat();
     this.addMessage(
       "system",
       "text",
       this.t("session.compacted", {
         before,
-        after: afterTokens,
+        after: afterTokens + estimateTokens(summary),
         turns: older.length,
       }),
     );
@@ -1397,110 +1972,241 @@ export class ProjectSession {
   }
 
   async sendMessage(text: string, images: readonly string[] = []): Promise<AppState> {
-    const request = text.trim();
+    return this.sendMessageInternal(text, images, {});
+  }
+
+  /**
+   * One planning turn. `replanOf` covers both increment paths — the
+   * stale-proposal re-plan and the review "request changes" revision
+   * (mid-change 13): the pending proposal stays in place (and persisted)
+   * until a fresh proposal actually replaces it, and the original plan
+   * structure rides into the planner prompt via extraHistory instead of
+   * being regenerated blind. Failure, Stop, or a chat-only degradation
+   * therefore keeps the original proposal reviewable.
+   */
+  private async sendMessageInternal(
+    text: string,
+    images: readonly string[],
+    options: {
+      displayText?: string;
+      extraHistory?: string;
+      replanOf?: InternalProposal;
+      replanNote?: string;
+      replanKind?: "stale" | "changes";
+    },
+  ): Promise<AppState> {
+    const trimmed = text.trim();
+    // Pure-image turns are real turns: the planner gets an explicit
+    // image-only request instead of the old silent `if (!request) return`
+    // that swallowed the attachments with no error.
+    const request = trimmed || (images.length ? this.t("chat.imageOnlyTurn") : "");
     if (!request) return this.getState();
     if (!this.scanStatus.firstScanComplete) {
       throw new Error(this.t("error.firstScanRequired"));
     }
-    if (this.proposal?.status === "in_review") {
+    // A pending proposal (in review OR stale) blocks a fresh turn: sending
+    // must not silently overwrite a proposal awaiting a decision. The
+    // re-plan/revision path is the one exception, for its own proposal.
+    if (this.hasPendingProposal() && this.proposal !== options.replanOf) {
       throw new Error(this.t("error.approveOrRejectFirst"));
     }
-    if (
-      this.agentStatus.phase === "planning" ||
-      this.agentStatus.phase === "implementing" ||
-      this.agentStatus.phase === "verifying"
-    ) {
-      throw new Error(this.t("error.agentWorking"));
-    }
-    const provider = this.deps.settings.providerConfig();
-    if (!isProviderConfigured(provider)) {
-      throw new Error(this.t("error.providerRequired"));
-    }
-    // Codex-style context management: estimate the conversation size and
-    // compact older turns into a handoff summary before they overflow the
-    // model's window. The summary survives in memory and in the chat cache.
-    const policy: CompactionPolicy = {
-      contextWindow: provider.contextWindow,
-      ratio: provider.compactionRatio,
-      keepTurns: 8,
-    };
-    const compactable: CompactableMessage[] = this.messages
-      .filter((message) => message.kind === "text" || message.kind === "proposal")
-      .map((message) => ({ role: message.role, content: message.content }));
-    if (shouldCompact(compactable, policy)) {
-      await this.compactConversation(
-        provider as ProviderConfig,
-        policy,
-        provider.compactionMode ?? "auto",
-      );
-    }
-    const history = [
-      ...(this.conversationSummary
-        ? [{ role: "user" as const, content: summaryPrompt(this.conversationSummary) }]
-        : []),
-      ...this.messages
-        .slice(-12)
-        .filter((message) => message.kind === "text" || message.kind === "proposal")
-        .map((message) => ({
-          role: message.role === "user" ? ("user" as const) : ("assistant" as const),
-          content: message.content.slice(0, 6000),
-        })),
-    ];
-    this.addMessage("user", "text", request, images.length ? { images: [...images] } : {});
-    this.lastUserImages = this.imagesToDataUrls(images);
-    this.agentStatus = { phase: "planning", message: this.t("session.planning") };
-    this.deps.emit({ type: "agent", status: this.agentStatus, state: this.getState() });
-    this.abortController = new AbortController();
-    const signal = this.abortController.signal;
+    // Mutual exclusion: a scan/implementation/etc. already owning the
+    // session refuses this turn instead of having its controller/proposal
+    // overwritten. Acquired before any await (compaction included) so two
+    // concurrent entries cannot both pass the check.
+    const operation = this.acquireOperation("planning");
     try {
-      await this.ensureScan(signal);
-      const reusePlan = this.rag.plan(request);
-      let plan: PlanDraft;
-      this.startStream(this.t("chat.streamPlanning"));
-      let raw = "";
-      let reasoning = "";
+      const provider = this.deps.settings.providerConfig();
+      if (!isProviderConfigured(provider)) {
+        throw new Error(this.t("error.providerRequired"));
+      }
+      const signal = operation.signal;
+      // Images land in files; the message keeps only refs. Rejections
+      // (count/size/type) are reported, never silently dropped.
+      const prepared = prepareChatImages(images, {
+        root: this.root,
+        cacheDir: cachePath(this.root),
+      });
+      if (!trimmed && images.length > 0 && prepared.refs.length === 0) {
+        throw new Error(this.t("session.imageRejected", { details: prepared.rejected.join("; ") }));
+      }
+      // The user's message goes on screen FIRST. Compaction (an LLM summary
+      // can take up to 90s) runs after, inside the planning operation, so
+      // the interface never looks unresponsive and Stop cancels it.
+      const userMessage = this.addMessage(
+        "user",
+        "text",
+        options.displayText ?? trimmed,
+        prepared.refs.length ? { images: prepared.refs } : {},
+      );
+      if (prepared.rejected.length > 0) {
+        this.addMessage(
+          "system",
+          "text",
+          this.t("session.imageRejected", { details: prepared.rejected.join("; ") }),
+        );
+      }
+      this.lastUserImages = prepared.dataUrls;
+      this.agentStatus = { phase: "planning", message: this.t("session.planning") };
+      this.setAgentWait("planning", this.t("wait.planning"), { fresh: true });
+      this.emitEvent({ type: "agent", status: this.agentStatus, state: this.getState() });
+      // Codex-style context management: estimate the conversation size and
+      // compact older turns into a handoff summary before they overflow the
+      // model's window. The summary persists with the chat cache.
+      const policy: CompactionPolicy = {
+        contextWindow: provider.contextWindow,
+        ratio: provider.compactionRatio,
+        keepTurns: 8,
+      };
+      const compactable: CompactableMessage[] = this.messages
+        .filter((message) => message.kind === "text" || message.kind === "proposal")
+        .map((message) => ({ id: message.id, role: message.role, content: message.content }));
+      const conversationTokens =
+        estimateMessagesTokens(compactable) + estimateTokens(this.conversationSummary);
+      if (shouldCompact(compactable, policy) || conversationTokens > compactionThreshold(policy)) {
+        this.agentStatus = { phase: "planning", message: this.t("session.compacting") };
+        this.setAgentWait("compacting", this.t("wait.compacting"));
+        this.emitState();
+        try {
+          await this.compactConversation(
+            provider as ProviderConfig,
+            policy,
+            provider.compactionMode ?? "auto",
+            signal,
+          );
+        } catch (error) {
+          if (signal.aborted) {
+            // Stop during compaction: nothing was deleted, no proposal is
+            // fabricated, and the user's message stays on screen.
+            this.addMessage("assistant", "text", this.t("session.compactionCancelled"));
+            this.agentStatus = this.emptyAgentStatus();
+            this.emitState();
+            return this.getState();
+          }
+          throw error;
+        }
+        this.agentStatus = { phase: "planning", message: this.t("session.planning") };
+        this.setAgentWait("planning", this.t("wait.planning"));
+        this.emitState();
+      }
+      // History by token budget (not last-12-then-filter, no silent 6000-char
+      // cuts): summary first, truncation announced in-band when it happens.
+      // The current request is excluded; the planner receives it separately.
+      const selected = selectHistoryWithinBudget(
+        this.messages
+          .filter(
+            (message) =>
+              message.id !== userMessage.id &&
+              (message.kind === "text" || message.kind === "proposal"),
+          )
+          .map((message) => ({ role: message.role, content: message.content })),
+        compactionThreshold(policy),
+        { summary: summaryPrompt(this.conversationSummary) },
+      );
+      // A rejection reason (with the rejected plan structure) rides into
+      // the next ordinary planning turn, so re-describing the request
+      // cannot regenerate the rejected plan verbatim. Revision/re-plan
+      // turns already carry their own plan context and skip it.
+      const extraContext = [
+        options.extraHistory ?? "",
+        options.replanOf ? "" : this.pendingPlanFeedback,
+        // @file mentions carry the file's content, not just its path text.
+        mentionContext(request, this.root).block,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      const history = [
+        ...selected.history,
+        ...(extraContext ? [{ role: "user" as const, content: extraContext }] : []),
+      ];
+      let failureDraft = "";
       try {
-        plan = await planWithProvider(provider as ProviderConfig, request, {
-          snapshot: this.snapshot,
-          skills: this.skills.promptFor(request),
-          rules: this.agentRules(),
-          reuseSummary:
-            reusePlan.summary +
-            "\n" +
-            reusePlan.candidates
-              .slice(0, 5)
-              .map((candidate) => `- ${candidate.path}: ${candidate.reason}`)
-              .join("\n"),
-          history,
-          images: this.imagesToDataUrls(images),
-          signal,
-          onUsage: (usage) => this.recordUsage("plan", provider.model, usage),
-          onReasoning: (delta) => {
-            if (signal.aborted) return;
-            reasoning += delta;
-            this.updateStream(raw, {
-              reasoning,
-              ...(raw ? {} : { phase: "thinking" as const }),
-            });
-          },
-          onDelta: (delta) => {
-            if (signal.aborted) return;
-            raw += delta;
-            const preview = streamingPreview(raw, ["message", "goal"]);
-            if (preview) {
-              this.updateStream(preview, {
+        await this.ensureScan(signal);
+        const reusePlan = this.rag.plan(request);
+        let plan: PlanDraft;
+        this.startStream(this.t("chat.streamPlanning"));
+        let raw = "";
+        let reasoning = "";
+        try {
+          plan = await planWithProvider(provider as ProviderConfig, request, {
+            snapshot: this.snapshot,
+            skills: this.skills.promptFor(request),
+            rules: this.agentRules(),
+            reuseSummary:
+              reusePlan.summary +
+              "\n" +
+              reusePlan.candidates
+                .slice(0, 5)
+                .map((candidate) => `- ${candidate.path}: ${candidate.reason}`)
+                .join("\n"),
+            history,
+            images: prepared.dataUrls,
+            signal,
+            language: this.deps.settings.get().language,
+            onRepair: () => {
+              if (signal.aborted) return;
+              this.setAgentWait("planning-repair", this.t("wait.planningRepair"));
+              this.emitState();
+              this.emitStream();
+            },
+            onRetryWait: (wait) => {
+              if (signal.aborted) return;
+              this.agentStatus = {
+                phase: "planning",
+                message: this.retryWaitMessage(wait.waitMs),
+              };
+              this.setAgentWait("retry-wait", this.retryWaitMessage(wait.waitMs));
+              this.emitState();
+            },
+            onUsage: (usage) => this.recordUsage("plan", provider.model, usage),
+            onReasoning: (delta) => {
+              if (signal.aborted) return;
+              reasoning += delta;
+              this.updateStream(raw, {
                 reasoning,
-                label: this.t("chat.streamPlanning"),
-                phase: "responding",
+                ...(raw ? {} : { phase: "thinking" as const }),
               });
+            },
+            onDelta: (delta) => {
+              if (signal.aborted) return;
+              raw += delta;
+              const preview = streamingPreview(raw, ["message", "goal"]);
+              if (preview) {
+                this.updateStream(preview, {
+                  reasoning,
+                  label: this.t("chat.streamPlanning"),
+                  phase: "responding",
+                });
+              }
+            },
+          });
+        } catch (error) {
+          if (signal.aborted) {
+            // Cancelling a turn must not fabricate a fallback proposal. Keep the
+            // user message with the partial draft they were reading; the plan
+            // simply did not complete.
+            const draft =
+              streamingPreview(raw, ["message", "goal"]) || this.stream?.content?.trim();
+            this.finishStream();
+            if (draft) {
+              this.addMessage(
+                "assistant",
+                "text",
+                stoppedMessage(draft, this.t("session.turnStopped")),
+              );
             }
-          },
-        });
-      } catch (error) {
+            this.agentStatus = this.emptyAgentStatus();
+            this.emitState();
+            return this.getState();
+          }
+          // Failure keeps the streamed draft too, not only Stop (issue 21).
+          failureDraft =
+            streamingPreview(raw, ["message", "goal"]) || this.stream?.content?.trim() || "";
+          throw error;
+        }
         if (signal.aborted) {
-          // Cancelling a turn must not fabricate a fallback proposal. Keep the
-          // user message with the partial draft they were reading; the plan
-          // simply did not complete.
+          // The provider resolved just as the user stopped: treat it like a
+          // cancellation so no proposal is created behind their back.
           const draft = streamingPreview(raw, ["message", "goal"]) || this.stream?.content?.trim();
           this.finishStream();
           if (draft) {
@@ -1514,107 +2220,287 @@ export class ProjectSession {
           this.emitState();
           return this.getState();
         }
-        throw error;
-      }
-      if (signal.aborted) {
-        // The provider resolved just as the user stopped: treat it like a
-        // cancellation so no proposal is created behind their back.
-        const draft = streamingPreview(raw, ["message", "goal"]) || this.stream?.content?.trim();
-        this.finishStream();
-        if (draft) {
+        if (plan.kind === "chat") {
+          this.finishStream();
+          // A re-plan that degrades to chat keeps the stale proposal: the
+          // user still has the review entry and can retry or reject.
           this.addMessage(
             "assistant",
             "text",
-            stoppedMessage(draft, this.t("session.turnStopped")),
+            options.replanOf
+              ? this.t(
+                  options.replanKind === "changes"
+                    ? "session.revisionFailed"
+                    : "session.replanFailed",
+                  { message: plan.assistantMessage },
+                )
+              : plan.assistantMessage,
+          );
+          this.agentStatus = this.emptyAgentStatus();
+          this.emitState();
+          return this.getState();
+        }
+        const versionId = ulid();
+        const normalized = normalizePlan(
+          plan,
+          this.snapshot,
+          versionId,
+          this.deps.settings.get().language,
+        );
+        // A plan turn that carries no ops and no node intents is just a
+        // clarifying question: surface it as a plain chat reply so the user can
+        // keep conversing instead of being gated on an empty review.
+        if (
+          normalized.ops.length === 0 &&
+          normalized.nodeIntents.length === 0 &&
+          plan.assistantMessage.trim()
+        ) {
+          this.finishStream();
+          // Say plainly that no reviewable plan was produced (and why), so the
+          // instruction does not silently degrade into a chat reply.
+          const downgradeNotes = normalized.warnings.filter(
+            (warning) => !plan.assistantMessage.includes(warning),
+          );
+          this.addMessage(
+            "assistant",
+            "text",
+            `${options.replanOf ? `${this.t(options.replanKind === "changes" ? "session.revisionFailed" : "session.replanFailed", { message: "" })}\n\n` : ""}${plan.assistantMessage}\n\n${this.t("session.noPlanDowngrade")}${
+              downgradeNotes.length ? `\n${downgradeNotes.join("\n")}` : ""
+            }`,
+          );
+          this.agentStatus = this.emptyAgentStatus();
+          this.emitState();
+          return this.getState();
+        }
+        if (options.replanOf && this.proposal === options.replanOf) {
+          // The fresh plan exists; only now retire the previous proposal
+          // in the WAL (rejected/superseded) BEFORE basing the new one on
+          // the refreshed snapshot, so its baseHash is current. Until this
+          // point failure/Stop/chat-degradation kept it reviewable, and
+          // history never accumulates a rejected version for a revision
+          // that did not land.
+          const previous = options.replanOf;
+          const supersededNote =
+            options.replanKind === "changes"
+              ? `${this.t("session.revisionSupersededNote")} ${options.replanNote?.trim() ?? ""}`.trim()
+              : options.replanNote?.trim()
+                ? `${this.t("session.replanSupersededNote")} ${options.replanNote.trim()}`
+                : this.t("session.replanSupersededNote");
+          this.appendBundle(previous, "rejected", supersededNote);
+          previous.status = "rejected";
+          if (options.replanKind === "changes") {
+            // Make the replacement legible in chat, not just in the WAL.
+            this.addMessage(
+              "assistant",
+              "text",
+              this.t("session.revisionSupersededChat", { title: previous.intent.title }),
+              { proposalId: previous.id },
+            );
+          }
+        }
+        const intent = this.makeIntent(plan, versionId, normalized.nodeIntents);
+        const touches = this.touchesForIntent(normalized.nodeIntents, normalized.ops, intent);
+        const proposal = this.makeProposal(intent, normalized.ops, touches, reusePlan);
+        proposal.warnings = normalized.warnings;
+        if (options.replanOf) {
+          const previous = options.replanOf;
+          proposal.revisionDiff = diffProposalRevision(
+            {
+              intent: previous.intent,
+              ops: previous.ops,
+              authorizedPaths: implementationScopePaths(
+                previous.intent,
+                previous.ops,
+                previous.touches,
+                previous.targetSnapshot,
+                previous.baseSnapshot,
+              ),
+            },
+            {
+              intent: proposal.intent,
+              ops: proposal.ops,
+              authorizedPaths: implementationScopePaths(
+                proposal.intent,
+                proposal.ops,
+                proposal.touches,
+                proposal.targetSnapshot,
+                proposal.baseSnapshot,
+              ),
+            },
+            options.replanNote ?? "",
           );
         }
-        this.agentStatus = this.emptyAgentStatus();
-        this.emitState();
-        return this.getState();
-      }
-      if (plan.kind === "chat") {
+        proposal.originalRequest = options.replanOf?.originalRequest ?? request;
+        this.setProposal(proposal);
+        // A fresh proposal consumed (or superseded) any rejection feedback
+        // awaiting injection; the proposal message below persists the clear.
+        this.pendingPlanFeedback = "";
         this.finishStream();
-        this.addMessage("assistant", "text", plan.assistantMessage);
+        const notes = [...normalized.warnings];
+        const reuseText =
+          reusePlan.candidates.length > 0
+            ? this.t("session.reuseFound", {
+                paths: reusePlan.candidates
+                  .slice(0, 3)
+                  .map((candidate) => candidate.path)
+                  .join(", "),
+              })
+            : this.t("session.reuseNoMatch");
+        this.addMessage(
+          "assistant",
+          "proposal",
+          `${plan.assistantMessage}\n\n${reuseText}${notes.length ? `\n\n${this.t("session.notes", { notes: notes.join(" ") })}` : ""}`,
+          { proposalId: proposal.id },
+        );
         this.agentStatus = this.emptyAgentStatus();
         this.emitState();
         return this.getState();
-      }
-      const versionId = ulid();
-      const normalized = normalizePlan(plan, this.snapshot, versionId);
-      // A plan turn that carries no ops and no node intents is just a
-      // clarifying question: surface it as a plain chat reply so the user can
-      // keep conversing instead of being gated on an empty review.
-      if (
-        normalized.ops.length === 0 &&
-        normalized.nodeIntents.length === 0 &&
-        plan.assistantMessage.trim()
-      ) {
-        this.finishStream();
-        this.addMessage("assistant", "text", plan.assistantMessage);
-        this.agentStatus = this.emptyAgentStatus();
-        this.emitState();
-        return this.getState();
-      }
-      const intent = this.makeIntent(plan, versionId, normalized.nodeIntents);
-      const touches = this.touchesForIntent(normalized.nodeIntents, normalized.ops, intent);
-      const proposal = this.makeProposal(intent, normalized.ops, touches, reusePlan);
-      this.proposal = proposal;
-      this.finishStream();
-      const notes = [...normalized.warnings];
-      const reuseText =
-        reusePlan.candidates.length > 0
-          ? this.t("session.reuseFound", {
-              paths: reusePlan.candidates
-                .slice(0, 3)
-                .map((candidate) => candidate.path)
-                .join(", "),
-            })
-          : this.t("session.reuseNoMatch");
-      this.addMessage(
-        "assistant",
-        "proposal",
-        `${plan.assistantMessage}\n\n${reuseText}${notes.length ? `\n\n${this.t("session.notes", { notes: notes.join(" ") })}` : ""}`,
-        { proposalId: proposal.id },
-      );
-      this.agentStatus = this.emptyAgentStatus();
-      this.emitState();
-      return this.getState();
-    } catch (error) {
-      if (signal.aborted) {
-        // Cancelled before the plan call finished (e.g. during the pre-scan):
-        // stop quietly instead of reporting a provider failure.
-        this.agentStatus = this.emptyAgentStatus();
-        this.emitState();
-        return this.getState();
-      }
-      const message = this.errorMessage(error);
-      this.agentStatus = {
-        phase: "error",
-        message,
-      };
-      this.addMessage(
-        "assistant",
-        "error",
-        this.t("session.proposalFailed", {
+      } catch (error) {
+        if (signal.aborted) {
+          // Cancelled before the plan call finished (e.g. during the pre-scan):
+          // stop quietly instead of reporting a provider failure.
+          this.agentStatus = this.emptyAgentStatus();
+          this.emitState();
+          return this.getState();
+        }
+        const message = this.errorMessage(error);
+        const draft = failureDraft || this.stream?.content?.trim() || "";
+        this.agentStatus = {
+          phase: "error",
           message,
-        }),
-        {
-          details: error instanceof ProviderError ? error.details : undefined,
-        },
-      );
-      this.emitState();
-      return this.getState();
+        };
+        this.addMessage(
+          "assistant",
+          "error",
+          draft
+            ? `${draft}\n\n${this.t("session.proposalFailed", { message })}`
+            : this.t("session.proposalFailed", {
+                message,
+              }),
+          {
+            details: error instanceof ProviderError ? error.details : undefined,
+          },
+        );
+        this.emitState();
+        return this.getState();
+      } finally {
+        this.finishStream();
+      }
     } finally {
-      this.finishStream();
-      this.abortController = null;
+      operation.release();
     }
   }
 
-  async scan(options: { amendmentOf?: string } = {}): Promise<AppState> {
-    if (this.proposal?.status === "in_review") {
-      throw new Error(this.t("error.rescanBlocked"));
+  /**
+   * One-click exit from stale: re-plan with the original plan structure in
+   * the planner prompt, against the current architecture/code. The stale
+   * proposal is retired (WAL rejected/superseded) only once a fresh
+   * proposal exists; failure or Stop keeps it for review. Architecture-only
+   * stale proposals re-plan by rescanning, which is their source of truth.
+   */
+  async replanStaleProposal(id: string, note = ""): Promise<AppState> {
+    this.assertOperationIdle("planning");
+    const proposal = this.proposal;
+    if (!proposal || proposal.id !== id) throw new Error(this.t("error.noMatchingProposal"));
+    // Refresh staleness first: a proposal that drifted since the last emit
+    // (code hand-edited, architecture moved) is re-plannable in one click.
+    this.proposalStatus();
+    if (proposal.status !== "stale") throw new Error(this.t("error.proposalNotStale"));
+    if (proposal.architectureOnly || proposal.intent.mode === "architecture") {
+      this.appendBundle(proposal, "rejected", this.t("session.replanSupersededNote"));
+      proposal.status = "rejected";
+      this.setProposal(null);
+      return this.scan();
     }
+    const drifted =
+      proposal.staleReason === "code"
+        ? this.proposalCodeDrift(true)
+        : (proposal.driftedPaths ?? []);
+    const context = buildReplanContext({
+      intent: proposal.intent,
+      ops: proposal.ops,
+      touches: proposal.touches,
+      warnings: proposal.warnings,
+      staleReason: proposal.staleReason,
+      driftedPaths: drifted,
+      note,
+      originalRequest: proposal.originalRequest,
+    });
+    return this.sendMessageInternal(proposal.originalRequest ?? proposal.intent.goal, [], {
+      displayText: this.t("session.replanDisplay", { title: proposal.intent.title }),
+      extraHistory: context,
+      replanOf: proposal,
+      replanNote: note,
+      replanKind: "stale",
+    });
+  }
+
+  /**
+   * Review "request changes" channel (mid-change 13): the user feeds back
+   * on a proposal that is mostly right ("don't touch this file", "make the
+   * test an integration test") and the planner revises incrementally from
+   * the original plan structure + feedback, instead of reject → re-describe
+   * → regenerate from zero. The original proposal stays pending (and
+   * persisted) until a revised proposal actually exists; only then is it
+   * retired in the WAL as rejected/superseded. Failure, Stop, or a
+   * chat-only degradation keeps the original reviewable — same semantics
+   * as the stale re-plan. A stale proposal may also be revised this way
+   * (the stale reason rides along); architecture-only proposals have no
+   * planner plan to revise and are refused.
+   */
+  async requestProposalChanges(id: string, feedback = ""): Promise<AppState> {
+    // Mutual exclusion first: while an implementation (or any operation)
+    // runs, requesting changes is refused without touching its state.
+    this.assertOperationIdle("planning");
+    const proposal = this.proposal;
+    if (!proposal || proposal.id !== id) throw new Error(this.t("error.noMatchingProposal"));
+    // Refresh staleness so a drifted proposal revises against the moved
+    // base (with the stale reason in context) instead of the old one.
+    this.proposalStatus();
+    if (proposal.status !== "in_review" && proposal.status !== "stale") {
+      throw new Error(this.t("error.proposalNotRevisable"));
+    }
+    const requested = feedback.trim();
+    if (!requested) throw new Error(this.t("error.revisionFeedbackRequired"));
+    if (proposal.architectureOnly || proposal.intent.mode === "architecture") {
+      throw new Error(this.t("error.revisionArchitectureOnly"));
+    }
+    const drifted =
+      proposal.staleReason === "code"
+        ? this.proposalCodeDrift(true)
+        : (proposal.driftedPaths ?? []);
+    const context = buildRevisionContext({
+      intent: proposal.intent,
+      ops: proposal.ops,
+      touches: proposal.touches,
+      warnings: proposal.warnings,
+      staleReason: proposal.status === "stale" ? proposal.staleReason : undefined,
+      driftedPaths: drifted,
+      feedback: requested,
+      originalRequest: proposal.originalRequest,
+    });
+    return this.sendMessageInternal(proposal.originalRequest ?? proposal.intent.goal, [], {
+      displayText: this.t("session.revisionDisplay", {
+        title: proposal.intent.title,
+        feedback: requested,
+      }),
+      extraHistory: context,
+      replanOf: proposal,
+      replanNote: requested,
+      replanKind: "changes",
+    });
+  }
+
+  async scan(options: { amendmentOf?: string; within?: OperationHandle } = {}): Promise<AppState> {
+    // A stale proposal blocks rescanning too: scan must not silently
+    // overwrite it. Re-plan or reject it first.
+    this.assertNoPendingProposal("error.rescanBlocked");
     const amendment = options.amendmentOf ? this.requireAmendmentTarget(options.amendmentOf) : null;
+    // Refuse while another operation runs: a scan must not steal the stop
+    // button, null the running implementation's controller on exit, or
+    // overwrite this.proposal under the workers. `within` is only for
+    // internal follow-ups (undo's rescan) sharing the owner's operation.
+    const operation = this.acquireOperation("scan", options.within);
     this.scanStatus = {
       ...this.scanStatus,
       phase: "scanning",
@@ -1622,10 +2508,10 @@ export class ProjectSession {
     };
     this.pendingSemanticUnrefined = null;
     this.emitState();
-    this.abortController = new AbortController();
     try {
-      let scan = await this.refreshFacts(this.abortController.signal);
+      let scan = await this.refreshFacts(operation.signal);
       let semanticSummary = "";
+      let semanticWarnings: string[] = [];
       const settings = this.deps.settings.get();
       const provider = this.deps.settings.providerConfig();
       const initialImport = !Object.values(this.snapshot.nodes).some((node) => node.level === "L1");
@@ -1640,8 +2526,14 @@ export class ProjectSession {
         // The architecture design is a single agent pass: the model is given
         // the whole structural/LSP picture plus read tools, assembles the
         // design, and submits it. No per-node back-and-forth.
-        const design = await this.runArchitectureDesign(scan, provider as ProviderConfig, settings);
+        const design = await this.runArchitectureDesign(
+          scan,
+          provider as ProviderConfig,
+          settings,
+          operation.signal,
+        );
         scan = design.scan;
+        semanticWarnings = design.warnings;
         // The LLM design commits incrementally (L0, then each L1 module) via
         // onCommit, so even a not-yet-complete design has persisted its
         // finished layers to a checkpoint. "Unrefined" now means the design has
@@ -1677,7 +2569,8 @@ export class ProjectSession {
         };
         this.emitState();
         if (!initialImport && hasUnrefined) {
-          // Tell the user the design failed so they can retry.
+          // Tell the user the design is partial, why (warnings are kept,
+          // not discarded), and give the retry entry right here.
           this.addMessage(
             "assistant",
             "scan",
@@ -1685,6 +2578,16 @@ export class ProjectSession {
               files: scan.files.length,
               modules: this.pendingSemanticUnrefined!.modules.length,
             }),
+            {
+              action: "retry-scan",
+              ...(semanticWarnings.length
+                ? {
+                    details: this.t("session.semanticWarnings", {
+                      warnings: semanticWarnings.join("\n"),
+                    }),
+                  }
+                : {}),
+            },
           );
         }
       } else if (semanticOn && !initialImport) {
@@ -1741,9 +2644,18 @@ export class ProjectSession {
             this.t("session.firstScanFailed", {
               files: this.pendingSemanticUnrefined.files.length,
               modules: this.pendingSemanticUnrefined.modules.length,
-              reason: this.semanticFailureReason(scan.warnings),
+              reason: this.semanticFailureReason(semanticWarnings),
             }),
-            { action: "retry-scan" },
+            {
+              action: "retry-scan",
+              ...(semanticWarnings.length
+                ? {
+                    details: this.t("session.semanticWarnings", {
+                      warnings: semanticWarnings.join("\n"),
+                    }),
+                  }
+                : {}),
+            },
           );
           return this.getState();
         }
@@ -1776,7 +2688,7 @@ export class ProjectSession {
         proposal.architectureOnly = true;
         this.appendBundle(proposal, "approved", "");
         proposal.status = "approved";
-        this.proposal = null;
+        this.setProposal(null);
         this.pendingSemanticUnrefined = null;
         void this.rag.update(this.root, scan, this.snapshot).catch(() => {});
         this.scanStatus = {
@@ -1875,7 +2787,7 @@ export class ProjectSession {
       };
       const proposal = this.makeProposal(intent, importResult.ops, [], null);
       if (!amendment) proposal.architectureOnly = true;
-      this.proposal = proposal;
+      this.setProposal(proposal);
       const summary = `${this.scanStatusSummary(scan)}${
         semanticSummary ? ` ${semanticSummary}` : ""
       }`;
@@ -1902,6 +2814,18 @@ export class ProjectSession {
       this.emitState();
       return this.getState();
     } catch (error) {
+      if (operation.signal.aborted) {
+        // User pressed Stop: not a scan failure, and no error row. The
+        // running operation (this scan) is the one that was cancelled —
+        // nothing else was touched.
+        this.scanStatus = {
+          ...this.scanStatus,
+          phase: "ready",
+          message: this.t("session.cancellationRequested"),
+        };
+        this.emitState();
+        return this.getState();
+      }
       this.scanStatus = {
         ...this.scanStatus,
         phase: "failed",
@@ -1913,11 +2837,12 @@ export class ProjectSession {
         this.t("session.scanFailed", {
           message: error instanceof Error ? error.message : String(error),
         }),
+        this.scanStatus.firstScanComplete ? {} : { action: "retry-scan" as const },
       );
       this.emitState();
       return this.getState();
     } finally {
-      this.abortController = null;
+      operation.release();
     }
   }
 
@@ -1955,15 +2880,51 @@ export class ProjectSession {
     base: ScanResult,
     provider: ProviderConfig,
     settings: AppSettings,
+    signal: AbortSignal,
   ): Promise<{
     scan: ScanResult;
     summary: string;
     applied: boolean;
     complete: boolean;
+    warnings: string[];
+    failedRounds: string[];
+    truncated: boolean;
   }> {
-    const onProgress = (message: string): void => {
-      this.scanStatus = { ...this.scanStatus, phase: "scanning", message };
-      this.emitState();
+    const onProgress = (progress: {
+      stage: "l0" | "l1" | "facets" | "done";
+      current: number;
+      total: number;
+      detail?: string;
+    }): void => {
+      const label =
+        progress.stage === "l0"
+          ? this.t("wait.designL0")
+          : progress.stage === "l1"
+            ? this.t("wait.designL1", { current: progress.current, total: progress.total })
+            : progress.stage === "facets"
+              ? this.t("wait.designFacets", {
+                  current: progress.current,
+                  total: progress.total,
+                })
+              : this.t("wait.designDone", { count: progress.current });
+      this.setScanWait(
+        progress.stage === "l0"
+          ? "scan-design-l0"
+          : progress.stage === "l1"
+            ? "scan-design-l1"
+            : progress.stage === "facets"
+              ? "scan-design-facets"
+              : "working",
+        label,
+        {
+          current: progress.current,
+          total: progress.total,
+          ...(progress.detail ? { detail: progress.detail } : {}),
+        },
+      );
+      this.emitProgressState(
+        `design:${progress.stage}:${progress.current}/${progress.total}:${progress.detail ?? ""}`,
+      );
     };
     const runner = this.deps.designArchitecture ?? runArchitectureDesignAgent;
     // Resume: hand the agent whatever is already done so it skips L0/L1 that
@@ -1988,8 +2949,13 @@ export class ProjectSession {
       rules: this.agentRules(),
       temperature: settings.agent.temperature,
       maxTokens: Math.min(settings.agent.maxTokens, 16000),
-      signal: this.abortController?.signal ?? new AbortController().signal,
+      signal,
       onUsage: (usage) => this.recordUsage("semantic", provider.model, usage),
+      onRetryWait: (wait) => {
+        if (signal.aborted) return;
+        this.setScanWait("retry-wait", this.retryWaitMessage(wait.waitMs));
+        this.emitState();
+      },
       onProgress,
       existingNodes,
       onCommit: (progress) => this.commitArchitectureIncrement(progress),
@@ -2001,6 +2967,9 @@ export class ProjectSession {
       summary: result.summary,
       applied: result.applied,
       complete: result.complete,
+      warnings: result.warnings ?? [],
+      failedRounds: result.failedRounds ?? [],
+      truncated: result.truncated ?? false,
     };
   }
 
@@ -2025,77 +2994,115 @@ export class ProjectSession {
    * nothing pending, so the button can be shown and disabled cheaply.
    */
   async retrySemantic(): Promise<AppState> {
-    const pending = this.pendingSemanticUnrefined;
-    if (!pending || (pending.files.length === 0 && pending.modules.length === 0)) {
-      return this.getState();
+    // After a restart the in-memory pending set is gone, but an incomplete
+    // first scan still needs its retry entry: delegate to a full scan,
+    // which resumes from the checkpoint instead of no-oping.
+    if (
+      !this.pendingSemanticUnrefined &&
+      !this.scanStatus.firstScanComplete &&
+      !this.operations.busy
+    ) {
+      return this.scan();
     }
-    if (this.proposal?.status === "in_review") {
-      throw new Error(this.t("error.rescanBlocked"));
-    }
-    const settings = this.deps.settings.get();
-    const provider = this.deps.settings.providerConfig();
-    if (!isProviderConfigured(provider)) {
-      throw new Error(this.t("error.providerRequired"));
-    }
-    this.scanStatus = {
-      ...this.scanStatus,
-      phase: "scanning",
-      message: this.t("scan.designing"),
-    };
-    this.emitState();
-    this.abortController = new AbortController();
+    const operation = this.acquireOperation("retry-semantic");
     try {
-      // Re-scan structural facts so the retry sees the current source, then
-      // let the model re-author the architecture.
-      const isFirstScan = !this.scanStatus.firstScanComplete;
-      const base = await this.refreshFacts(this.abortController.signal);
-      const design = await this.runArchitectureDesign(base, provider as ProviderConfig, settings);
-      const scan = design.scan;
-      const hasUnrefined = !design.complete;
-      if (design.complete) clearArchProgress(cachePath(this.root));
-      this.pendingSemanticUnrefined = hasUnrefined
-        ? {
-            files: scan.files,
-            modules: scan.nodes.filter(
-              (node) => node.level === "L0" && node.kind !== "system" && node.kind !== "external",
-            ),
-          }
-        : null;
-      this.scanResult = scan;
-      void this.rag.update(this.root, scan, this.snapshot).catch(() => {});
+      const pending = this.pendingSemanticUnrefined;
+      if (!pending || (pending.files.length === 0 && pending.modules.length === 0)) {
+        return this.getState();
+      }
+      this.assertNoPendingProposal("error.rescanBlocked");
+      const settings = this.deps.settings.get();
+      const provider = this.deps.settings.providerConfig();
+      if (!isProviderConfigured(provider)) {
+        throw new Error(this.t("error.providerRequired"));
+      }
+      this.scanStatus = {
+        ...this.scanStatus,
+        phase: "scanning",
+        message: this.t("scan.designing"),
+      };
+      this.emitState();
+      try {
+        // Re-scan structural facts so the retry sees the current source, then
+        // let the model re-author the architecture.
+        const isFirstScan = !this.scanStatus.firstScanComplete;
+        const base = await this.refreshFacts(operation.signal);
+        const design = await this.runArchitectureDesign(
+          base,
+          provider as ProviderConfig,
+          settings,
+          operation.signal,
+        );
+        const scan = design.scan;
+        const hasUnrefined = !design.complete;
+        if (design.complete) clearArchProgress(cachePath(this.root));
+        this.pendingSemanticUnrefined = hasUnrefined
+          ? {
+              files: scan.files,
+              modules: scan.nodes.filter(
+                (node) => node.level === "L0" && node.kind !== "system" && node.kind !== "external",
+              ),
+            }
+          : null;
+        this.scanResult = scan;
+        void this.rag.update(this.root, scan, this.snapshot).catch(() => {});
 
-      // If this retry finished a first scan, establish the architecture
-      // directly (no reject) instead of leaving an in-review proposal.
-      if (isFirstScan && !hasUnrefined) {
-        const importResult = diffScanToOps(this.snapshot, scan);
-        const intent: Intent = {
-          id: ulid(),
-          versionId: ulid(),
-          title: this.t("session.syncTitle.import"),
-          goal: this.t("session.syncGoal.import", { files: scan.stats.files }),
-          tasks: [
-            {
-              id: ulid(),
-              title: this.t("session.syncTask.import"),
-              status: "pending",
-              dependsOn: [],
-              acceptance: [
-                this.t("session.syncAcceptance.import.1"),
-                this.t("session.syncAcceptance.import.2"),
-                this.t("session.syncAcceptance.import.3"),
-              ],
-            },
-          ],
-          nodeIntents: scanNodeIntents(scan.nodes),
-          author: this.currentActor(),
-          createdAt: nowIso(),
-          mode: "architecture",
-        };
-        const proposal = this.makeProposal(intent, importResult.ops, [], null);
-        proposal.architectureOnly = true;
-        this.appendBundle(proposal, "approved", "");
-        proposal.status = "approved";
-        this.proposal = null;
+        // If this retry finished a first scan, establish the architecture
+        // directly (no reject) instead of leaving an in-review proposal.
+        if (isFirstScan && !hasUnrefined) {
+          const importResult = diffScanToOps(this.snapshot, scan);
+          const intent: Intent = {
+            id: ulid(),
+            versionId: ulid(),
+            title: this.t("session.syncTitle.import"),
+            goal: this.t("session.syncGoal.import", { files: scan.stats.files }),
+            tasks: [
+              {
+                id: ulid(),
+                title: this.t("session.syncTask.import"),
+                status: "pending",
+                dependsOn: [],
+                acceptance: [
+                  this.t("session.syncAcceptance.import.1"),
+                  this.t("session.syncAcceptance.import.2"),
+                  this.t("session.syncAcceptance.import.3"),
+                ],
+              },
+            ],
+            nodeIntents: scanNodeIntents(scan.nodes),
+            author: this.currentActor(),
+            createdAt: nowIso(),
+            mode: "architecture",
+          };
+          const proposal = this.makeProposal(intent, importResult.ops, [], null);
+          proposal.architectureOnly = true;
+          this.appendBundle(proposal, "approved", "");
+          proposal.status = "approved";
+          this.setProposal(null);
+          this.scanStatus = {
+            ...this.scanStatus,
+            phase: "ready",
+            files: scan.stats.files,
+            symbols: scan.stats.symbols,
+            nodes: scan.stats.nodes,
+            edges: scan.stats.edges,
+            message: this.scanStatusSummary(scan),
+            updatedAt: scan.scannedAt,
+            semanticRetryPending: false,
+            firstScanComplete: true,
+          };
+          this.emitState();
+          this.addMessage(
+            "assistant",
+            "scan",
+            this.t("session.firstScanComplete", {
+              files: scan.stats.files,
+              nodes: scan.stats.nodes,
+            }),
+          );
+          return this.getState();
+        }
+
         this.scanStatus = {
           ...this.scanStatus,
           phase: "ready",
@@ -2105,128 +3112,139 @@ export class ProjectSession {
           edges: scan.stats.edges,
           message: this.scanStatusSummary(scan),
           updatedAt: scan.scannedAt,
-          semanticRetryPending: false,
-          firstScanComplete: true,
+          semanticRetryPending: hasUnrefined,
         };
         this.emitState();
-        this.addMessage(
-          "assistant",
-          "scan",
-          this.t("session.firstScanComplete", {
-            files: scan.stats.files,
-            nodes: scan.stats.nodes,
-          }),
-        );
-        return this.getState();
-      }
 
-      this.scanStatus = {
-        ...this.scanStatus,
-        phase: "ready",
-        files: scan.stats.files,
-        symbols: scan.stats.symbols,
-        nodes: scan.stats.nodes,
-        edges: scan.stats.edges,
-        message: this.scanStatusSummary(scan),
-        updatedAt: scan.scannedAt,
-        semanticRetryPending: hasUnrefined,
-      };
-      this.emitState();
-
-      // A first scan that is still incomplete must NOT offer an approval:
-      // it stays blocked with a "retry" affordance until the model fully
-      // describes the architecture.
-      if (isFirstScan) {
-        this.addMessage(
-          "assistant",
-          "scan",
-          this.t("session.firstScanFailed", {
-            files: this.pendingSemanticUnrefined!.files.length,
-            modules: this.pendingSemanticUnrefined!.modules.length,
-            reason: this.semanticFailureReason(scan.warnings),
-          }),
-          { action: "retry-scan" },
-        );
-        return this.getState();
-      }
-
-      if (hasUnrefined) {
-        this.addMessage(
-          "assistant",
-          "scan",
-          this.t("session.semanticPartial", {
-            files: this.pendingSemanticUnrefined!.files.length,
-            modules: this.pendingSemanticUnrefined!.modules.length,
-          }),
-        );
-      } else {
-        this.addMessage("assistant", "scan", this.t("session.semanticComplete"));
-      }
-      const importResult = diffScanToOps(this.snapshot, scan);
-      if (importResult.ops.length > 0) {
-        const intent: Intent = {
-          id: ulid(),
-          versionId: ulid(),
-          title: this.t("session.semanticRetryTitle"),
-          goal: this.t("session.semanticRetryGoal", {
-            files: importResult.addedNodes + importResult.updatedNodes,
-          }),
-          tasks: [
+        // A first scan that is still incomplete must NOT offer an approval:
+        // it stays blocked with a "retry" affordance until the model fully
+        // describes the architecture.
+        if (isFirstScan) {
+          this.addMessage(
+            "assistant",
+            "scan",
+            this.t("session.firstScanFailed", {
+              files: this.pendingSemanticUnrefined!.files.length,
+              modules: this.pendingSemanticUnrefined!.modules.length,
+              reason: this.semanticFailureReason(design.warnings),
+            }),
             {
-              id: ulid(),
-              title: this.t("session.semanticRetryTask"),
-              status: "pending",
-              dependsOn: [],
-              acceptance: [],
+              action: "retry-scan",
+              ...(design.warnings.length
+                ? {
+                    details: this.t("session.semanticWarnings", {
+                      warnings: design.warnings.join("\n"),
+                    }),
+                  }
+                : {}),
             },
-          ],
-          nodeIntents: scanNodeIntents(scan.nodes),
-          author: this.currentActor(),
-          createdAt: nowIso(),
-          mode: "architecture",
-        };
-        const proposal = this.makeProposal(intent, importResult.ops, [], null);
-        proposal.architectureOnly = true;
-        this.proposal = proposal;
-        this.addMessage(
-          "assistant",
-          "proposal",
-          this.t("session.semanticRetryReady", {
-            added: importResult.addedNodes,
-            updated: importResult.updatedNodes,
-            removed: importResult.removedNodes,
-          }),
-          { proposalId: proposal.id },
-        );
-      } else {
-        this.addMessage(
-          "assistant",
-          "scan",
-          this.t("session.semanticRetryNoops", {
-            files: scan.stats.files,
-            nodes: scan.stats.nodes,
-          }),
-        );
-      }
-      this.emitState();
-      return this.getState();
-    } catch (error) {
-      this.scanStatus = {
-        ...this.scanStatus,
-        phase: "failed",
-        message: error instanceof Error ? error.message : String(error),
-      };
-      this.addMessage(
-        "assistant",
-        "error",
-        this.t("session.scanFailed", {
+          );
+          return this.getState();
+        }
+
+        if (hasUnrefined) {
+          this.addMessage(
+            "assistant",
+            "scan",
+            this.t("session.semanticPartial", {
+              files: this.pendingSemanticUnrefined!.files.length,
+              modules: this.pendingSemanticUnrefined!.modules.length,
+            }),
+            {
+              action: "retry-scan",
+              ...(design.warnings.length
+                ? {
+                    details: this.t("session.semanticWarnings", {
+                      warnings: design.warnings.join("\n"),
+                    }),
+                  }
+                : {}),
+            },
+          );
+        } else {
+          this.addMessage("assistant", "scan", this.t("session.semanticComplete"));
+        }
+        const importResult = diffScanToOps(this.snapshot, scan);
+        if (importResult.ops.length > 0) {
+          const intent: Intent = {
+            id: ulid(),
+            versionId: ulid(),
+            title: this.t("session.semanticRetryTitle"),
+            goal: this.t("session.semanticRetryGoal", {
+              files: importResult.addedNodes + importResult.updatedNodes,
+            }),
+            tasks: [
+              {
+                id: ulid(),
+                title: this.t("session.semanticRetryTask"),
+                status: "pending",
+                dependsOn: [],
+                acceptance: [],
+              },
+            ],
+            nodeIntents: scanNodeIntents(scan.nodes),
+            author: this.currentActor(),
+            createdAt: nowIso(),
+            mode: "architecture",
+          };
+          const proposal = this.makeProposal(intent, importResult.ops, [], null);
+          proposal.architectureOnly = true;
+          this.setProposal(proposal);
+          this.addMessage(
+            "assistant",
+            "proposal",
+            this.t("session.semanticRetryReady", {
+              added: importResult.addedNodes,
+              updated: importResult.updatedNodes,
+              removed: importResult.removedNodes,
+            }),
+            { proposalId: proposal.id },
+          );
+        } else {
+          this.addMessage(
+            "assistant",
+            "scan",
+            this.t("session.semanticRetryNoops", {
+              files: scan.stats.files,
+              nodes: scan.stats.nodes,
+            }),
+          );
+        }
+        this.emitState();
+        return this.getState();
+      } catch (error) {
+        if (operation.signal.aborted) {
+          // User pressed Stop: not a scan failure, and no error row. The
+          // running operation (this scan) is the one that was cancelled —
+          // nothing else was touched.
+          this.scanStatus = {
+            ...this.scanStatus,
+            phase: "ready",
+            message: this.t("session.cancellationRequested"),
+          };
+          this.emitState();
+          return this.getState();
+        }
+        this.scanStatus = {
+          ...this.scanStatus,
+          phase: "failed",
           message: error instanceof Error ? error.message : String(error),
-        }),
-      );
-      this.emitState();
-      return this.getState();
+        };
+        this.addMessage(
+          "assistant",
+          "error",
+          this.t("session.scanFailed", {
+            message: error instanceof Error ? error.message : String(error),
+          }),
+          this.scanStatus.firstScanComplete ? {} : { action: "retry-scan" as const },
+        );
+        this.emitState();
+        return this.getState();
+      } finally {
+        operation.release();
+      }
     } finally {
-      this.abortController = null;
+      operation.release();
     }
   }
 
@@ -2258,9 +3276,8 @@ export class ProjectSession {
    * one branch's target never silently reverts the other branch's changes.
    */
   async mergeIntent(): Promise<AppState> {
-    if (this.proposal?.status === "in_review") {
-      throw new Error(this.t("error.mergeWhileReviewing"));
-    }
+    this.assertOperationIdle("merge");
+    this.assertNoPendingProposal("error.mergeWhileReviewing");
     const conflicts = this.openConflicts();
     if (conflicts.length === 0) {
       throw new Error(this.t("error.noMergeConflicts"));
@@ -2319,7 +3336,7 @@ export class ProjectSession {
         detail: note,
       });
     });
-    this.proposal = proposal;
+    this.setProposal(proposal);
     this.addMessage(
       "assistant",
       "proposal",
@@ -2397,17 +3414,51 @@ export class ProjectSession {
   }
 
   async approveProposal(id: string, note = ""): Promise<AppState> {
+    // Approving starts an implementation; it must never abort or overwrite
+    // an operation that is already running (the old code aborted whatever
+    // the single controller slot pointed at).
+    this.assertOperationIdle("approve");
     const proposal = this.proposal;
     if (!proposal || proposal.id !== id) throw new Error(this.t("error.noMatchingProposal"));
     if (proposal.status !== "in_review") throw new Error(this.t("error.proposalNotInReview"));
+    // Refuse plans that can only fail deterministically (no authorized
+    // source paths, or no acceptance criteria) before anything is written
+    // to the WAL, instead of approving into an English dead-loop error.
+    // Architecture-only proposals never implement code and are exempt.
+    if (!proposal.architectureOnly && proposal.intent.mode !== "architecture") {
+      const blockers = planApprovalBlockers(
+        {
+          scopeEmpty:
+            implementationScopePaths(
+              proposal.intent,
+              proposal.ops,
+              proposal.touches,
+              proposal.targetSnapshot,
+              proposal.baseSnapshot,
+            ).size === 0,
+          acceptanceEmpty: acceptanceCriteria(proposal.intent).length === 0,
+        },
+        this.deps.settings.get().language,
+      );
+      if (blockers.length > 0) throw new Error(blockers.join("\n"));
+    }
     if (hashSnapshot(this.snapshot) !== proposal.baseHash) {
-      proposal.status = "stale";
+      this.markProposalStale("architecture");
       this.emitState();
       throw new Error(this.t("error.architectureChanged"));
     }
+    // Code-baseline guard: in-scope files hand-edited during review stale
+    // the proposal instead of silently implementing against the new code.
+    // Forced fresh hash — approval is the moment it must be exact.
+    const drifted = this.proposalCodeDrift(true);
+    if (drifted.length > 0) {
+      this.markProposalStale("code", drifted);
+      this.emitState();
+      throw new Error(this.t("error.codeChanged", { paths: drifted.join(", ") }));
+    }
     const preview = previewOps(this.snapshot, proposal.ops, proposal.id);
     if (preview.conflicts.length > 0) {
-      proposal.status = "stale";
+      this.markProposalStale("conflicts");
       this.emitState();
       throw new Error(this.t("error.staleProposal", { conflicts: preview.conflicts.join("; ") }));
     }
@@ -2421,7 +3472,7 @@ export class ProjectSession {
       if (conflict) throw new Error(conflict.message);
     }
     if (hashSnapshot(target) !== proposal.targetHash) {
-      proposal.status = "stale";
+      this.markProposalStale("architecture");
       this.emitState();
       throw new Error(this.t("error.targetChanged"));
     }
@@ -2442,6 +3493,7 @@ export class ProjectSession {
       throw error;
     }
     proposal.status = "approved";
+    this.persistProposal();
     const version = this.snapshot.versions[proposal.id];
     const ordinal = version?.ordinal ?? "?";
     if (proposal.architectureOnly) {
@@ -2469,6 +3521,7 @@ export class ProjectSession {
   }
 
   async rejectProposal(id: string, note = ""): Promise<AppState> {
+    this.assertOperationIdle("reject");
     const proposal = this.proposal;
     if (!proposal || proposal.id !== id) throw new Error(this.t("error.noMatchingProposal"));
     if (proposal.status !== "in_review" && proposal.status !== "stale") {
@@ -2476,6 +3529,22 @@ export class ProjectSession {
     }
     this.appendBundle(proposal, "rejected", note);
     proposal.status = "rejected";
+    this.persistProposal();
+    // A rejection reason must reach the next planning turn as structured
+    // context (rejected plan + reason), not only as a chat line the
+    // planner can ignore and regenerate the same plan. Persisted with the
+    // chat via the message below; cleared when a fresh proposal lands.
+    // Architecture-only rejections carry no planner plan, so they skip it.
+    if (note.trim() && !proposal.architectureOnly && proposal.intent.mode !== "architecture") {
+      this.pendingPlanFeedback = buildRejectedContext({
+        intent: proposal.intent,
+        ops: proposal.ops,
+        touches: proposal.touches,
+        warnings: proposal.warnings,
+        feedback: note.trim(),
+        originalRequest: proposal.originalRequest,
+      });
+    }
     this.addMessage(
       "assistant",
       "text",
@@ -2602,46 +3671,6 @@ export class ProjectSession {
     );
   }
 
-  /**
-   * Load attached image paths into data URLs for vision models. Strings that
-   * are already data URLs pass through; project-relative paths are read and
-   * base64-encoded. Unknown or oversized files are skipped, never fatal.
-   */
-  private imagesToDataUrls(
-    images: readonly string[],
-  ): import("./agent/provider").ImageAttachment[] {
-    const mimes: Record<string, string> = {
-      png: "image/png",
-      jpg: "image/jpeg",
-      jpeg: "image/jpeg",
-      gif: "image/gif",
-      webp: "image/webp",
-    };
-    const out: import("./agent/provider").ImageAttachment[] = [];
-    for (const value of images.slice(0, 6)) {
-      if (value.startsWith("data:")) {
-        out.push({ dataUrl: value.slice(0, 4_000_000) });
-        continue;
-      }
-      try {
-        const relative = normalizeProjectPath(value);
-        const absolute = resolve(this.root, relative);
-        if (!existsSync(absolute)) continue;
-        const stat = statSync(absolute);
-        if (!stat.isFile() || stat.size > 4 * 1024 * 1024) continue;
-        const ext = value.toLowerCase().split(".").pop() ?? "";
-        const mime = mimes[ext] ?? "image/png";
-        out.push({
-          dataUrl: `data:${mime};base64,${readFileSync(absolute).toString("base64")}`,
-          label: value,
-        });
-      } catch {
-        // Skip unreadable attachments; the text request still proceeds.
-      }
-    }
-    return out;
-  }
-
   private fileContext(paths: readonly string[], maxChars = 80_000, root = this.root): string {
     const chunks: string[] = [];
     let total = 0;
@@ -2698,14 +3727,37 @@ export class ProjectSession {
     }
   }
 
-  private async implementVersion(proposal: InternalProposal): Promise<void> {
-    if (this.abortController) this.abortController.abort();
-    const controller = new AbortController();
-    this.abortController = controller;
-    const signal = controller.signal;
+  private async implementVersion(
+    proposal: InternalProposal,
+    options: { retained?: RetainedImplementation | null; reacceptOnly?: boolean } = {},
+  ): Promise<void> {
+    const retained = options.retained ?? null;
+    const reacceptOnly = options.reacceptOnly === true && retained !== null;
+    // Acquire synchronously, before the first await: callers (approve /
+    // retry / reaccept) checked idleness in the same tick, so this succeeds
+    // on the normal path. If another operation somehow owns the session,
+    // refuse visibly instead of aborting it (the old single-slot code
+    // aborted whatever was running).
+    const operation = this.operations.tryAcquire(reacceptOnly ? "reaccept" : "implement");
+    if (!operation) {
+      const current = this.operations.current;
+      this.addMessage(
+        "assistant",
+        "error",
+        this.t("error.operationBusy", {
+          current: current ? this.operationLabel(current.kind) : this.operationLabel("implement"),
+          requested: this.operationLabel(reacceptOnly ? "reaccept" : "implement"),
+        }),
+        { proposalId: proposal.id },
+      );
+      this.emitState();
+      return;
+    }
+    const signal = operation.signal;
     let implementationWorkspace: string | null = null;
     const provider = this.deps.settings.providerConfig();
     if (!isProviderConfigured(provider)) {
+      operation.release();
       this.agentStatus = { phase: "error", message: this.t("session.noProvider") };
       this.emitState();
       return;
@@ -2715,22 +3767,38 @@ export class ProjectSession {
       message: this.t("session.implementing", { title: proposal.intent.title }),
       versionId: proposal.id,
     };
-    this.deps.emit({ type: "agent", status: this.agentStatus, state: this.getState() });
-    // Best-effort Git checkpoint before any edit reaches the project. The
-    // chat exposes it so the user can undo the whole turn afterwards.
-    const checkpoint = await createCheckpoint(this.root, `jin: ${proposal.intent.title}`);
-    if (checkpoint) {
-      this.checkpoints.set(proposal.id, { hash: checkpoint, createdAt: nowIso() });
-      this.lastCheckpointVersionId = proposal.id;
-      logLlm({
-        event: "checkpoint",
-        phase: "checkpoint",
-        responsePreview: checkpoint.slice(0, 12),
-      });
-    }
+    this.setAgentWait("implementing", this.t("wait.implementingStep", { current: 0, total: 32 }), {
+      current: 0,
+      total: 32,
+      fresh: true,
+    });
+    this.emitEvent({ type: "agent", status: this.agentStatus, state: this.getState() });
+    // Retention tracking: whatever stage fails, the catch block keeps the
+    // staged edits and evidence instead of discarding the whole attempt.
+    let failureStage: ImplementationFailureStage = "worker";
+    let committed = false;
+    let walRecorded = false;
+    let latestChanged: StagedFileEdit[] = [];
+    let latestProjectChecks: ImplementationCheck[] = retained?.projectChecks ?? [];
+    let latestAcceptanceDetail: string | undefined = retained?.acceptanceDetail;
+    let attemptSummary = retained?.summary ?? "";
+    let attemptNotes: string[] = retained?.notes ?? [];
+    let attemptWarnings: string[] = [];
     try {
+      // Best-effort Git checkpoint before any edit reaches the project. The
+      // chat exposes it so the user can undo the whole turn afterwards.
+      const checkpoint = await createCheckpoint(this.root, `jin: ${proposal.intent.title}`);
+      if (checkpoint) {
+        this.checkpoints.set(proposal.id, { hash: checkpoint, createdAt: nowIso() });
+        this.lastCheckpointVersionId = proposal.id;
+        logLlm({
+          event: "checkpoint",
+          phase: "checkpoint",
+          responsePreview: checkpoint.slice(0, 12),
+        });
+      }
       await this.ensureScan(signal);
-      const workspace = createImplementationWorkspace(this.root);
+      const workspace = await createImplementationWorkspace(this.root, signal);
       implementationWorkspace = workspace;
       const reusePlan =
         proposal.reusePlan ?? this.rag.plan(`${proposal.intent.title}\n${proposal.intent.goal}`);
@@ -2804,7 +3872,10 @@ Rules:
         proposal.baseSnapshot,
       );
       if (allowedPaths.size === 0) {
-        throw new Error("The approved architecture proposal does not authorize any source paths.");
+        throw new Error(this.t("error.planNoScopeImplement"));
+      }
+      if (acceptanceCriteria(proposal.intent).length === 0) {
+        throw new Error(this.t("error.planNoAcceptanceImplement"));
       }
       // 0 = auto: Jin splits only when tasks are genuinely independent (up to
       // 3 workers); 1 forces a single worker; N caps the parallel sub-agents.
@@ -2815,6 +3886,15 @@ Rules:
           : (independentImplementationTasks(proposal.intent.tasks, workerCap || 3) ?? []);
       const assignedTasks: Array<IntentTask | null> =
         independent.length > 1 ? [...independent] : [null];
+      // Constraints agreed in chat often never reach the intent; carry the
+      // compacted summary + recent user requests into every worker prompt
+      // (clipped/marked inside the block so it cannot crowd out context).
+      const conversationBlock = implementationContextBlock(
+        this.conversationSummary,
+        this.messages
+          .filter((message) => message.role === "user" && message.kind === "text")
+          .map((message) => message.content),
+      );
       const workerInput = (
         task: IntentTask | null,
       ): { text: string; scope: ReadonlySet<string>; relevantIntents: number } => {
@@ -2850,6 +3930,7 @@ Rules:
             facetBlock
               ? `Facet-level intent (must satisfy):\n${facetBlock}\nConfirm each of these is satisfied before you finish.`
               : "",
+            conversationBlock,
             skills ? `Skills:\n${skills}` : "",
             workerContext
               ? `Existing source context (symbol-narrowed):\n${workerContext}`
@@ -2858,6 +3939,7 @@ Rules:
             diagnostics
               ? `Pre-existing diagnostics in the target files (fix what is in scope):\n${diagnostics}`
               : "",
+            retained ? formatFailureEvidence(retained) : "",
           ]
             .filter(Boolean)
             .join("\n\n"),
@@ -2869,128 +3951,174 @@ Rules:
       let rawEditBatches: Array<{ edits: unknown[]; scope: ReadonlySet<string> }> = [];
       let summary = "";
       let notes: string[] = [];
-      let ekoThinking = "";
-      let ekoContent = "";
+      // Per-worker stream sections: parallel workers never overwrite each
+      // other's draft in one shared buffer (issue 21).
+      let workerSections: WorkerStreamSection[] = [];
+      const workerSteps = new Map<string, { step: number; total: number }>();
+      const publishWorkerStream = (label: string, phase?: ChatStream["phase"]): void => {
+        const content = renderWorkerSections(workerSections, "content");
+        this.updateStream(content, {
+          reasoning: renderWorkerSections(workerSections, "reasoning"),
+          label,
+          workerSections,
+          ...(phase ? { phase } : content ? {} : { phase: "thinking" as const }),
+        });
+      };
       this.agentStatus = {
         ...this.agentStatus,
         message: this.t("session.ekoImplementing"),
       };
-      this.deps.emit({ type: "agent", status: this.agentStatus, state: this.getState() });
+      this.emitEvent({ type: "agent", status: this.agentStatus, state: this.getState() });
       this.startStream(this.t("chat.streamImplementing"), proposal.id);
-      const settled = await Promise.allSettled(
-        assignedTasks.map(async (task, index) => {
-          const worker = workerInput(task);
-          const workerLabel = task ? `[${index + 1}/${assignedTasks.length}] ${task.title}` : "Eko";
-          const workerWorkspace =
-            assignedTasks.length === 1 ? workspace : createImplementationWorkspace(workspace);
-          try {
-            const eko = await runEkoCoder({
-              root: workerWorkspace,
-              provider: provider as ProviderConfig,
-              system: systemPrompt,
-              task: `${worker.text}\n\nImplement only the assigned task using the staging tools. Finish with a short summary.`,
-              temperature: settings.agent.temperature,
-              maxTokens: settings.agent.maxTokens,
-              signal,
-              snapshot: this.snapshot,
-              intent: task ? { ...proposal.intent, tasks: [task] } : proposal.intent,
-              ops: proposal.ops,
-              reusePlan,
-              searchCode: (query, limit) => this.rag.search(query, limit ?? 8),
-              lspSymbols: (path, query, limit) => {
-                const all = this.lastLspFacts?.symbols ?? [];
-                const byPath = all.filter((s) => s.path === path);
-                const filtered = query
-                  ? byPath.filter((s) => s.name.toLowerCase().includes(query.toLowerCase()))
-                  : byPath;
-                return filtered.slice(0, limit).map((s) => ({
-                  name: s.name,
-                  kind: s.kind,
-                  ...(s.line !== undefined ? { line: s.line } : {}),
-                  detail: s.detail,
-                }));
-              },
-              lspDiagnostics: (path, severity, limit) => {
-                const all = this.lastLspFacts?.diagnostics ?? [];
-                let filtered = path ? all.filter((d) => d.path === path) : all;
-                if (severity) filtered = filtered.filter((d) => d.severity === severity);
-                return filtered.slice(0, limit ?? 30);
-              },
-              mcpTools: this.mcp.agentTools(),
-              images: this.lastUserImages,
-              rtk: settings.agent.rtkCompression,
-              webSearch: { endpoint: provider.searchEndpoint, apiKey: provider.searchApiKey },
-              onTodos: (todoSummary, list) => {
-                if (signal.aborted) return;
-                this.agentStatus = {
-                  ...this.agentStatus,
-                  message: `${workerLabel}: ${todoSummary}`,
-                };
-                this.updateStream(ekoContent, {
-                  reasoning: ekoThinking,
-                  label: `${workerLabel}: ${todoSummary}`,
-                  ...(ekoContent ? {} : { phase: "thinking" as const }),
+      const settled = reacceptOnly
+        ? []
+        : await Promise.allSettled(
+            assignedTasks.map(async (task, index) => {
+              const worker = workerInput(task);
+              const workerLabel = task
+                ? `[${index + 1}/${assignedTasks.length}] ${task.title}`
+                : "Eko";
+              const workerWorkspace =
+                assignedTasks.length === 1
+                  ? workspace
+                  : await createImplementationWorkspace(workspace, signal);
+              try {
+                const eko = await runEkoCoder({
+                  root: workerWorkspace,
+                  allowedPaths: [...worker.scope],
+                  // Seed the previous attempt's retained edits (this worker's
+                  // share) so the retry fixes them in place.
+                  initialEdits: (retained?.edits ?? [])
+                    .filter((edit) => worker.scope.has(edit.path))
+                    .map((edit) =>
+                      edit.content === null
+                        ? { path: edit.path, delete: true as const }
+                        : { path: edit.path, content: edit.content },
+                    ),
+                  provider: provider as ProviderConfig,
+                  system: systemPrompt,
+                  task: `${worker.text}\n\nImplement only the assigned task using the staging tools. Finish with a short summary.`,
+                  temperature: settings.agent.temperature,
+                  maxTokens: settings.agent.maxTokens,
+                  signal,
+                  snapshot: this.snapshot,
+                  intent: task ? { ...proposal.intent, tasks: [task] } : proposal.intent,
+                  ops: proposal.ops,
+                  reusePlan,
+                  searchCode: (query, limit) => this.rag.search(query, limit ?? 8),
+                  lspSymbols: (path, query, limit) => {
+                    const all = this.lastLspFacts?.symbols ?? [];
+                    const byPath = all.filter((s) => s.path === path);
+                    const filtered = query
+                      ? byPath.filter((s) => s.name.toLowerCase().includes(query.toLowerCase()))
+                      : byPath;
+                    return filtered.slice(0, limit).map((s) => ({
+                      name: s.name,
+                      kind: s.kind,
+                      ...(s.line !== undefined ? { line: s.line } : {}),
+                      detail: s.detail,
+                    }));
+                  },
+                  lspDiagnostics: (path, severity, limit) => {
+                    const all = this.lastLspFacts?.diagnostics ?? [];
+                    let filtered = path ? all.filter((d) => d.path === path) : all;
+                    if (severity) filtered = filtered.filter((d) => d.severity === severity);
+                    return filtered.slice(0, limit ?? 30);
+                  },
+                  mcpTools: this.mcp.agentTools(signal),
+                  images: this.lastUserImages,
+                  rtk: settings.agent.rtkCompression,
+                  webSearch: { endpoint: provider.searchEndpoint, apiKey: provider.searchApiKey },
+                  onTodos: (todoSummary, list) => {
+                    if (signal.aborted) return;
+                    this.agentStatus = {
+                      ...this.agentStatus,
+                      message: `${workerLabel}: ${todoSummary}`,
+                    };
+                    publishWorkerStream(`${workerLabel}: ${todoSummary}`);
+                    this.pushActivity("todo", todoSummary);
+                    list;
+                  },
+                  onStep: (step, total) => {
+                    if (signal.aborted) return;
+                    workerSteps.set(workerLabel, { step, total });
+                    const label = this.t("wait.implementingStep", {
+                      current: step,
+                      total,
+                    });
+                    this.setAgentWait("implementing", label, {
+                      current: step,
+                      total,
+                      detail: workerLabel,
+                    });
+                    publishWorkerStream(`${workerLabel} · ${label}`);
+                    this.emitProgressState(`step:${workerLabel}:${step}/${total}`);
+                  },
+                  onRetryWait: (wait) => {
+                    if (signal.aborted) return;
+                    this.agentStatus = {
+                      ...this.agentStatus,
+                      message: this.retryWaitMessage(wait.waitMs),
+                    };
+                    this.emitState();
+                  },
+                  onUsage: (usage) => this.recordUsage("eko", provider.model, usage),
+                  onThinking: (text) => {
+                    if (signal.aborted) return;
+                    workerSections = upsertWorkerSection(workerSections, workerLabel, workerLabel, {
+                      reasoning: text,
+                    });
+                    publishWorkerStream(`${workerLabel} · ${this.t("chat.streamImplementing")}`);
+                  },
+                  onText: (text, done) => {
+                    if (signal.aborted) return;
+                    workerSections = upsertWorkerSection(workerSections, workerLabel, workerLabel, {
+                      content: text,
+                    });
+                    publishWorkerStream(
+                      `${workerLabel} · ${this.t("chat.streamImplementing")}`,
+                      done ? "thinking" : "responding",
+                    );
+                  },
+                  onActivity: (entry) => {
+                    if (signal.aborted) return;
+                    this.pushActivity(entry.tool, entry.detail, entry.isError);
+                  },
+                  onProgress: (message) => {
+                    if (signal.aborted) return;
+                    this.agentStatus = {
+                      ...this.agentStatus,
+                      message: `${workerLabel}: ${message}`,
+                    };
+                    this.updateStream(this.stream?.content ?? "", {
+                      label: `${workerLabel}: ${message}`,
+                      phase: "thinking",
+                    });
+                    this.emitProgressState(`progress:${workerLabel}:${message}`);
+                  },
                 });
-                this.pushActivity("todo", todoSummary);
-                list;
-              },
-              onUsage: (usage) => this.recordUsage("eko", provider.model, usage),
-              onThinking: (text) => {
-                if (signal.aborted) return;
-                ekoThinking = text;
-                this.updateStream(ekoContent, {
-                  reasoning: ekoThinking,
-                  label: `${workerLabel} · ${this.t("chat.streamImplementing")}`,
-                  ...(ekoContent ? {} : { phase: "thinking" as const }),
-                });
-              },
-              onText: (text, done) => {
-                if (signal.aborted) return;
-                ekoContent = text;
-                this.updateStream(ekoContent, {
-                  reasoning: ekoThinking,
-                  label: `${workerLabel} · ${this.t("chat.streamImplementing")}`,
-                  phase: done ? "thinking" : "responding",
-                });
-              },
-              onActivity: (entry) => {
-                if (signal.aborted) return;
-                this.pushActivity(entry.tool, entry.detail, entry.isError);
-              },
-              onProgress: (message) => {
-                if (signal.aborted) return;
-                this.agentStatus = {
-                  ...this.agentStatus,
-                  message: `${workerLabel}: ${message}`,
-                };
-                this.updateStream(this.stream?.content ?? "", {
-                  label: `${workerLabel}: ${message}`,
-                  phase: "thinking",
-                });
-                this.deps.emit({
-                  type: "agent",
-                  status: this.agentStatus,
-                  state: this.getState(),
-                });
-              },
-            });
-            if (eko.edits.length === 0) {
-              const detail = [eko.summary.trim(), ...eko.warnings]
-                .filter(Boolean)
-                .join("\n")
-                .slice(0, 1_200);
-              throw new Error(
-                `${this.t("session.taskNoStagedChanges", { index: index + 1 })}${detail ? `\n${detail}` : ""}`,
-              );
-            }
-            return { worker, eko };
-          } finally {
-            if (workerWorkspace !== workspace) disposeImplementationWorkspace(workerWorkspace);
-          }
-        }),
-      );
+                if (eko.edits.length === 0) {
+                  const detail = [eko.summary.trim(), ...eko.warnings]
+                    .filter(Boolean)
+                    .join("\n")
+                    .slice(0, 1_200);
+                  throw new Error(
+                    `${this.t("session.taskNoStagedChanges", { index: index + 1 })}${detail ? `\n${detail}` : ""}`,
+                  );
+                }
+                return { worker, eko };
+              } finally {
+                if (workerWorkspace !== workspace) {
+                  await disposeImplementationWorkspace(workerWorkspace).catch(() => undefined);
+                }
+              }
+            }),
+          );
       const failedWorker = settled.find((result) => result.status === "rejected");
-      if (failedWorker?.status === "rejected") throw failedWorker.reason;
+      // A failed worker no longer discards the others' staged edits: the
+      // fulfilled batches are staged first, then the failure is thrown with
+      // the partial staging retained for the retry.
+      const workerFailure = failedWorker?.status === "rejected" ? failedWorker.reason : null;
       const workerResults = settled.flatMap((result) =>
         result.status === "fulfilled" ? [result.value] : [],
       );
@@ -2998,12 +4126,19 @@ Rules:
         edits: eko.edits,
         scope: worker.scope,
       }));
-      summary = workerResults
-        .map(({ eko }) => eko.summary)
-        .filter(Boolean)
-        .join("\n");
-      notes = workerResults.flatMap(({ eko }) => eko.notes);
+      summary = reacceptOnly
+        ? (retained?.summary ?? "")
+        : workerResults
+            .map(({ eko }) => eko.summary)
+            .filter(Boolean)
+            .join("\n");
+      notes = reacceptOnly
+        ? (retained?.notes ?? [])
+        : workerResults.flatMap(({ eko }) => eko.notes);
       warnings.push(...workerResults.flatMap(({ eko }) => eko.warnings));
+      attemptSummary = summary;
+      attemptNotes = notes;
+      attemptWarnings = warnings;
       // The stream stays alive through the repair pass so its tool calls are
       // captured too; it is finished just before the result message is added.
       const changedFiles: string[] = [];
@@ -3011,7 +4146,6 @@ Rules:
       const appliedEdits: Array<{ path: string; content: string }> = [];
       const originalFiles = new Map<string, { exists: boolean; content: string }>();
       const stagedFiles = new Map<string, StagedFileEdit>();
-      const editErrors: string[] = [];
       const currentFile = (target: { absolute: string }) => {
         const staged = stagedFiles.get(target.absolute);
         if (staged) return { exists: staged.content !== null, content: staged.content ?? "" };
@@ -3041,107 +4175,176 @@ Rules:
           originalContent: original.content,
         });
       };
-      for (const batch of rawEditBatches)
-        for (const raw of batch.edits) {
-          if (signal.aborted) throw new Error(this.t("error.implementationCancelled"));
-          if (typeof raw !== "object" || raw === null) {
-            editErrors.push("The model returned an edit that is not an object.");
-            continue;
-          }
-          const edit = raw as Record<string, unknown>;
-          const path = typeof edit.path === "string" ? edit.path : "";
-          if (typeof edit.patch === "string" && edit.patch.trim()) {
-            let patchedFiles;
-            try {
-              patchedFiles = parseUnifiedPatch(edit.patch, path || undefined);
-            } catch (error) {
-              editErrors.push(
-                this.t("session.patchFailed", {
-                  path: path || this.t("common.patch"),
-                  message: error instanceof Error ? error.message : String(error),
-                }),
-              );
+      // Stage raw edit batches into stagedFiles, collecting per-edit errors
+      // instead of throwing on the first one: successfully staged files are
+      // retained even when a sibling edit is a bad patch or out of scope.
+      // Reused for the initial worker batches and for repair merges.
+      const stageBatches = (
+        batches: Array<{ edits: unknown[]; scope: ReadonlySet<string> }>,
+      ): string[] => {
+        const errors: string[] = [];
+        for (const batch of batches)
+          for (const raw of batch.edits) {
+            if (signal.aborted) throw new Error(this.t("error.implementationCancelled"));
+            if (typeof raw !== "object" || raw === null) {
+              errors.push("The model returned an edit that is not an object.");
               continue;
             }
-            for (const file of patchedFiles) {
-              let target;
+            const edit = raw as Record<string, unknown>;
+            const path = typeof edit.path === "string" ? edit.path : "";
+            if (typeof edit.patch === "string" && edit.patch.trim()) {
+              let patchedFiles;
               try {
-                if (!batch.scope.has(file.path)) {
-                  throw new Error(`Path is outside this agent's approved task scope: ${file.path}`);
-                }
-                target = this.safeWritePath(file.path, implementationWorkspace);
+                patchedFiles = parseUnifiedPatch(edit.patch, path || undefined);
               } catch (error) {
-                editErrors.push(
+                errors.push(
                   this.t("session.patchFailed", {
-                    path: file.path,
+                    path: path || this.t("common.patch"),
                     message: error instanceof Error ? error.message : String(error),
                   }),
                 );
                 continue;
               }
-              const current = currentFile(target);
-              if (file.isNew && current.exists) {
-                editErrors.push(this.t("session.skippedExisting", { path: file.path }));
-                continue;
-              }
-              if (!file.isNew && !file.isDelete && !current.exists) {
-                editErrors.push(this.t("session.skippedMissing", { path: file.path }));
-                continue;
-              }
-              try {
-                const patched = applyUnifiedPatchFile(current.content, file);
-                if (patched === null) {
-                  if (current.exists) stageFile(target, null);
+              for (const file of patchedFiles) {
+                let target;
+                try {
+                  if (!batch.scope.has(file.path)) {
+                    throw new Error(
+                      `Path is outside this agent's approved task scope: ${file.path}`,
+                    );
+                  }
+                  target = this.safeWritePath(file.path, workspace);
+                } catch (error) {
+                  errors.push(
+                    this.t("session.patchFailed", {
+                      path: file.path,
+                      message: error instanceof Error ? error.message : String(error),
+                    }),
+                  );
                   continue;
                 }
-                if (Buffer.byteLength(patched, "utf8") > MAX_EDIT_BYTES) {
-                  editErrors.push(this.t("session.skippedTooLarge", { path: file.path }));
+                const current = currentFile(target);
+                if (file.isNew && current.exists) {
+                  errors.push(this.t("session.skippedExisting", { path: file.path }));
                   continue;
                 }
-                stageFile(target, patched);
-              } catch (error) {
-                editErrors.push(
-                  this.t("session.patchFailed", {
-                    path: file.path,
-                    message: error instanceof Error ? error.message : String(error),
-                  }),
-                );
+                if (!file.isNew && !file.isDelete && !current.exists) {
+                  errors.push(this.t("session.skippedMissing", { path: file.path }));
+                  continue;
+                }
+                try {
+                  const patched = applyUnifiedPatchFile(current.content, file);
+                  if (patched === null) {
+                    if (current.exists) stageFile(target, null);
+                    continue;
+                  }
+                  if (Buffer.byteLength(patched, "utf8") > MAX_EDIT_BYTES) {
+                    errors.push(this.t("session.skippedTooLarge", { path: file.path }));
+                    continue;
+                  }
+                  stageFile(target, patched);
+                } catch (error) {
+                  errors.push(
+                    this.t("session.patchFailed", {
+                      path: file.path,
+                      message: error instanceof Error ? error.message : String(error),
+                    }),
+                  );
+                }
               }
+              continue;
             }
-            continue;
+            if (!path) {
+              errors.push("The model returned an edit without a project-relative path.");
+              continue;
+            }
+            const safePath = normalizeProjectPath(path);
+            if (!batch.scope.has(safePath)) {
+              errors.push(`Path is outside this agent's approved task scope: ${safePath}`);
+              continue;
+            }
+            const target = this.safeWritePath(safePath, workspace);
+            if (edit.delete === true || edit.content === null) {
+              if (currentFile(target).exists) stageFile(target, null);
+              continue;
+            }
+            if (typeof edit.content !== "string") {
+              errors.push(this.t("session.skippedNotString", { path }));
+              continue;
+            }
+            if (Buffer.byteLength(edit.content, "utf8") > MAX_EDIT_BYTES) {
+              errors.push(this.t("session.skippedTooLarge", { path }));
+              continue;
+            }
+            stageFile(target, edit.content);
           }
-          if (!path) {
-            editErrors.push("The model returned an edit without a project-relative path.");
-            continue;
-          }
-          const safePath = normalizeProjectPath(path);
-          if (!batch.scope.has(safePath)) {
-            throw new Error(`Path is outside this agent's approved task scope: ${safePath}`);
-          }
-          const target = this.safeWritePath(safePath, implementationWorkspace);
-          if (edit.delete === true || edit.content === null) {
-            if (currentFile(target).exists) stageFile(target, null);
-            continue;
-          }
-          if (typeof edit.content !== "string") {
-            editErrors.push(this.t("session.skippedNotString", { path }));
-            continue;
-          }
-          if (Buffer.byteLength(edit.content, "utf8") > MAX_EDIT_BYTES) {
-            editErrors.push(this.t("session.skippedTooLarge", { path }));
-            continue;
-          }
-          stageFile(target, edit.content);
+        return errors;
+      };
+      const currentChanged = (): StagedFileEdit[] =>
+        [...stagedFiles.values()].filter((edit) =>
+          edit.content === null
+            ? edit.originalExists
+            : !edit.originalExists || edit.content !== edit.originalContent,
+        );
+      let editErrors: string[] = [];
+      if (reacceptOnly && retained) {
+        // Rebuild the staging area from the retained edits, preserving their
+        // original baselines so integration still detects source drift.
+        for (const edit of retained.edits) {
+          const target = this.safeWritePath(edit.path, workspace);
+          originalFiles.set(target.absolute, {
+            exists: edit.originalExists,
+            content: edit.originalContent,
+          });
+          stagedFiles.set(target.absolute, {
+            path: target.relative,
+            absolute: target.absolute,
+            content: edit.content,
+            originalExists: edit.originalExists,
+            originalContent: edit.originalContent,
+          });
         }
+      } else {
+        failureStage = "staging";
+        editErrors = stageBatches(rawEditBatches);
+        // Preserve retained edits no worker scope covered (e.g. a repair
+        // test-companion file outside every task's paths in a multi-worker
+        // split): the retry must not silently drop them. Edits a worker did
+        // stage — including deliberate reverts — are already present.
+        if (retained) {
+          const stagedPaths = new Set([...stagedFiles.values()].map((edit) => edit.path));
+          for (const edit of retained.edits) {
+            if (stagedPaths.has(edit.path)) continue;
+            const target = this.safeWritePath(edit.path, workspace);
+            originalFiles.set(target.absolute, {
+              exists: edit.originalExists,
+              content: edit.originalContent,
+            });
+            stagedFiles.set(target.absolute, {
+              path: target.relative,
+              absolute: target.absolute,
+              content: edit.content,
+              originalExists: edit.originalExists,
+              originalContent: edit.originalContent,
+            });
+          }
+        }
+      }
+      latestChanged = currentChanged();
+      if (workerFailure) {
+        failureStage = "worker";
+        const reason =
+          workerFailure instanceof Error ? workerFailure.message : String(workerFailure);
+        throw new Error(editErrors.length > 0 ? `${reason}\n${editErrors.join("\n")}` : reason);
+      }
       if (editErrors.length > 0) {
+        failureStage = "staging";
         throw new Error(this.t("session.editBatchFailed", { details: editErrors.join("\n") }));
       }
-      const changed = [...stagedFiles.values()].filter((edit) =>
-        edit.content === null
-          ? edit.originalExists
-          : !edit.originalExists || edit.content !== edit.originalContent,
-      );
+      const changed = currentChanged();
+      latestChanged = changed;
       if (changed.length === 0) {
+        failureStage = "no-changes";
         throw new Error(this.t("session.noCodeChanges"));
       }
       this.agentStatus = {
@@ -3149,81 +4352,62 @@ Rules:
         message: this.t("session.verifying"),
         versionId: proposal.id,
       };
-      this.deps.emit({ type: "agent", status: this.agentStatus, state: this.getState() });
-      const acceptanceCheck = await reviewProposalAcceptance({
-        provider: provider as ProviderConfig,
-        intent: proposal.intent,
-        ops: proposal.ops,
-        snapshot: proposal.targetSnapshot,
-        edits: changed,
-        signal,
-        onUsage: (usage) => this.recordUsage("implement", provider.model, usage),
-      });
-      if (acceptanceCheck.status !== "pass") {
-        throw new Error(
-          `The approved proposal acceptance review failed: ${acceptanceCheck.detail}`,
-        );
-      }
-      const integrationEdits = changed.map((edit) => {
-        const target = this.safeWritePath(edit.path, this.root);
-        return { ...edit, absolute: target.absolute };
-      });
-      await withProjectWriteLock(this.root, signal, () => {
-        assertIntegrationBaselines(integrationEdits, (edit) => {
-          const liveExists = existsSync(edit.absolute);
-          const liveContent = liveExists ? readFileSync(edit.absolute, "utf8") : "";
-          return { exists: liveExists, content: liveContent };
-        });
-        commitFileTransaction(integrationEdits, {
-          writeAtomic: (absolute, content) => this.writeFileAtomic(absolute, content),
-          checkCancelled: () => {
-            if (signal.aborted) throw new Error(this.t("error.implementationCancelled"));
+      this.setAgentWait("verifying", this.t("wait.verifying"));
+      this.emitEvent({ type: "agent", status: this.agentStatus, state: this.getState() });
+      // Verification pipeline, in order: materialize the staged edits into
+      // the isolated workspace, run project checks against the NEW code,
+      // merge bounded repair edits back into staging and re-check, run the
+      // acceptance review, and only then commit to the real project. Any
+      // failure throws with the staged edits + evidence for retention; bad
+      // code never lands first. An acceptance-only re-run skips straight to
+      // acceptance with the retained edits (checks already passed then).
+      failureStage = "project-checks";
+      const pipeline = await runVerificationPipeline(
+        changed,
+        {
+          materialize: () => {
+            materializeStagedEdits(
+              workspace,
+              [...stagedFiles.values()],
+              (path) => this.safeWritePath(path, workspace).absolute,
+            );
           },
-        });
-      });
-      for (const edit of changed) {
-        changedFiles.push(edit.path);
-        if (edit.content === null) deletedFiles.push(edit.path);
-        else appliedEdits.push({ path: edit.path, content: edit.content });
-      }
-      this.agentStatus = {
-        phase: "verifying",
-        message: this.t("session.verifying"),
-        versionId: proposal.id,
-      };
-      this.deps.emit({ type: "agent", status: this.agentStatus, state: this.getState() });
-      const scan = await this.refreshFacts(signal);
-      const reuseCheck = evaluateReuse({
-        plan: reusePlan,
-        scan,
-        changedPaths: changedFiles,
-        deletedPaths: deletedFiles,
-        edits: appliedEdits,
-      });
-      const languageCheck = this.languageCheck();
-      let projectChecks: ImplementationCheck[] = [];
-      {
-        const initial = await runProjectChecks(workspace);
-        const failing = initial.filter((check) => check.status === "fail");
-        let repairRan = false;
-        // Feedback loop: when the project's own typecheck/test/lint scripts
-        // fail inside the staging workspace, hand the failing output back to
-        // the implementation agent for one bounded repair pass before
-        // anything is written to the real project.
-        if (failing.length > 0 && assignedTasks.length === 1 && !signal.aborted) {
-          this.pushActivity(
-            "repair",
-            `Project checks failed (${failing.map((check) => check.name).join(", ")}); asking the agent to fix them.`,
-          );
-          const repairFeedback = failing
-            .map((check) => `${check.name} failed:\n${check.detail.slice(0, 4_000)}`)
-            .join("\n\n");
-          try {
+          runChecks: async () => {
+            // Cancellation kills the check scripts and rejects, so a
+            // stopped verifying run never proceeds to acceptance/commit
+            // and never writes a WAL implementation record.
+            const checks = await runProjectChecks(workspace, signal, (current, total, name) => {
+              if (signal.aborted) return;
+              this.setAgentWait(
+                "project-checks",
+                this.t("wait.projectChecks", { current, total, name }),
+                { current, total, detail: name },
+              );
+              this.emitState();
+              this.emitStream();
+            });
+            latestProjectChecks = checks;
+            return checks;
+          },
+          repair: async (failing, round) => {
+            this.setAgentWait("repair", this.t("wait.repair", { current: round, total: 2 }), {
+              current: round,
+              total: 2,
+            });
+            this.emitState();
+            this.pushActivity(
+              "repair",
+              `Project checks failed (${failing.map((check) => check.name).join(", ")}); asking the agent to fix them (round ${round}).`,
+            );
+            const repairFeedback = failing
+              .map((check) => `${check.name} failed:\n${check.detail.slice(0, 4_000)}`)
+              .join("\n\n");
             const repair = await runEkoCoder({
               root: workspace,
+              allowedPaths: [...allowedPaths],
               provider: provider as ProviderConfig,
               system: systemPrompt,
-              task: `Your previous implementation of the approved architecture failed project checks. Fix the code so every check passes. Keep the change within these approved paths: ${[...allowedPaths].join(", ")}\n\nCheck failures:\n${repairFeedback}`,
+              task: `Your previous implementation of the approved architecture failed project checks. The staged implementation is materialized in this workspace, so the files you read already contain the new code. Fix the code so every check passes. Keep the change within these approved paths: ${[...allowedPaths].join(", ")}\n\nCheck failures:\n${repairFeedback}`,
               temperature: settings.agent.temperature,
               maxTokens: settings.agent.maxTokens,
               signal,
@@ -3234,47 +4418,179 @@ Rules:
               searchCode: (query, limit) => this.rag.search(query, limit ?? 8),
               lspSymbols: (path, query, limit) => {
                 const all = this.lastLspFacts?.symbols ?? [];
-                const byPath = all.filter((s) => s.path === path);
+                const byPath = all.filter((entry) => entry.path === path);
                 const filtered = query
-                  ? byPath.filter((s) => s.name.toLowerCase().includes(query.toLowerCase()))
+                  ? byPath.filter((entry) => entry.name.toLowerCase().includes(query.toLowerCase()))
                   : byPath;
-                return filtered.slice(0, limit).map((s) => ({
-                  name: s.name,
-                  kind: s.kind,
-                  ...(s.line !== undefined ? { line: s.line } : {}),
-                  detail: s.detail,
+                return filtered.slice(0, limit).map((entry) => ({
+                  name: entry.name,
+                  kind: entry.kind,
+                  ...(entry.line !== undefined ? { line: entry.line } : {}),
+                  detail: entry.detail,
                 }));
               },
               lspDiagnostics: (path, severity, limit) => {
                 const all = this.lastLspFacts?.diagnostics ?? [];
-                let filtered = path ? all.filter((d) => d.path === path) : all;
-                if (severity) filtered = filtered.filter((d) => d.severity === severity);
+                let filtered = path ? all.filter((entry) => entry.path === path) : all;
+                if (severity) filtered = filtered.filter((entry) => entry.severity === severity);
                 return filtered.slice(0, limit ?? 30);
               },
-              mcpTools: this.mcp.agentTools(),
+              mcpTools: this.mcp.agentTools(signal),
               images: this.lastUserImages,
               rtk: settings.agent.rtkCompression,
               onActivity: (entry) => {
                 if (signal.aborted) return;
                 this.pushActivity(entry.tool, entry.detail, entry.isError);
               },
+              onStep: (step, total) => {
+                if (signal.aborted) return;
+                this.setAgentWait("repair", this.t("wait.repair", { current: round, total: 2 }), {
+                  current: step,
+                  total,
+                  detail: `repair ${round}`,
+                });
+                this.emitState();
+              },
+              onText: (text) => {
+                if (signal.aborted) return;
+                workerSections = upsertWorkerSection(
+                  workerSections,
+                  `repair-${round}`,
+                  `repair ${round}`,
+                  { content: text },
+                );
+                publishWorkerStream(this.t("wait.repair", { current: round, total: 2 }));
+              },
+              onRetryWait: (wait) => {
+                if (signal.aborted) return;
+                this.agentStatus = {
+                  phase: "verifying",
+                  message: this.retryWaitMessage(wait.waitMs),
+                  versionId: proposal.id,
+                };
+                this.setAgentWait("retry-wait", this.retryWaitMessage(wait.waitMs));
+                this.emitState();
+              },
               onUsage: (usage) => this.recordUsage("eko", provider.model, usage),
             });
-            if (repair.edits.length > 0) {
-              rawEditBatches = [...rawEditBatches, { edits: repair.edits, scope: allowedPaths }];
-            }
-            warnings.push("A repair pass ran after project checks failed.");
-            summary = [summary, repair.summary].filter(Boolean).join("\n");
-            repairRan = true;
-          } catch (repairError) {
-            warnings.push(
-              `Repair pass failed: ${repairError instanceof Error ? repairError.message : String(repairError)}`,
+            return { edits: repair.edits, summary: repair.summary, warnings: repair.warnings };
+          },
+          mergeRepair: (edits) => {
+            const errors = stageBatches([{ edits, scope: allowedPaths }]);
+            const stagedNow = currentChanged();
+            latestChanged = stagedNow;
+            return {
+              staged: stagedNow,
+              errors:
+                errors.length > 0
+                  ? [this.t("session.editBatchFailed", { details: errors.join("\n") })]
+                  : [],
+            };
+          },
+          acceptance: async (edits) => {
+            this.setAgentWait(
+              "acceptance",
+              this.t("wait.acceptance", { count: acceptanceCriteria(proposal.intent).length }),
+              { current: 0, total: acceptanceCriteria(proposal.intent).length },
             );
-          }
-          repairRan;
-        }
-        projectChecks = await runProjectChecks(workspace);
+            this.emitState();
+            this.emitStream();
+            const check = await reviewProposalAcceptance({
+              provider: provider as ProviderConfig,
+              intent: proposal.intent,
+              ops: proposal.ops,
+              snapshot: proposal.targetSnapshot,
+              edits,
+              signal,
+              language: this.deps.settings.get().language,
+              onRetryWait: (wait) => {
+                if (signal.aborted) return;
+                this.agentStatus = {
+                  phase: "verifying",
+                  message: this.retryWaitMessage(wait.waitMs),
+                  versionId: proposal.id,
+                };
+                this.setAgentWait("retry-wait", this.retryWaitMessage(wait.waitMs));
+                this.emitState();
+              },
+              onUsage: (usage) => this.recordUsage("implement", provider.model, usage),
+            });
+            latestAcceptanceDetail = check.detail;
+            return check;
+          },
+          commit: async (edits) => {
+            const integrationEdits = edits.map((edit) => {
+              const target = this.safeWritePath(edit.path, this.root);
+              return { ...edit, absolute: target.absolute };
+            });
+            await withProjectWriteLock(this.root, signal, () => {
+              assertIntegrationBaselines(integrationEdits, (edit) => {
+                const liveExists = existsSync(edit.absolute);
+                const liveContent = liveExists ? readFileSync(edit.absolute, "utf8") : "";
+                return { exists: liveExists, content: liveContent };
+              });
+              commitFileTransaction(integrationEdits, {
+                writeAtomic: (absolute, content) => this.writeFileAtomic(absolute, content),
+                checkCancelled: () => {
+                  if (signal.aborted) throw new Error(this.t("error.implementationCancelled"));
+                },
+              });
+            });
+            committed = true;
+            this.retainedImplementations.delete(proposal.id);
+          },
+          isAborted: () => signal.aborted,
+        },
+        {
+          skipProjectChecks: reacceptOnly,
+          priorProjectChecks: retained?.projectChecks ?? [],
+        },
+      );
+      const changedFinal = pipeline.staged;
+      latestChanged = changedFinal;
+      // The pipeline committed the files. A Stop that arrived during/after
+      // commit is not a clean cancel: bail to the catch block, which
+      // reports "already landed, no WAL record yet" instead of "cancelled".
+      if (signal.aborted) throw abortError(this.t("error.implementationCancelled"));
+      latestProjectChecks = pipeline.projectChecks;
+      const acceptanceCheck = pipeline.acceptanceCheck;
+      const projectChecks = pipeline.projectChecks;
+      warnings.push(...pipeline.warnings);
+      if (pipeline.repairSummaries.length > 0) {
+        summary = [
+          summary,
+          ...pipeline.repairSummaries.map(
+            (repairSummary, index) =>
+              `Repair pass ${index + 1} (edits merged into staging and re-checked): ${repairSummary}`,
+          ),
+        ]
+          .filter(Boolean)
+          .join("\n");
       }
+      attemptSummary = summary;
+      attemptWarnings = warnings;
+      for (const edit of changedFinal) {
+        changedFiles.push(edit.path);
+        if (edit.content === null) deletedFiles.push(edit.path);
+        else appliedEdits.push({ path: edit.path, content: edit.content });
+      }
+      this.agentStatus = {
+        phase: "verifying",
+        message: this.t("session.verifying"),
+        versionId: proposal.id,
+      };
+      this.setAgentWait("verifying", this.t("wait.verifying"));
+      this.emitEvent({ type: "agent", status: this.agentStatus, state: this.getState() });
+      const scan = await this.refreshFacts(signal);
+      if (signal.aborted) throw abortError(this.t("error.implementationCancelled"));
+      const reuseCheck = evaluateReuse({
+        plan: reusePlan,
+        scan,
+        changedPaths: changedFiles,
+        deletedPaths: deletedFiles,
+        edits: appliedEdits,
+      });
+      const languageCheck = this.languageCheck();
       const checks = [
         acceptanceCheck,
         reuseCheck,
@@ -3306,12 +4622,21 @@ Rules:
         implementation,
       );
       appendRecord(walPath(this.root), record);
+      walRecorded = true;
       this.localWrites.add(record.id);
       this.refreshFromWal();
+      if (signal.aborted) throw abortError(this.t("error.implementationCancelled"));
       const failed =
         implementation.checks.some((check) => check.status === "fail") ||
         verification.results.some((result) => result.status === "fail");
-      const verified = this.snapshot.versions[proposal.id]?.status === "verified";
+      // Skipped checks (no project scripts, LSP unavailable, reuse guard
+      // with nothing to compare) do not block verification; real failures
+      // still do. The fold derives the persisted status separately — see
+      // implementationVerified.
+      const verified =
+        this.snapshot.versions[proposal.id]?.status === "verified" ||
+        implementationVerified(implementation.checks, implementation.conformance);
+      const skipped = skippedChecks(implementation.checks);
       // Finish the stream now (after the repair pass, so its tool calls are
       // included) and capture the full activity log for the persistent message.
       const activityLog = (this.stream?.activity ?? [])
@@ -3339,11 +4664,18 @@ Rules:
       this.addMessage(
         "assistant",
         "implementation",
-        verified
-          ? this.t("session.implementationVerified", { title: proposal.intent.title })
-          : failed
-            ? this.t("session.implementationChecksFailed", { title: proposal.intent.title })
-            : this.t("session.implementationIncomplete", { title: proposal.intent.title }),
+        `${
+          verified
+            ? this.t("session.implementationVerified", { title: proposal.intent.title })
+            : failed
+              ? this.t("session.implementationChecksFailed", { title: proposal.intent.title })
+              : this.t("session.implementationIncomplete", { title: proposal.intent.title })
+        }${
+          skipped.length > 0
+            ? `
+${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name} (${check.detail})`).join("; ") })}`
+            : ""
+        }`,
         {
           proposalId: proposal.id,
           details,
@@ -3355,18 +4687,65 @@ Rules:
       this.emitState();
     } catch (error) {
       const cancelled = signal.aborted || (error instanceof Error && /cancel/i.test(error.message));
+      const pipelineError = error instanceof ImplementationPipelineError ? error : null;
+      const stage: ImplementationFailureStage = pipelineError?.stage ?? failureStage;
       const toolsUnsupported =
         !cancelled &&
         ((error instanceof ProviderError && error.code === "tools-unsupported") ||
           consumeToolsUnsupportedHint());
+      const rawMessage = error instanceof Error ? error.message : String(error);
       const message = toolsUnsupported
         ? this.t("error.toolsUnsupported", { model: provider.model })
         : this.errorMessage(error);
+      // Retain the staged edits and failure evidence (acceptance opinion,
+      // check output, error reason) instead of discarding the whole attempt:
+      // the retry seeds the staging back and injects this evidence, and an
+      // acceptance-call failure can be re-accepted alone. A committed
+      // attempt is never retained — its code already landed.
+      let retainedNow: RetainedImplementation | null = null;
+      if (!cancelled && !committed) {
+        const stagedNow = pipelineError ? pipelineError.staged : latestChanged;
+        retainedNow = {
+          versionId: proposal.id,
+          stage,
+          reason: rawMessage,
+          ...(stage === "acceptance"
+            ? { acceptanceDetail: pipelineError?.acceptanceCheck?.detail ?? rawMessage }
+            : latestAcceptanceDetail && stage !== "acceptance-call"
+              ? { acceptanceDetail: latestAcceptanceDetail }
+              : {}),
+          projectChecks: pipelineError?.projectChecks ?? latestProjectChecks,
+          edits: toRetainedEdits(stagedNow),
+          summary: attemptSummary,
+          notes: attemptNotes,
+          warnings: [...attemptWarnings, ...(pipelineError?.warnings ?? [])],
+          reacceptOnly: stage === "acceptance-call" && stagedNow.length > 0,
+          retainedAt: nowIso(),
+        };
+        this.retainedImplementations.set(proposal.id, retainedNow);
+      }
+      const committedCount = latestChanged.length;
+      const committedLine =
+        committed && !walRecorded && !cancelled
+          ? this.t("session.implementationCommittedFailed", { count: committedCount })
+          : "";
+      const displayMessage =
+        stage === "acceptance" && !toolsUnsupported
+          ? this.t("session.acceptanceFailed", { detail: rawMessage })
+          : stage === "project-checks" && pipelineError
+            ? this.t("session.projectChecksFailed", {
+                names: pipelineError.projectChecks
+                  .filter((check) => check.status === "fail")
+                  .map((check) => check.name)
+                  .join(", "),
+                rounds: pipelineError.repairRounds,
+              })
+            : this.t("session.implementationFailed", { message });
       this.agentStatus = cancelled
         ? this.emptyAgentStatus()
         : {
             phase: "error",
-            message,
+            message: displayMessage,
           };
       // Keeping the partial implementation summary means "stopping" never
       // loses the work-in-progress text the user was following.
@@ -3377,42 +4756,61 @@ Rules:
         .map((entry) => `[${entry.isError ? "✗" : "✓"}] ${entry.tool} · ${entry.detail}`)
         .join("\n");
       this.finishStream();
+      const retainedLine = retainedNow
+        ? retainedNow.edits.length > 0
+          ? this.t("session.retainedStaged", { count: retainedNow.edits.length })
+          : this.t("session.retainedEvidenceOnly")
+        : "";
       this.addMessage(
         "assistant",
         cancelled ? "text" : "error",
-        cancelled
-          ? stoppedMessage(stoppedContent, this.t("session.implementationCancelled"))
-          : this.t("session.implementationFailed", {
-              message,
-            }),
+        cancelled && committed
+          ? // Landed already: say so plainly, including the WAL state,
+            // instead of reporting a clean cancellation.
+            stoppedMessage(
+              stoppedContent,
+              this.t(committedCancellationKey(walRecorded), { count: committedCount }),
+            )
+          : cancelled
+            ? stoppedMessage(stoppedContent, this.t("session.implementationCancelled"))
+            : // Failure keeps the streamed draft too, not only Stop.
+              `${stoppedContent ? `${stoppedContent}\n\n` : ""}${committedLine ? `${committedLine}\n` : ""}${displayMessage}${retainedLine ? `\n${retainedLine}` : ""}`,
         {
           proposalId: proposal.id,
           details:
             [
               toolsUnsupported
-                ? [
-                    error instanceof Error ? error.message : String(error),
-                    error instanceof ProviderError ? (error.details ?? "") : "",
-                  ]
+                ? [rawMessage, error instanceof ProviderError ? (error.details ?? "") : ""]
                     .filter(Boolean)
                     .join("\n\n")
                 : error instanceof ProviderError
                   ? error.details
-                  : error instanceof Error
-                    ? error.message
-                    : String(error),
+                  : rawMessage,
+              ...(retainedNow
+                ? retainedNow.projectChecks
+                    .filter((check) => check.status === "fail")
+                    .map(
+                      (check) => `${check.name} [${check.status}]: ${check.detail.slice(0, 4_000)}`,
+                    )
+                : []),
+              ...(retainedNow?.warnings ?? []),
               ...(failedActivityLog ? ["\n---\n" + failedActivityLog] : []),
             ].join("\n") || undefined,
-          // A non-cancelled implementation failure: offer a retry in the chat.
-          ...(cancelled ? {} : { action: "retry-implementation" as const }),
+          // Acceptance call itself failed with staging retained: offer the
+          // acceptance-only re-run. Other failures offer an evidence-fed retry.
+          ...(cancelled
+            ? {}
+            : retainedNow?.reacceptOnly
+              ? { action: "reaccept-implementation" as const }
+              : { action: "retry-implementation" as const }),
         },
       );
       this.emitState();
     } finally {
-      if (this.abortController === controller) this.abortController = null;
+      operation.release();
       if (implementationWorkspace) {
         try {
-          disposeImplementationWorkspace(implementationWorkspace);
+          await disposeImplementationWorkspace(implementationWorkspace);
         } catch {
           // Workspace cleanup must not hide the implementation result.
         }
@@ -3428,60 +4826,97 @@ Rules:
    * is a silent no-op: the UI may still have recalled the message itself.
    */
   async undoLastImplementation(versionId?: string): Promise<AppState> {
-    if (
-      this.agentStatus.phase === "planning" ||
-      this.agentStatus.phase === "implementing" ||
-      this.agentStatus.phase === "verifying"
-    ) {
-      throw new Error(this.t("error.agentWorking"));
-    }
-    const targetVersion = versionId ?? this.lastCheckpointVersionId;
-    const checkpoint = targetVersion ? this.checkpoints.get(targetVersion) : undefined;
-    if (!checkpoint) {
-      // No version to restore: the caller already rewound the chat history.
+    const operation = this.acquireOperation("undo");
+    try {
+      const targetVersion = versionId ?? this.lastCheckpointVersionId;
+      const checkpoint = targetVersion ? this.checkpoints.get(targetVersion) : undefined;
+      if (!checkpoint) {
+        if (versionId) {
+          // Explicit version but no checkpoint (e.g. after a restart, when
+          // in-memory checkpoints are gone): history was withdrawn but the
+          // code was NOT rolled back — say so instead of silently no-oping.
+          this.addMessage("system", "text", this.t("chat.checkpointMissingNoRollback"));
+        }
+        this.emitState();
+        return this.getState();
+      }
+      let result: Awaited<ReturnType<typeof restoreCheckpoint>>;
+      try {
+        result = await restoreCheckpoint(this.root, checkpoint.hash);
+      } catch {
+        // A missing checkpoint must never surface as a scary error toast: the
+        // recall itself already happened, so just report the best-effort state.
+        this.addMessage("system", "text", this.t("chat.nothingToRestore"));
+        this.emitState();
+        return this.getState();
+      }
+      this.checkpoints.delete(targetVersion as string);
+      if (this.lastCheckpointVersionId === targetVersion) this.lastCheckpointVersionId = null;
+      this.addMessage(
+        "system",
+        "text",
+        this.t("session.checkpointRestored", {
+          files: result.restored,
+          hash: checkpoint.hash.slice(0, 12),
+        }),
+      );
+      // Refresh the architecture view against the restored tree. A scan can be
+      // blocked while a proposal is under review; that must not fail the recall.
+      try {
+        await this.scan({ within: operation });
+      } catch {
+        // Keep the restored state even if the follow-up scan is skipped.
+      }
       this.emitState();
       return this.getState();
+    } finally {
+      operation.release();
     }
-    let result: Awaited<ReturnType<typeof restoreCheckpoint>>;
-    try {
-      result = await restoreCheckpoint(this.root, checkpoint.hash);
-    } catch {
-      // A missing checkpoint must never surface as a scary error toast: the
-      // recall itself already happened, so just report the best-effort state.
-      this.addMessage("system", "text", this.t("chat.nothingToRestore"));
-      this.emitState();
-      return this.getState();
-    }
-    this.checkpoints.delete(targetVersion as string);
-    if (this.lastCheckpointVersionId === targetVersion) this.lastCheckpointVersionId = null;
-    this.addMessage(
-      "system",
-      "text",
-      this.t("session.checkpointRestored", {
-        files: result.restored,
-        hash: checkpoint.hash.slice(0, 12),
-      }),
-    );
-    // Refresh the architecture view against the restored tree. A scan can be
-    // blocked while a proposal is under review; that must not fail the recall.
-    try {
-      await this.scan();
-    } catch {
-      // Keep the restored state even if the follow-up scan is skipped.
-    }
-    this.emitState();
+  }
+
+  /**
+   * Retry an approved version's implementation. When the previous attempt
+   * left retained staging + failure evidence, the retry seeds the edits back
+   * and injects the failure reason / acceptance opinion / check output
+   * instead of re-running blind.
+   */
+  async retryImplementation(versionId?: string): Promise<AppState> {
+    // Check before resolveImplementationProposal mutates this.proposal.
+    this.assertOperationIdle("implement");
+    const proposal = this.resolveImplementationProposal(versionId);
+    void this.implementVersion(proposal, {
+      retained: this.retainedImplementations.get(proposal.id) ?? null,
+    });
     return this.getState();
   }
 
-  async retryImplementation(versionId?: string): Promise<AppState> {
-    if (this.agentStatus.phase !== "idle" && this.agentStatus.phase !== "error") {
-      throw new Error(this.t("error.agentAlreadyWorking"));
+  /**
+   * Re-run only the acceptance review against staged edits retained after
+   * the acceptance call itself failed (429/timeout). The implementation is
+   * not re-run; if acceptance passes now, the retained edits commit.
+   */
+  async reacceptImplementation(versionId?: string): Promise<AppState> {
+    this.assertOperationIdle("reaccept");
+    const proposal = this.resolveImplementationProposal(versionId);
+    const retained = this.retainedImplementations.get(proposal.id);
+    if (!retained?.reacceptOnly || retained.edits.length === 0) {
+      throw new Error(this.t("error.noRetainedAcceptance"));
     }
+    void this.implementVersion(proposal, { retained, reacceptOnly: true });
+    return this.getState();
+  }
+
+  private resolveImplementationProposal(versionId?: string): InternalProposal {
+    this.assertOperationIdle("implement");
     const targetId = versionId ?? this.proposal?.id;
     if (!targetId) throw new Error(this.t("error.noVersionSelected"));
     if (this.proposal?.id === targetId && this.proposal.status === "approved") {
-      void this.implementVersion(this.proposal);
-      return this.getState();
+      return this.proposal;
+    }
+    // Retrying another version must not silently overwrite a pending
+    // (in-review or stale) proposal awaiting a decision.
+    if (this.hasPendingProposal() && this.proposal?.id !== targetId) {
+      throw new Error(this.t("error.approveOrRejectFirst"));
     }
     const version = this.snapshot.versions[targetId];
     if (!version) throw new Error(this.t("error.unknownVersionShort"));
@@ -3518,9 +4953,8 @@ Rules:
       status: "approved",
       opRecordIds: version.ops,
     };
-    this.proposal = proposal;
-    void this.implementVersion(proposal);
-    return this.getState();
+    this.setProposal(proposal);
+    return proposal;
   }
 
   /**
@@ -3530,8 +4964,17 @@ Rules:
    * dropped (issue: stopping must keep the message).
    */
   cancelAgent(): void {
-    this.abortController?.abort();
-    this.abortController = null;
+    const result = this.operations.cancelCurrent();
+    if (result !== "requested") return;
+    // Reflect "cancelling" in state immediately: repeat Stop presses see
+    // the cancelling state (and are no-ops) instead of only a toast, and
+    // the slot stays occupied until the operation actually settles.
+    this.agentStatus = {
+      ...this.agentStatus,
+      cancelling: true,
+      message: this.t("session.cancelling"),
+    };
+    this.emitState();
   }
 
   /**
@@ -3540,6 +4983,12 @@ Rules:
    * and Git are untouched; the UI clears its cache copy in a post-back event.
    */
   deleteMessage(id: string): AppState {
+    // Recalling mid-operation used to cut history under a running
+    // implementation/planning turn; refuse until it settles or is stopped.
+    this.assertOperationIdle("recall");
+    if (this.proposal?.status === "in_review" || this.proposal?.status === "stale") {
+      throw new Error(this.t("error.approveOrRejectFirst"));
+    }
     const index = this.messages.findIndex((message) => message.id === id);
     if (index < 0) {
       throw new Error(this.t("error.messageNotFound", { id }));
@@ -3558,12 +5007,13 @@ Rules:
     if (removed.length > 0) {
       this.conversationSummary = "";
       this.compactionCount = 0;
+      this.pendingPlanFeedback = "";
     }
     this.messages = retained;
     this.persistChat();
     if (removed.length > 0) {
       // Mirror the cut in the renderer before the fresh state arrives.
-      this.deps.emit({ type: "chat-delete", messageId: id });
+      this.emitEvent({ type: "chat-delete", messageId: id });
     }
     this.emitState();
     return this.getState();
@@ -3648,6 +5098,37 @@ Rules:
     return mergeInstructions(this.root, this.deps.settings.get().language);
   }
 
+  /**
+   * Context bar口径, identical to the backend compaction trigger: estimated
+   * conversation tokens (summary + history) against
+   * compactionThresholdTokens(contextWindow, ratio) from shared/context-budget.
+   * Previously the bar showed the last arbitrary provider call (jumping and
+   * resetting to zero) against a threshold twice the real trigger.
+   */
+  private contextUsage(): ContextUsage {
+    const provider = this.deps.settings.get().provider;
+    const contextWindow = provider.contextWindow ?? 128_000;
+    const threshold = compactionThresholdTokens(contextWindow, provider.compactionRatio ?? 0.8);
+    const historyMessages = this.messages
+      .filter((message) => message.kind === "text" || message.kind === "proposal")
+      .map((message) => ({ role: message.role, content: message.content }));
+    const conversationTokens =
+      estimateMessagesTokens(historyMessages) + estimateTokens(this.conversationSummary);
+    const selected = selectHistoryWithinBudget(historyMessages, threshold, {
+      summary: summaryPrompt(this.conversationSummary),
+    });
+    return {
+      ...this.lastContext,
+      model: this.lastContext.model || provider.model,
+      conversationTokens,
+      contextWindow,
+      compactionThresholdTokens: threshold,
+      compactionCount: this.compactionCount,
+      compacted: this.compactionCount > 0 || this.conversationSummary.trim().length > 0,
+      truncated: selected.truncated,
+    };
+  }
+
   getState(): AppState {
     const project: ProjectInfo = {
       root: this.root,
@@ -3670,17 +5151,25 @@ Rules:
       messages: this.messages,
       settings: this.deps.settings.get(),
       recentProjects: this.deps.recentProjects(),
-      scan: this.scanStatus,
       lsp: this.lsp,
       tools: this.tools,
       wal,
       metrics: computeProjectMetrics(this.snapshot, this.usage.totals()),
-      context: {
-        ...this.lastContext,
-        model: this.lastContext.model || this.deps.settings.get().provider.model,
+      context: this.contextUsage(),
+      agent: {
+        ...this.agentStatus,
+        cancelling: Boolean(this.operations.current?.cancelling),
+        progress:
+          this.agentStatus.phase === "idle" || this.agentStatus.phase === "error"
+            ? null
+            : (this.agentStatus.progress ?? null),
       },
-      agent: this.agentStatus,
+      scan: {
+        ...this.scanStatus,
+        progress: this.scanStatus.phase === "scanning" ? (this.scanStatus.progress ?? null) : null,
+      },
       fold: { conflicts: this.openConflicts(), warnings: this.warnings },
+      chatTruncatedCount: this.chatTruncatedCount,
     };
   }
 
@@ -3690,8 +5179,12 @@ Rules:
   }
 
   close(): void {
+    // Seal first: from here on emitEvent drops everything, so this
+    // session's teardown can never paint over the next project.
     this.closed = true;
-    this.abortController?.abort();
+    this.statePush.dispose();
+    this.operations.cancelCurrent();
+    if (this.streamTimer) clearTimeout(this.streamTimer);
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     if (this.sourceTimer) clearTimeout(this.sourceTimer);
     this.watcher?.close();

@@ -117,7 +117,7 @@ export function TopBar() {
             )}
             {reviewing
               ? t("topbar.inReview", {
-                  ordinal: ordinalLabel(nextOrdinal(app.snapshot)),
+                  ordinal: ordinalLabel(app.proposal?.ordinal ?? nextOrdinal(app.snapshot)),
                 })
               : app.scan.phase === "scanning"
                 ? t("topbar.scanning")

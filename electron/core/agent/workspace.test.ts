@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
@@ -26,16 +34,39 @@ afterEach(() => {
 });
 
 describe("implementation workspace", () => {
-  it("keeps agent edits private and excludes Jin's ledger", () => {
+  it("keeps agent edits private and excludes Jin's ledger", async () => {
     const root = fixture();
-    const workspace = createImplementationWorkspace(root);
+    const workspace = await createImplementationWorkspace(root);
     try {
       expect(existsSync(join(workspace, ".jin"))).toBe(false);
       writeFileSync(join(workspace, "src", "counter.ts"), "export const count = 1;\n");
       expect(readFileSync(join(root, "src", "counter.ts"), "utf8")).toContain("= 0");
     } finally {
-      disposeImplementationWorkspace(workspace);
+      await disposeImplementationWorkspace(workspace);
     }
+    expect(existsSync(workspace)).toBe(false);
+  });
+
+  it("excludes symlinks and build directories from the snapshot", async () => {
+    const root = fixture();
+    mkdirSync(join(root, "dist"), { recursive: true });
+    writeFileSync(join(root, "dist", "bundle.js"), "built\n");
+    symlinkSync(join(root, "src", "counter.ts"), join(root, "src", "link.ts"));
+    const workspace = await createImplementationWorkspace(root);
+    try {
+      expect(existsSync(join(workspace, "dist"))).toBe(false);
+      expect(existsSync(join(workspace, "src", "link.ts"))).toBe(false);
+      expect(existsSync(join(workspace, "src", "counter.ts"))).toBe(true);
+    } finally {
+      await disposeImplementationWorkspace(workspace);
+    }
+  });
+
+  it("rejects an already-aborted copy instead of leaving a partial workspace", async () => {
+    const root = fixture();
+    const controller = new AbortController();
+    controller.abort();
+    await expect(createImplementationWorkspace(root, controller.signal)).rejects.toThrow();
   });
 
   it("serializes concurrent final integrations", async () => {

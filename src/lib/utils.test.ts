@@ -2,13 +2,29 @@ import { describe, expect, it } from "vite-plus/test";
 import type { ArchDiff, RiskHint } from "../../shared/arch/diff";
 import { translate, type Language } from "../../shared/i18n";
 import {
+  diffVisibleCounts,
+  draftForProject,
+  enqueueTurn,
+  isAgentSettledPhase,
+  isImeComposing,
+  isRetryDisabled,
   localizeCheckDetail,
   localizeCheckName,
   localizeEvidence,
   localizeReuseReason,
   localizeReuseSummary,
+  precedingUserMessage,
+  proposalTaskIssues,
+  proposalWarnings,
   riskText,
+  shouldAcceptJinEvent,
+  shouldFlushQueue,
+  shouldSubmitOnEnter,
+  stripIpcErrorPrefix,
+  undoBlockedReason,
+  withProjectDraft,
 } from "./utils";
+import type { ChatMessage, ProposalView } from "../../shared/ipc";
 
 function translator(language: Language) {
   return (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) =>
@@ -138,5 +154,277 @@ describe("localizeEvidence", () => {
     );
     expect(localizeCheckDetail("Passed", translator("zh"))).toBe("通过");
     expect(localizeCheckDetail("command output", translator("zh"))).toBe("command output");
+  });
+});
+
+describe("IME Enter handling", () => {
+  it("never submits while composing (candidate-confirm Enter)", () => {
+    expect(shouldSubmitOnEnter({ key: "Enter", isComposing: true })).toBe(false);
+    expect(shouldSubmitOnEnter({ key: "Enter", keyCode: 229 })).toBe(false);
+    expect(isImeComposing({ isComposing: true })).toBe(true);
+    expect(isImeComposing({ keyCode: 229 })).toBe(true);
+    expect(isImeComposing({})).toBe(false);
+    expect(isImeComposing(undefined)).toBe(false);
+  });
+
+  it("submits on plain Enter only", () => {
+    expect(shouldSubmitOnEnter({ key: "Enter" })).toBe(true);
+    expect(shouldSubmitOnEnter({ key: "Enter", shiftKey: true })).toBe(false);
+    expect(shouldSubmitOnEnter({ key: "a" })).toBe(false);
+  });
+});
+
+describe("agent settled / queue", () => {
+  it("treats error as settled so queued turns flush after a failure", () => {
+    expect(isAgentSettledPhase("error")).toBe(true);
+    expect(isAgentSettledPhase("idle")).toBe(true);
+    expect(isAgentSettledPhase(undefined)).toBe(true);
+    expect(isAgentSettledPhase("planning")).toBe(false);
+    expect(isAgentSettledPhase("implementing")).toBe(false);
+    expect(isAgentSettledPhase("verifying")).toBe(false);
+  });
+
+  it("reports the queue length after enqueueing, not one more", () => {
+    const first = enqueueTurn<string>([], "a");
+    expect(first).toEqual({ queue: ["a"], count: 1 });
+    const second = enqueueTurn(first.queue, "b");
+    expect(second).toEqual({ queue: ["a", "b"], count: 2 });
+  });
+});
+
+describe("stripIpcErrorPrefix", () => {
+  it("keeps only the readable part of Electron IPC errors", () => {
+    expect(
+      stripIpcErrorPrefix(
+        "Error invoking remote method 'jin:send-message': Error: Provider timed out",
+      ),
+    ).toBe("Provider timed out");
+    expect(
+      stripIpcErrorPrefix(
+        "Error invoking remote method \"jin:scan\": Error invoking remote method 'jin:scan': Error: boom",
+      ),
+    ).toBe("boom");
+  });
+
+  it("leaves ordinary messages untouched", () => {
+    expect(stripIpcErrorPrefix("Provider timed out")).toBe("Provider timed out");
+    expect(stripIpcErrorPrefix("Error: something failed")).toBe("Error: something failed");
+  });
+});
+
+function proposalWithTasks(
+  tasks: ProposalView["intent"]["tasks"],
+  architectureOnly = false,
+): Pick<ProposalView, "intent" | "architectureOnly"> {
+  return {
+    architectureOnly,
+    intent: {
+      id: "intent-1",
+      versionId: "v1",
+      title: "T",
+      goal: "G",
+      tasks,
+      nodeIntents: [],
+      author: { kind: "agent", id: "planner" } as ProposalView["intent"]["author"],
+      createdAt: "2026-01-01T00:00:00.000Z",
+    },
+  };
+}
+
+describe("proposalTaskIssues", () => {
+  const task = (patch: Partial<ProposalView["intent"]["tasks"][number]>) => ({
+    id: "task-1",
+    title: "Do it",
+    status: "pending" as const,
+    dependsOn: [],
+    acceptance: ["works"],
+    files: ["src/a.ts"],
+    ...patch,
+  });
+
+  it("blocks tasks with no authorized files or no acceptance", () => {
+    expect(proposalTaskIssues(proposalWithTasks([task({})])).blocked).toBe(false);
+    const noFiles = proposalTaskIssues(proposalWithTasks([task({ files: [] })]));
+    expect(noFiles.blocked).toBe(true);
+    expect(noFiles.issues[0]).toMatchObject({ missingFiles: true, missingAcceptance: false });
+    const noAcceptance = proposalTaskIssues(proposalWithTasks([task({ acceptance: ["  "] })]));
+    expect(noAcceptance.blocked).toBe(true);
+    expect(noAcceptance.issues[0]).toMatchObject({
+      missingFiles: false,
+      missingAcceptance: true,
+    });
+    expect(proposalTaskIssues(proposalWithTasks([task({ files: undefined })])).blocked).toBe(true);
+  });
+
+  it("blocks an empty task list and exempts architecture-only proposals", () => {
+    expect(proposalTaskIssues(proposalWithTasks([]))).toMatchObject({
+      noTasks: true,
+      blocked: true,
+    });
+    expect(
+      proposalTaskIssues(proposalWithTasks([task({ files: [], acceptance: [] })], true)).blocked,
+    ).toBe(false);
+    expect(proposalTaskIssues(null).blocked).toBe(false);
+  });
+});
+
+describe("proposalWarnings", () => {
+  it("reads proposal warnings defensively", () => {
+    expect(proposalWarnings({ warnings: ["dropped 2 ops", "", "  "] })).toEqual(["dropped 2 ops"]);
+    expect(proposalWarnings({ intent: { warnings: ["from intent"] } })).toEqual(["from intent"]);
+    expect(proposalWarnings({})).toEqual([]);
+    expect(proposalWarnings(null)).toEqual([]);
+    expect(proposalWarnings({ warnings: "nope" })).toEqual([]);
+  });
+});
+
+describe("diffVisibleCounts", () => {
+  it("previews 10 rows collapsed and reveals all rows expanded", () => {
+    expect(diffVisibleCounts(20, 5, false)).toEqual({
+      nodeShown: 10,
+      edgeShown: 0,
+      hidden: 15,
+      total: 25,
+    });
+    expect(diffVisibleCounts(20, 5, true)).toEqual({
+      nodeShown: 20,
+      edgeShown: 5,
+      hidden: 0,
+      total: 25,
+    });
+    expect(diffVisibleCounts(6, 9, false)).toEqual({
+      nodeShown: 6,
+      edgeShown: 4,
+      hidden: 5,
+      total: 15,
+    });
+  });
+
+  it("collapses short lists to nothing and expands to everything", () => {
+    expect(diffVisibleCounts(3, 2, false)).toEqual({
+      nodeShown: 0,
+      edgeShown: 0,
+      hidden: 5,
+      total: 5,
+    });
+    expect(diffVisibleCounts(3, 2, true).hidden).toBe(0);
+    expect(diffVisibleCounts(0, 0, true).total).toBe(0);
+  });
+});
+
+describe("retry / undo gates", () => {
+  it("disables every retry while busy, generating, or scanning", () => {
+    expect(isRetryDisabled({ busy: null, phase: "idle", scanPhase: "ready" })).toBe(false);
+    expect(isRetryDisabled({ busy: null, phase: "error", scanPhase: "ready" })).toBe(false);
+    expect(isRetryDisabled({ busy: "x", phase: "idle", scanPhase: "ready" })).toBe(true);
+    expect(isRetryDisabled({ busy: null, phase: "implementing", scanPhase: "ready" })).toBe(true);
+    expect(isRetryDisabled({ busy: null, phase: "idle", scanPhase: "scanning" })).toBe(true);
+  });
+
+  it("blocks undo during review and while working", () => {
+    expect(undoBlockedReason({ busy: null, phase: "idle", reviewing: false })).toBeNull();
+    expect(undoBlockedReason({ busy: null, phase: "idle", reviewing: true })).toBe("reviewing");
+    expect(undoBlockedReason({ busy: null, phase: "planning", reviewing: false })).toBe("working");
+    expect(undoBlockedReason({ busy: "x", phase: "idle", reviewing: false })).toBe("working");
+  });
+});
+
+describe("precedingUserMessage", () => {
+  const row = (id: string, role: ChatMessage["role"]): ChatMessage => ({
+    id,
+    role,
+    kind: role === "user" ? "text" : "error",
+    content: id,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
+
+  it("finds the user turn an error belongs to", () => {
+    const messages = [
+      row("u1", "user"),
+      row("a1", "assistant"),
+      row("u2", "user"),
+      row("e1", "assistant"),
+    ];
+    expect(precedingUserMessage(messages, 3)?.id).toBe("u2");
+    expect(precedingUserMessage(messages, messages.length)?.id).toBe("u2");
+    expect(precedingUserMessage(messages, 0)).toBeNull();
+  });
+});
+
+describe("shouldAcceptJinEvent (stale / previous-project events)", () => {
+  const current = { projectRoot: "/projects/b", lastSeq: 10 };
+
+  it("drops expired events at or below the last applied seq", () => {
+    expect(
+      shouldAcceptJinEvent(current, { type: "state", projectRoot: "/projects/b", seq: 10 }),
+    ).toBe(false);
+    expect(
+      shouldAcceptJinEvent(current, { type: "state", projectRoot: "/projects/a", seq: 3 }),
+    ).toBe(false);
+    expect(
+      shouldAcceptJinEvent(current, { type: "state", projectRoot: "/projects/b", seq: 11 }),
+    ).toBe(true);
+  });
+
+  it("drops stream/chat-delete events from the previous project", () => {
+    expect(
+      shouldAcceptJinEvent(current, { type: "stream", projectRoot: "/projects/a", seq: 11 }),
+    ).toBe(false);
+    expect(
+      shouldAcceptJinEvent(current, { type: "chat-delete", projectRoot: "/projects/a", seq: 11 }),
+    ).toBe(false);
+    expect(
+      shouldAcceptJinEvent(current, { type: "stream", projectRoot: "/projects/b", seq: 11 }),
+    ).toBe(true);
+  });
+
+  it("accepts a fresh-seq state event that switches project, and unstamped app events", () => {
+    expect(
+      shouldAcceptJinEvent(current, { type: "state", projectRoot: "/projects/c", seq: 11 }),
+    ).toBe(true);
+    expect(shouldAcceptJinEvent(current, { type: "menu" })).toBe(true);
+    expect(shouldAcceptJinEvent(current, { type: "error" })).toBe(true);
+  });
+});
+
+describe("shouldFlushQueue (Stop holds the queue)", () => {
+  const base = {
+    busy: null,
+    phase: "idle" as const,
+    reviewing: false,
+    heldAfterStop: false,
+    queueLength: 1,
+  };
+
+  it("flushes when settled and not held", () => {
+    expect(shouldFlushQueue(base)).toBe(true);
+    expect(shouldFlushQueue({ ...base, phase: "error" })).toBe(true);
+  });
+
+  it("never auto-flushes a queue held after Stop", () => {
+    expect(shouldFlushQueue({ ...base, heldAfterStop: true })).toBe(false);
+    expect(shouldFlushQueue({ ...base, heldAfterStop: true, phase: "error" })).toBe(false);
+  });
+
+  it("holds while busy, working, reviewing, or empty", () => {
+    expect(shouldFlushQueue({ ...base, busy: "scan" })).toBe(false);
+    expect(shouldFlushQueue({ ...base, phase: "implementing" })).toBe(false);
+    expect(shouldFlushQueue({ ...base, reviewing: true })).toBe(false);
+    expect(shouldFlushQueue({ ...base, queueLength: 0 })).toBe(false);
+  });
+});
+
+describe("project drafts", () => {
+  it("isolates drafts per project root", () => {
+    let drafts = withProjectDraft({}, "/projects/a", "draft for A");
+    drafts = withProjectDraft(drafts, "/projects/b", "draft for B");
+    expect(draftForProject(drafts, "/projects/a")).toBe("draft for A");
+    expect(draftForProject(drafts, "/projects/b")).toBe("draft for B");
+    expect(draftForProject(drafts, "/projects/c")).toBe("");
+    expect(draftForProject(drafts, null)).toBe("");
+    // Clearing A (sent) leaves B untouched.
+    drafts = withProjectDraft(drafts, "/projects/a", "");
+    expect(draftForProject(drafts, "/projects/a")).toBe("");
+    expect(draftForProject(drafts, "/projects/b")).toBe("draft for B");
   });
 });

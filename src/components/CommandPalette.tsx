@@ -18,7 +18,7 @@ import {
 } from "lucide-react";
 import type { MessageKey } from "../../shared/i18n";
 import { useLanguage, useT } from "../lib/i18n";
-import { isReviewing } from "../lib/utils";
+import { isImeComposing, isReviewing } from "../lib/utils";
 import { useJin } from "../state/useJin";
 
 interface PaletteCommand {
@@ -257,6 +257,8 @@ export function CommandPalette() {
         return;
       }
       if (!useJin.getState().commandOpen) return;
+      // Enter mid-composition confirms the IME candidate, not the command.
+      if (isImeComposing(event)) return;
       if (event.key === "Escape") {
         event.preventDefault();
         setOpen(false);
