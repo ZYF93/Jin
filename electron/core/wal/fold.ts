@@ -223,7 +223,9 @@ export function foldWal(records: readonly WalRecord[]): FoldResult {
     const version = snapshot.versions[versionId];
     const intent = intents.get(versionId);
     if (!version || !intent) continue;
-    if (!["approved", "pending_implementation", "implemented", "verified"].includes(version.status)) {
+    if (
+      !["approved", "pending_implementation", "implemented", "verified"].includes(version.status)
+    ) {
       continue;
     }
 

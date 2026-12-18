@@ -268,9 +268,7 @@ describe("foldWal", () => {
         versionId,
         gitCommit: "test-commit",
         files: ["src/Feature.tsx"],
-        checks: [
-          { name: "architecture conformance", status: "pass", detail: "all checks passed" },
-        ],
+        checks: [{ name: "architecture conformance", status: "pass", detail: "all checks passed" }],
         conformance: [{ opId: op.id, status: "pass", evidence: ["node applied"] }],
         actor: ACTOR,
         createdAt: new Date(BASE_TIME + idCounter).toISOString(),

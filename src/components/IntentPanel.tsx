@@ -332,9 +332,7 @@ function VersionRow({ version, current }: { version: VersionState; current: bool
   const canRetry =
     configured &&
     intent?.mode !== "architecture" &&
-    ["approved", "pending_implementation", "implemented", "verified"].includes(
-      version.status,
-    ) &&
+    ["approved", "pending_implementation", "implemented", "verified"].includes(version.status) &&
     (app?.agent.phase === "idle" || app?.agent.phase === "error");
   const canAmend =
     version.status === "implemented" &&
@@ -373,9 +371,7 @@ function VersionRow({ version, current }: { version: VersionState; current: bool
                       ? "chip-accent"
                       : "";
               return (
-                <span className={`chip h-[20px] px-1.5 text-[11px] ${chipClass}`}>
-                  {label}
-                </span>
+                <span className={`chip h-[20px] px-1.5 text-[11px] ${chipClass}`}>{label}</span>
               );
             })()}
             <span className="text-[11px] text-[var(--faint)]">
@@ -485,9 +481,7 @@ function HistorySection() {
     (a, b) => (b.ordinal ?? 0) - (a.ordinal ?? 0),
   );
   const current = versions.find((version) =>
-    ["approved", "pending_implementation", "implemented", "verified"].includes(
-      version.status,
-    ),
+    ["approved", "pending_implementation", "implemented", "verified"].includes(version.status),
   );
   return (
     <section>

@@ -74,7 +74,7 @@ describe("runHooks", () => {
       expect(vetoed.blocked).toBe(true);
       const passed = await runHooks({ root, event: "preToolUse", tool: "read_file", args: {} });
       expect(passed.blocked).toBe(false);
-      void shell;
+      shell;
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

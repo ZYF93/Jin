@@ -1645,8 +1645,7 @@ const zh: Record<MessageKey, string> = {
   "review.removed": "删除",
   "review.modified": "修改",
   "review.nodeChangesTitle": "节点变更",
-  "review.nodeChangesHint":
-    "本次提案触及的每个节点与边的字段级差异。未变更的节点不显示。",
+  "review.nodeChangesHint": "本次提案触及的每个节点与边的字段级差异。未变更的节点不显示。",
   "review.edgeAdded": "新增边",
   "review.edgeRemoved": "删除边",
   "review.edgeModified": "修改边",

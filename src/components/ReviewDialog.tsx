@@ -195,7 +195,13 @@ function NodeIntentCard({
 }
 
 /** One compact row describing a single node change with field-level diff. */
-function NodeChangeRow({ change, t }: { change: NodeChange; t: (key: MessageKey, params?: import("../../shared/i18n").TranslationParams) => string }) {
+function NodeChangeRow({
+  change,
+  t,
+}: {
+  change: NodeChange;
+  t: (key: MessageKey, params?: import("../../shared/i18n").TranslationParams) => string;
+}) {
   const node = change.after ?? change.before;
   if (!node) return null;
   const changeLabel_ = t(`review.nodeChange.${change.change}` as MessageKey);
@@ -228,19 +234,32 @@ function NodeChangeRow({ change, t }: { change: NodeChange; t: (key: MessageKey,
       {change.change === "modified" && change.fields.length > 0 ? (
         <div className="mt-1.5 space-y-0.5">
           {change.fields.slice(0, 6).map((field) => {
-            const nodeField = (node: import("../../shared/arch/types").ArchNode | null, f: string): string => {
+            const nodeField = (
+              node: import("../../shared/arch/types").ArchNode | null,
+              f: string,
+            ): string => {
               if (!node) return "—";
               switch (f) {
-                case "responsibility": return node.responsibility || "—";
-                case "name": return node.name || "—";
-                case "file": return node.file || "—";
-                case "path": return node.path || "—";
-                case "symbol": return node.symbol || "—";
-                case "status": return node.status || "—";
-                case "kind": return node.kind || "—";
-                case "level": return node.level || "—";
-                case "parentId": return node.parentId || "—";
-                default: return "—";
+                case "responsibility":
+                  return node.responsibility || "—";
+                case "name":
+                  return node.name || "—";
+                case "file":
+                  return node.file || "—";
+                case "path":
+                  return node.path || "—";
+                case "symbol":
+                  return node.symbol || "—";
+                case "status":
+                  return node.status || "—";
+                case "kind":
+                  return node.kind || "—";
+                case "level":
+                  return node.level || "—";
+                case "parentId":
+                  return node.parentId || "—";
+                default:
+                  return "—";
               }
             };
             const beforeVal = nodeField(change.before, field);
@@ -325,7 +344,13 @@ function EdgeChangeRow({
  * and edge the proposal touches, with before → after values for modified
  * fields. Collapsed by default when the list is long.
  */
-function DiffChangesSection({ proposal, t }: { proposal: ProposalView; t: (key: MessageKey, params?: import("../../shared/i18n").TranslationParams) => string }) {
+function DiffChangesSection({
+  proposal,
+  t,
+}: {
+  proposal: ProposalView;
+  t: (key: MessageKey, params?: import("../../shared/i18n").TranslationParams) => string;
+}) {
   const [expanded, setExpanded] = useState(true);
   const nodeChanges = Object.values(proposal.diff.nodes);
   const edgeChanges = Object.values(proposal.diff.edges);
@@ -333,7 +358,10 @@ function DiffChangesSection({ proposal, t }: { proposal: ProposalView; t: (key: 
   if (total === 0) return null;
   const shown = total > 14 ? 10 : total;
   const nodeShown = nodeChanges.slice(0, shown);
-  const edgeShown = edgeChanges.slice(0, shown > nodeChanges.length ? shown - nodeChanges.length : shown);
+  const edgeShown = edgeChanges.slice(
+    0,
+    shown > nodeChanges.length ? shown - nodeChanges.length : shown,
+  );
   return (
     <section>
       <div className="mb-1.5 flex items-center gap-2">
@@ -356,7 +384,12 @@ function DiffChangesSection({ proposal, t }: { proposal: ProposalView; t: (key: 
             <NodeChangeRow key={change.id} change={change} t={t} />
           ))}
           {edgeShown.map((change) => (
-            <EdgeChangeRow key={change.id} change={change} baseSnapshot={proposal.baseSnapshot} t={t} />
+            <EdgeChangeRow
+              key={change.id}
+              change={change}
+              baseSnapshot={proposal.baseSnapshot}
+              t={t}
+            />
           ))}
           {total > shown ? (
             <div className="text-[10.5px] text-[var(--faint)]">

@@ -501,8 +501,12 @@ export async function runEkoCoder(
               `No LSP symbols found for ${path}${query ? ` matching "${query}"` : ""}. Use read_file to inspect the content.`,
             );
           }
-          const lines = symbols.map((s) => `${s.kind} ${s.name}${s.line !== undefined ? ` (line ${s.line})` : ""}`);
-          return toolResult(`${lines.join("\n")}\n(${symbols.length} symbol${symbols.length === 1 ? "" : "s"} in ${path})`);
+          const lines = symbols.map(
+            (s) => `${s.kind} ${s.name}${s.line !== undefined ? ` (line ${s.line})` : ""}`,
+          );
+          return toolResult(
+            `${lines.join("\n")}\n(${symbols.length} symbol${symbols.length === 1 ? "" : "s"} in ${path})`,
+          );
         } catch (error) {
           return toolResult(
             `Error: ${error instanceof Error ? error.message : String(error)}`,

@@ -2238,7 +2238,9 @@ export class ProjectSession {
     if (this.conflicts.length === 0) return [];
     const resolved = new Set<string>();
     for (const version of Object.values(this.snapshot.versions)) {
-      if (!["approved", "pending_implementation", "implemented", "verified"].includes(version.status)) {
+      if (
+        !["approved", "pending_implementation", "implemented", "verified"].includes(version.status)
+      ) {
         continue;
       }
       const intent = this.snapshot.intents[version.intentId];
@@ -2898,7 +2900,9 @@ Rules:
               lspSymbols: (path, query, limit) => {
                 const all = this.lastLspFacts?.symbols ?? [];
                 const byPath = all.filter((s) => s.path === path);
-                const filtered = query ? byPath.filter((s) => s.name.toLowerCase().includes(query.toLowerCase())) : byPath;
+                const filtered = query
+                  ? byPath.filter((s) => s.name.toLowerCase().includes(query.toLowerCase()))
+                  : byPath;
                 return filtered.slice(0, limit).map((s) => ({
                   name: s.name,
                   kind: s.kind,
@@ -2928,7 +2932,7 @@ Rules:
                   ...(ekoContent ? {} : { phase: "thinking" as const }),
                 });
                 this.pushActivity("todo", todoSummary);
-                void list;
+                list;
               },
               onUsage: (usage) => this.recordUsage("eko", provider.model, usage),
               onThinking: (text) => {
@@ -3225,7 +3229,9 @@ Rules:
               lspSymbols: (path, query, limit) => {
                 const all = this.lastLspFacts?.symbols ?? [];
                 const byPath = all.filter((s) => s.path === path);
-                const filtered = query ? byPath.filter((s) => s.name.toLowerCase().includes(query.toLowerCase())) : byPath;
+                const filtered = query
+                  ? byPath.filter((s) => s.name.toLowerCase().includes(query.toLowerCase()))
+                  : byPath;
                 return filtered.slice(0, limit).map((s) => ({
                   name: s.name,
                   kind: s.kind,
@@ -3259,7 +3265,7 @@ Rules:
               `Repair pass failed: ${repairError instanceof Error ? repairError.message : String(repairError)}`,
             );
           }
-          void repairRan;
+          repairRan;
         }
         projectChecks = await runProjectChecks(workspace);
       }
@@ -3375,21 +3381,22 @@ Rules:
             }),
         {
           proposalId: proposal.id,
-          details: [
-            toolsUnsupported
-              ? [
-                  error instanceof Error ? error.message : String(error),
-                  error instanceof ProviderError ? (error.details ?? "") : "",
-                ]
-                  .filter(Boolean)
-                  .join("\n\n")
-              : error instanceof ProviderError
-                ? error.details
-                : error instanceof Error
-                  ? error.message
-                  : String(error),
-            ...(failedActivityLog ? ["\n---\n" + failedActivityLog] : []),
-          ].join("\n") || undefined,
+          details:
+            [
+              toolsUnsupported
+                ? [
+                    error instanceof Error ? error.message : String(error),
+                    error instanceof ProviderError ? (error.details ?? "") : "",
+                  ]
+                    .filter(Boolean)
+                    .join("\n\n")
+                : error instanceof ProviderError
+                  ? error.details
+                  : error instanceof Error
+                    ? error.message
+                    : String(error),
+              ...(failedActivityLog ? ["\n---\n" + failedActivityLog] : []),
+            ].join("\n") || undefined,
           // A non-cancelled implementation failure: offer a retry in the chat.
           ...(cancelled ? {} : { action: "retry-implementation" as const }),
         },
@@ -3472,7 +3479,9 @@ Rules:
     }
     const version = this.snapshot.versions[targetId];
     if (!version) throw new Error(this.t("error.unknownVersionShort"));
-    if (!["approved", "pending_implementation", "implemented", "verified"].includes(version.status)) {
+    if (
+      !["approved", "pending_implementation", "implemented", "verified"].includes(version.status)
+    ) {
       throw new Error(this.t("error.approvedOnly"));
     }
     const intent = this.snapshot.intents[version.intentId];

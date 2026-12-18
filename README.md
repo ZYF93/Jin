@@ -4,7 +4,9 @@
 
 **Review the intent, not the diff.**
 
-Jin is an architecture-first coding agent for desktop. Other agents answer _"can it finish the job?"_ — Jin answers _"can it be trusted with production code?"_ Before a single line is written, Jin proposes the architecture change: which modules and symbols are touched, how big the impact is, and what "done" means. You approve that proposal — and only then does any code get written.
+Your coding agent just handed you an 800-line diff and a confident summary. The summary doesn't mention the two files it changed outside the task, the part it quietly skipped, or the decision it made for you. You merge it anyway — reading everything would take longer than writing it yourself.
+
+Jin is an architecture-first coding agent for desktop, built to make that moment unnecessary. Other agents answer _"can it finish the job?"_ — Jin answers _"can it be trusted with production code?"_ Before a single line is written, Jin proposes the architecture change: which modules and symbols are touched, how big the impact is, and what "done" means. You approve that proposal — and only then does any code get written, inside the file whitelist you approved, checked against acceptance criteria before it lands.
 
 [![Latest release](https://img.shields.io/github/v/release/ZYF93/Jin)](https://github.com/ZYF93/Jin/releases)
 [![Build and release](https://github.com/ZYF93/Jin/actions/workflows/release.yml/badge.svg)](https://github.com/ZYF93/Jin/actions/workflows/release.yml)
@@ -40,10 +42,14 @@ Jin flips the order. You review **intent and impact**, not an 800-line diff:
 ## Highlights
 
 - **Architecture you can see.** The scan produces an L0/L1 map plus method/field facets, refined by a semantic pass that follows your `AGENTS.md`. Review exact intents per module, file, and symbol before anything is written.
+- **Review the change, field by field.** The review dialog opens with a node-changes section showing before→after diffs for every architecture node and edge, so the first thing you see is exactly what moves. Clicking a node on the canvas pops the same inspector: facet changes, intent, field diffs.
 - **AGENTS.md, honored everywhere.** Project-root and global rule files are injected into scanning, planning, and every implementation worker — style, conventions, and language rules (e.g. "always reply in Chinese") reach generated intents and code, down to the symbol level.
 - **Bounded edits.** Up to three disjoint tasks run as isolated sub-agents in separate workspaces. Concurrent edits to the same file are detected at integration instead of silently overwriting each other.
 - **Verify, repair, conform.** Four gates, in order: independent LLM review of every acceptance criterion → write-locked atomic landing → your project's own checks plus one repair round → architecture conformance against a fresh scan. Acceptance happens _before_ code lands in your project.
 - **A ledger, not a black box.** Approved decisions live in `.jin/wal.jsonl` — a Git-friendly append-only log (ULID + hybrid logical clock + causal `parents` + canonical SHA-256), mergeable across branches with a Git merge driver. SQLite is only a disposable materialization; delete it and the WAL rebuilds it.
+- **Implementation that knows the codebase.** The implementing agent gets `lsp_symbols` / `lsp_diagnostics` tools and is steered to query symbols and diagnostics instead of blindly reading files and running full typechecks.
+- **Failure you can act on.** Implementation results and failures carry the complete tool-call log, rendered line by line in chat. A failed run comes with a **Retry implementation** button — no re-describing the task, no guessing where it stopped.
+- **Approved ≠ implemented, and Jin says so.** If implementation fails or never runs, the version is marked `pending_implementation` ("approved · awaiting implementation") instead of a blanket "approved". Open the project later — or hand the WAL to a teammate — and Jin surfaces those versions with a **Continue implementation** button.
 - **Full LLM visibility.** Streaming thinking and tool-call status, expandable agent activity, and JSONL request/response logs you can open from Settings.
 - **One-click undo.** Every turn is a versioned WAL entry with a Git checkpoint; the working tree is restored without moving `HEAD`, and the composer is refilled with your original message.
 - **MCP, web, and images.** Connect MCP servers, use built-in grep/glob/web-fetch/web-search tools, and paste screenshots for vision-capable models.
@@ -65,7 +71,7 @@ A full walkthrough of the differences is in [docs/overview.md](docs/overview.md)
 
 **Jin fits when** the change is big enough that a diff is hard to trust: refactors, feature work across modules, and production code where a wrong edit is expensive. If you want to approve _what_ changes before _how_ it changes, this is the tool.
 
-**Jin is not for** one-off scripts, demos, or quick prototypes — a small fix doesn't need a proposal round-trip. It's also honest about its current limits: there is no true sandbox yet (safety is enforced by allowlist + audit, not isolation), and it's a 0.1.x project. See [docs/overview.md](docs/overview.md) for the full picture.
+**Jin is not for** one-off scripts, demos, or quick prototypes — a small fix doesn't need a proposal round-trip. It's also honest about its current limits: there is no true sandbox yet (safety is enforced by allowlist + audit, not isolation), the acceptance judge is still a model, and it's a 0.2.x project. See [docs/overview.md](docs/overview.md) for the full picture.
 
 ## What Jin does
 
@@ -73,7 +79,8 @@ A full walkthrough of the differences is in [docs/overview.md](docs/overview.md)
 - Creates an intent for a request, including the responsibilities of the affected architecture nodes, and shows the proposed architecture change for review. Approval is required before implementation starts.
 - Approval binds task acceptance criteria and writable file paths. Up to three tasks with disjoint file scopes run in isolated workspaces; integration detects concurrent edits to the same file instead of overwriting them.
 - Before changes reach the project, Jin checks the approved file scope and independently reviews each acceptance criterion. Invalid patches or failed reviews leave project source files unchanged.
-- Searches existing code for reuse before writing, then rescans and reports architecture drift after implementation.
+- Searches existing code for reuse before writing, then rescans and reports architecture drift after implementation. The implementing agent can query LSP symbols and diagnostics directly (`lsp_symbols` / `lsp_diagnostics`) instead of reading whole files.
+- Tracks approved-but-not-yet-implemented versions explicitly: failures keep their full tool-call log and a retry button, and pending versions can be picked up later — including by a teammate who just pulled the WAL.
 - Keeps the shared architecture history in `.jin/wal.jsonl`, so it can be reviewed and merged with normal Git workflows.
 - Connects to OpenAI Chat/Responses, Anthropic Messages, Google Gemini, Ollama, and custom gateways. Model lists can be refreshed from the provider, a built-in preset table fills in context window and price, and a custom model ID can be entered if it is not listed. Optional web-search endpoint and per-provider custom request headers are supported.
 - Follows `AGENTS.md`: a project-root file and a global file (editable in Settings) are injected into the semantic scan, the planner, and every implementation worker. Facet-level intents are judged by the model and validated against LSP facts, so conventions and language rules reach the symbol level.
@@ -191,10 +198,10 @@ The initialization command is idempotent. It creates the project files if needed
 
 ## Build from source
 
-Requirements: Node.js 24 and pnpm 12.15.0 (the repository pins the pnpm version).
+Requirements: Node.js 24, pnpm 12.15.0 (the repository pins the pnpm version), and Vite+ (`vp`, the unified toolchain CLI used for install, check and test).
 
 ```bash
-pnpm install --frozen-lockfile
+vp install
 pnpm dev
 ```
 
@@ -211,7 +218,7 @@ pnpm dist               # create the platform installer(s)
 
 LSP-based symbol discovery depends on language servers installed on the user's machine. The architecture scan still works without an LSP server, but symbol-level navigation and diagnostics will be limited for that language.
 
-By the numbers: ~47,000 lines of TypeScript across the Electron main process, React renderer, and shared IPC layer; 52 test files; three-platform desktop builds (Windows / macOS / Linux).
+By the numbers: ~50,000 lines of TypeScript across the Electron main process, React renderer, and shared IPC layer; 54 test files, 336 tests; three-platform desktop builds (Windows / macOS / Linux).
 
 ## Releases
 

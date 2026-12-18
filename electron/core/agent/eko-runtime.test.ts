@@ -310,8 +310,10 @@ describe("runEkoCoder callbacks", () => {
 describe("lsp tool callbacks", () => {
   it("exposes lsp_symbols and lsp_diagnostics wired to the provided callbacks", async () => {
     const root = fixture();
-    let capturedTools: Array<{ name: string; execute: (a: Record<string, unknown>) => Promise<unknown> }> =
-      [];
+    let capturedTools: Array<{
+      name: string;
+      execute: (a: Record<string, unknown>) => Promise<unknown>;
+    }> = [];
     const fakeModule = {
       config: {},
       Agent: class {

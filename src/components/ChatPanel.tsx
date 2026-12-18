@@ -146,9 +146,7 @@ function ChatBubble({ message }: { message: ChatMessage }) {
           {message.details ? (
             <details className="message-details">
               <summary>
-                {message.kind === "implementation"
-                  ? t("chat.toolCalls")
-                  : t("chat.details")}
+                {message.kind === "implementation" ? t("chat.toolCalls") : t("chat.details")}
               </summary>
               <div className="message-details-body">
                 {/* Split the details into the summary/checks part and the tool-call log
@@ -162,9 +160,7 @@ function ChatBubble({ message }: { message: ChatMessage }) {
                   }
                   const summaryPart = message.details!.slice(0, idx);
                   const toolLogPart = message.details!.slice(idx + sep.length);
-                  const toolLines = toolLogPart
-                    .split("\n")
-                    .filter((line) => line.trim());
+                  const toolLines = toolLogPart.split("\n").filter((line) => line.trim());
                   return (
                     <>
                       <pre>{summaryPart.trim()}</pre>
