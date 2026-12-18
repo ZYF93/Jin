@@ -187,6 +187,7 @@ export function foldWal(records: readonly WalRecord[]): FoldResult {
   for (const versionId of intents.keys()) {
     const version = snapshot.versions[versionId];
     if (!version) continue;
+    const intent = intents.get(versionId);
     const decision = chosenDecisions.get(versionId) ?? null;
     if (decision) {
       version.status = decision.decision === "rejected" ? "rejected" : "approved";
@@ -195,6 +196,14 @@ export function foldWal(records: readonly WalRecord[]): FoldResult {
       const implementation = latestImplementation(implementations.get(versionId) ?? []);
       if (implementation) {
         version.status = isVerified(implementation) ? "verified" : "implemented";
+      } else if (intent?.mode === "code") {
+        // A `code`-mode intent without an implementation record means the
+        // version is approved but not yet implemented — whether the run
+        // failed, was cancelled, or has not started. Mark it so the UI can
+        // offer a "continue implementation" affordance. Architecture-only
+        // intents (and records from older versions that predate `mode`)
+        // legitimately have no implementation and stay `approved`.
+        version.status = "pending_implementation";
       }
     } else if (!decision && (implementations.get(versionId) ?? []).length > 0) {
       warnings.push(`Version ${versionId}: implementation exists without an approval`);
@@ -214,7 +223,7 @@ export function foldWal(records: readonly WalRecord[]): FoldResult {
     const version = snapshot.versions[versionId];
     const intent = intents.get(versionId);
     if (!version || !intent) continue;
-    if (!["approved", "implemented", "verified"].includes(version.status)) {
+    if (!["approved", "pending_implementation", "implemented", "verified"].includes(version.status)) {
       continue;
     }
 

@@ -8,7 +8,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { useState } from "react";
-import type { RiskHint } from "../../shared/arch/diff";
+import type { EdgeChange, NodeChange, RiskHint } from "../../shared/arch/diff";
 import type { MessageKey } from "../../shared/i18n";
 import type { ProposalView } from "../../shared/ipc";
 import { useT } from "../lib/i18n";
@@ -194,6 +194,185 @@ function NodeIntentCard({
   );
 }
 
+/** One compact row describing a single node change with field-level diff. */
+function NodeChangeRow({ change, t }: { change: NodeChange; t: (key: MessageKey, params?: import("../../shared/i18n").TranslationParams) => string }) {
+  const node = change.after ?? change.before;
+  if (!node) return null;
+  const changeLabel_ = t(`review.nodeChange.${change.change}` as MessageKey);
+  const chipClass =
+    change.change === "added"
+      ? "text-[var(--success)]"
+      : change.change === "removed"
+        ? "text-[var(--danger)]"
+        : "text-[var(--warning)]";
+  const glyph = change.change === "added" ? "+" : change.change === "removed" ? "−" : "~";
+  return (
+    <div className="rounded-md border border-[var(--border)] bg-[var(--panel)] px-2.5 py-2">
+      <div className="flex items-center gap-1.5">
+        <span className={`font-mono-ui text-[11px] font-bold ${chipClass}`}>{glyph}</span>
+        <span className="font-mono-ui min-w-0 flex-1 truncate text-[11.5px] font-semibold text-[var(--text)]">
+          {node.name}
+        </span>
+        <span className={`chip h-[19px] shrink-0 px-1.5 text-[10.5px] ${chipClass}`}>
+          {changeLabel_}
+        </span>
+        <span className="ml-auto shrink-0 font-mono-ui text-[10px] text-[var(--faint)]">
+          {node.level} · {node.kind}
+        </span>
+      </div>
+      {node.file ? (
+        <div className="mt-0.5 font-mono-ui truncate text-[10.5px] text-[var(--faint)]">
+          {node.file}
+        </div>
+      ) : null}
+      {change.change === "modified" && change.fields.length > 0 ? (
+        <div className="mt-1.5 space-y-0.5">
+          {change.fields.slice(0, 6).map((field) => {
+            const nodeField = (node: import("../../shared/arch/types").ArchNode | null, f: string): string => {
+              if (!node) return "—";
+              switch (f) {
+                case "responsibility": return node.responsibility || "—";
+                case "name": return node.name || "—";
+                case "file": return node.file || "—";
+                case "path": return node.path || "—";
+                case "symbol": return node.symbol || "—";
+                case "status": return node.status || "—";
+                case "kind": return node.kind || "—";
+                case "level": return node.level || "—";
+                case "parentId": return node.parentId || "—";
+                default: return "—";
+              }
+            };
+            const beforeVal = nodeField(change.before, field);
+            const afterVal = nodeField(change.after, field);
+            return (
+              <div key={field} className="flex items-baseline gap-1.5 text-[10.5px]">
+                <span className="font-mono-ui shrink-0 text-[var(--faint)]">{field}:</span>
+                <span className="min-w-0 truncate text-[var(--muted)] line-through decoration-[var(--danger)]/50">
+                  {String(beforeVal ?? "—")}
+                </span>
+                <span className="shrink-0 text-[var(--faint)]">→</span>
+                <span className="min-w-0 truncate font-medium text-[var(--text)]">
+                  {String(afterVal ?? "—")}
+                </span>
+              </div>
+            );
+          })}
+          {change.fields.length > 6 ? (
+            <div className="text-[10px] text-[var(--faint)]">
+              {t("review.moreFields", { count: change.fields.length - 6 })}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+      {change.change === "added" && node.responsibility ? (
+        <div className="mt-1 truncate text-[10.5px] leading-relaxed text-[var(--muted)]">
+          {node.responsibility}
+        </div>
+      ) : null}
+      {change.change === "removed" && node.responsibility ? (
+        <div className="mt-1 truncate text-[10.5px] leading-relaxed text-[var(--faint)] line-through">
+          {node.responsibility}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** One compact row describing a single edge change. */
+function EdgeChangeRow({
+  change,
+  baseSnapshot,
+  t,
+}: {
+  change: EdgeChange;
+  baseSnapshot: ProposalView["baseSnapshot"];
+  t: (key: MessageKey, params?: import("../../shared/i18n").TranslationParams) => string;
+}) {
+  const edge = change.after ?? change.before;
+  if (!edge) return null;
+  const nodes = baseSnapshot.nodes;
+  const fromName = nodes[edge.from]?.name ?? edge.from;
+  const toName = nodes[edge.to]?.name ?? edge.to;
+  const label =
+    change.change === "added"
+      ? t("review.edgeAdded")
+      : change.change === "removed"
+        ? t("review.edgeRemoved")
+        : t("review.edgeModified");
+  const chipClass =
+    change.change === "added"
+      ? "text-[var(--success)]"
+      : change.change === "removed"
+        ? "text-[var(--danger)]"
+        : "text-[var(--warning)]";
+  const glyph = change.change === "added" ? "+" : change.change === "removed" ? "−" : "~";
+  return (
+    <div className="flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--panel)] px-2.5 py-1.5">
+      <span className={`font-mono-ui text-[11px] font-bold ${chipClass}`}>{glyph}</span>
+      <span className="font-mono-ui min-w-0 flex-1 truncate text-[11px] text-[var(--text)]">
+        {fromName}
+        <span className="text-[var(--faint)]"> -[{edge.kind}]→ </span>
+        {toName}
+      </span>
+      <span className={`chip h-[18px] shrink-0 px-1.5 text-[10px] ${chipClass}`}>{label}</span>
+    </div>
+  );
+}
+
+/**
+ * A field-level diff section for the review dialog sidebar. Shows every node
+ * and edge the proposal touches, with before → after values for modified
+ * fields. Collapsed by default when the list is long.
+ */
+function DiffChangesSection({ proposal, t }: { proposal: ProposalView; t: (key: MessageKey, params?: import("../../shared/i18n").TranslationParams) => string }) {
+  const [expanded, setExpanded] = useState(true);
+  const nodeChanges = Object.values(proposal.diff.nodes);
+  const edgeChanges = Object.values(proposal.diff.edges);
+  const total = nodeChanges.length + edgeChanges.length;
+  if (total === 0) return null;
+  const shown = total > 14 ? 10 : total;
+  const nodeShown = nodeChanges.slice(0, shown);
+  const edgeShown = edgeChanges.slice(0, shown > nodeChanges.length ? shown - nodeChanges.length : shown);
+  return (
+    <section>
+      <div className="mb-1.5 flex items-center gap-2">
+        <span className="panel-title">{t("review.nodeChangesTitle")}</span>
+        <span className="chip h-[19px] px-1.5 text-[10.5px]">{total}</span>
+        <button
+          type="button"
+          className="ml-auto text-[10.5px] text-[var(--accent)] hover:underline"
+          onClick={() => setExpanded((v) => !v)}
+        >
+          {expanded ? t("review.collapse") : t("review.expand")}
+        </button>
+      </div>
+      <p className="mb-2 text-[10.5px] leading-relaxed text-[var(--faint)]">
+        {t("review.nodeChangesHint")}
+      </p>
+      {expanded ? (
+        <div className="space-y-1">
+          {nodeShown.map((change) => (
+            <NodeChangeRow key={change.id} change={change} t={t} />
+          ))}
+          {edgeShown.map((change) => (
+            <EdgeChangeRow key={change.id} change={change} baseSnapshot={proposal.baseSnapshot} t={t} />
+          ))}
+          {total > shown ? (
+            <div className="text-[10.5px] text-[var(--faint)]">
+              {t("review.moreChanges", { count: total - shown })}
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <div className="text-[10.5px] text-[var(--faint)]">
+          {t("review.expandToView", { count: total })}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function ReviewDetails({ proposal }: { proposal: ProposalView }) {
   const t = useT();
   const intent = proposal.intent;
@@ -258,6 +437,8 @@ function ReviewDetails({ proposal }: { proposal: ProposalView }) {
           <div className="mt-0.5 text-[11px] text-[var(--muted)]">{t("review.modified")}</div>
         </div>
       </div>
+
+      <DiffChangesSection proposal={proposal} t={t} />
 
       <section>
         <div className="panel-title mb-2">{t("review.tasks")}</div>

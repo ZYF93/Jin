@@ -308,6 +308,7 @@ export function statusLabel(status: VersionStatus): string {
     draft: "status.draft",
     in_review: "status.in_review",
     approved: "status.approved",
+    pending_implementation: "status.pending_implementation",
     rejected: "status.rejected",
     implemented: "status.implemented",
     verified: "status.verified",
@@ -331,6 +332,8 @@ export function statusTone(
   status: VersionStatus,
 ): "muted" | "accent" | "success" | "warning" | "danger" {
   switch (status) {
+    case "pending_implementation":
+      return "warning";
     case "approved":
     case "implemented":
     case "verified":

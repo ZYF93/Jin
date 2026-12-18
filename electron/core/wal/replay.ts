@@ -141,7 +141,12 @@ export function replayVersion(records: readonly WalRecord[], versionId: string):
     baseHash,
     targetHash,
     diffHash,
-    applied: ["approved", "implemented", "verified"].includes(version.status),
+    applied: [
+      "approved",
+      "pending_implementation",
+      "implemented",
+      "verified",
+    ].includes(version.status),
     warnings,
   };
 }

@@ -11,6 +11,7 @@ import {
   Copy,
   Check,
   RefreshCw,
+  RotateCcw,
   GitPullRequest,
   MessageSquare,
   ScanSearch,
@@ -71,6 +72,7 @@ function ChatBubble({ message }: { message: ChatMessage }) {
   const deleteMessage = useJin((state) => state.deleteMessage);
   const setComposerSeed = useJin((state) => state.setComposerSeed);
   const retrySemantic = useJin((state) => state.retrySemantic);
+  const retryImplementation = useJin((state) => state.retryImplementation);
   const scanPhase = useJin((state) => state.app?.scan.phase);
   // A scan-retry is blocked while a scan/retry is in flight so the button
   // cannot be spammed; it re-enables once the run settles.
@@ -143,8 +145,71 @@ function ChatBubble({ message }: { message: ChatMessage }) {
           ) : null}
           {message.details ? (
             <details className="message-details">
-              <summary>{t("chat.details")}</summary>
-              <pre>{message.details}</pre>
+              <summary>
+                {message.kind === "implementation"
+                  ? t("chat.toolCalls")
+                  : t("chat.details")}
+              </summary>
+              <div className="message-details-body">
+                {/* Split the details into the summary/checks part and the tool-call log
+                    (separated by "---" followed by lines starting with "[✓]" or "[✗]"). */}
+                {(() => {
+                  const sep = "\n---\n";
+                  const idx = message.details!.lastIndexOf(sep);
+                  if (idx < 0) {
+                    // No tool log; just show the plain pre block.
+                    return <pre>{message.details}</pre>;
+                  }
+                  const summaryPart = message.details!.slice(0, idx);
+                  const toolLogPart = message.details!.slice(idx + sep.length);
+                  const toolLines = toolLogPart
+                    .split("\n")
+                    .filter((line) => line.trim());
+                  return (
+                    <>
+                      <pre>{summaryPart.trim()}</pre>
+                      {toolLines.length > 0 ? (
+                        <div className="mt-2 border-t border-[var(--border)] pt-2">
+                          <div className="mb-1.5 text-[10px] font-semibold tracking-wide text-[var(--faint)] uppercase">
+                            {t("chat.toolCallLog", { count: toolLines.length })}
+                          </div>
+                          <div className="max-h-44 space-y-0.5 overflow-y-auto rounded-md bg-[var(--code-bg)] p-2">
+                            {toolLines.map((line, i) => {
+                              const isError = line.startsWith("[✗]");
+                              const content = line.slice(4).trim();
+                              const dotIdx = content.indexOf(" · ");
+                              const toolName = dotIdx >= 0 ? content.slice(0, dotIdx) : content;
+                              const toolDetail = dotIdx >= 0 ? content.slice(dotIdx + 3) : "";
+                              return (
+                                <div
+                                  key={i}
+                                  className={`flex items-start gap-1.5 font-mono-ui text-[10.5px] leading-snug ${
+                                    isError ? "text-[var(--danger)]" : "text-[var(--muted)]"
+                                  }`}
+                                >
+                                  <span
+                                    className={`mt-0.5 shrink-0 ${
+                                      isError ? "text-[var(--danger)]" : "text-[var(--success)]"
+                                    }`}
+                                  >
+                                    {isError ? "✗" : "✓"}
+                                  </span>
+                                  <span className="shrink-0 font-medium text-[var(--text)]">
+                                    {toolName}
+                                  </span>
+                                  <span className="min-w-0 flex-1 truncate text-[var(--faint)]">
+                                    {toolDetail}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ) : null}
+                    </>
+                  );
+                })()}
+              </div>
             </details>
           ) : null}
           {message.action === "retry-scan" ? (
@@ -156,6 +221,33 @@ function ChatBubble({ message }: { message: ChatMessage }) {
               {retryBusy ? <Spinner size={12} /> : <RefreshCw size={12} />}
               {retryBusy ? t("chat.firstScanRetrying") : t("chat.firstScanRetry")}
             </button>
+          ) : null}
+          {message.action === "retry-implementation" && message.proposalId ? (
+            <div className="mt-2.5">
+              <button
+                className="btn btn-primary h-8 w-full text-[11.5px]"
+                disabled={Boolean(busy)}
+                onClick={() => void retryImplementation(message.proposalId!)}
+              >
+                {busy ? <Spinner size={12} /> : <RotateCcw size={12} />}
+                {busy ? t("chat.retryingImplementation") : t("chat.retryImplementation")}
+              </button>
+              <div className="mt-1 text-[10.5px] leading-relaxed text-[var(--faint)]">
+                {t("chat.retryHint")}
+              </div>
+            </div>
+          ) : null}
+          {message.action === "continue-implementation" && message.proposalId ? (
+            <div className="mt-2.5">
+              <button
+                className="btn btn-primary h-8 w-full text-[11.5px]"
+                disabled={Boolean(busy)}
+                onClick={() => void retryImplementation(message.proposalId!)}
+              >
+                {busy ? <Spinner size={12} /> : <RotateCcw size={12} />}
+                {busy ? t("chat.retryingImplementation") : t("chat.continuePendingImplementation")}
+              </button>
+            </div>
           ) : null}
         </div>
         <div
@@ -268,7 +360,7 @@ function AgentActivity({ suppressError = false }: { suppressError?: boolean }) {
               <div className="mt-2 space-y-2">
                 {stream.activity.length > 0 ? (
                   <div className="max-h-28 space-y-1 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--panel)] p-2">
-                    {stream.activity.slice(-12).map((entry) => (
+                    {stream.activity.slice(-20).map((entry) => (
                       <div
                         key={entry.id}
                         className="flex min-w-0 items-start gap-2 text-[11px] leading-snug"

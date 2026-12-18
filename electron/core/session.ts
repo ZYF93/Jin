@@ -390,9 +390,10 @@ export class ProjectSession {
         "code.read",
         "code.write",
         "code.search",
+        "lsp.symbols",
+        "lsp.diagnostics",
         "shell.run",
         "test.run",
-        "lsp.symbols",
         "git.status",
         "mcp.call",
         "skill.read",
@@ -554,46 +555,47 @@ export class ProjectSession {
   }
 
   /**
-   * Approval is durable in the WAL. If the process stopped after recording an
-   * approval but before the implementation record was appended, resume the
-   * newest code version after loading the source context. This does not depend
-   * on planner history or the size of its compressed architecture prompt.
+   * Surface a "pending implementation" notice for the newest version that is
+   * approved but has no implementation record yet. The notice carries a retry
+   * action so any developer who pulled this WAL can continue the architecture
+   * implementation manually. It never auto-resumes: the user (or a teammate)
+   * decides when to start.
    */
   resumePendingImplementation(): void {
-    if (!this.scanResult || !this.deps.settings.isAgentConfigured()) return;
+    if (!this.scanResult) return;
     if (this.agentStatus.phase !== "idle" && this.agentStatus.phase !== "error") return;
-    const latest = Object.values(this.snapshot.versions).sort(
-      (left, right) => (right.ordinal ?? 0) - (left.ordinal ?? 0),
-    )[0];
-    if (!latest || latest.status !== "approved" || latest.implementations.length > 0) return;
-    const intent = this.snapshot.intents[latest.intentId];
-    if (!intent || intent.mode === "architecture") return;
-    const cancelledEn = translate("en", "session.implementationCancelled");
-    const cancelledZh = translate("zh", "session.implementationCancelled");
-    const attemptEnded = this.messages.some(
+    const pending = Object.values(this.snapshot.versions)
+      .filter((version) => version.status === "pending_implementation")
+      .sort((left, right) => (right.ordinal ?? 0) - (left.ordinal ?? 0));
+    if (pending.length === 0) return;
+    // If we already posted a pending-implementation notice for this version in
+    // the current chat, do not duplicate it.
+    const alreadyNotified = this.messages.some(
       (message) =>
-        message.proposalId === latest.id &&
-        (message.kind === "error" ||
-          message.content === cancelledEn ||
-          message.content === cancelledZh ||
-          message.content.endsWith(cancelledEn) ||
-          message.content.endsWith(cancelledZh)),
+        message.action === "continue-implementation" &&
+        pending.some((version) => message.proposalId === version.id),
     );
-    if (attemptEnded) return;
-    this.addMessage(
-      "assistant",
-      "text",
-      this.t("session.resumingImplementation", { title: intent.title }),
-      { proposalId: latest.id },
-    );
-    void this.retryImplementation(latest.id).catch((error: unknown) => {
-      this.agentStatus = {
-        phase: "error",
-        message: error instanceof Error ? error.message : String(error),
-        versionId: latest.id,
-      };
-      this.emitState();
-    });
+    if (alreadyNotified) return;
+    for (const version of pending.slice(0, 3)) {
+      const intent = this.snapshot.intents[version.intentId];
+      if (!intent || intent.mode === "architecture") continue;
+      const agentConfigured = this.deps.settings.isAgentConfigured();
+      this.addMessage(
+        "assistant",
+        "text",
+        agentConfigured
+          ? this.t("session.pendingImplementationNotice", {
+              ordinal: `v${version.ordinal ?? "?"}`,
+              title: intent.title,
+            })
+          : this.t("session.pendingImplementationPausedNotice", {
+              ordinal: `v${version.ordinal ?? "?"}`,
+              title: intent.title,
+            }),
+        { proposalId: version.id, action: "continue-implementation" },
+      );
+    }
+    this.emitState();
   }
 
   private currentActor(): Actor {
@@ -1216,6 +1218,7 @@ export class ProjectSession {
       nodeIntents,
       author: this.currentActor(),
       createdAt: nowIso(),
+      mode: "code",
     };
   }
 
@@ -2235,7 +2238,9 @@ export class ProjectSession {
     if (this.conflicts.length === 0) return [];
     const resolved = new Set<string>();
     for (const version of Object.values(this.snapshot.versions)) {
-      if (!["approved", "implemented", "verified"].includes(version.status)) continue;
+      if (!["approved", "pending_implementation", "implemented", "verified"].includes(version.status)) {
+        continue;
+      }
       const intent = this.snapshot.intents[version.intentId];
       for (const id of intent?.resolves ?? []) resolved.add(id);
     }
@@ -2769,7 +2774,8 @@ export class ProjectSession {
 Rules:
 - Start by writing a todo_write list covering the implementation steps; keep it updated as you work (mark exactly one item in_progress).
 - Use architecture to re-read the approved L0/L1/facet graph and structural ops before editing.
-- Use grep for exact symbol/string/import lookups and glob to discover files; use search_code to find reusable existing implementations before writing new code.
+- Use lsp_symbols to list the symbols a file defines before reading it; it is faster and token-cheaper than read_file for "what's in this file?". Use lsp_diagnostics to check for type errors in the files you are editing — do not run the full typecheck just to find out about problems in one file.
+- Use grep for exact string/import lookups and glob to discover files; use search_code to find reusable existing implementations before writing new code.
 - Use read_file to inspect current source. Use apply_patch for existing files; every edit is a unified diff and is staged virtually.
 - Keep unified-diff hunk line counts exact. Never use placeholder hunk headers; if apply_patch rejects a patch, regenerate it from the current file contents.
 - Use write_file only for new files or when a patch cannot represent the change.
@@ -2889,6 +2895,23 @@ Rules:
               ops: proposal.ops,
               reusePlan,
               searchCode: (query, limit) => this.rag.search(query, limit ?? 8),
+              lspSymbols: (path, query, limit) => {
+                const all = this.lastLspFacts?.symbols ?? [];
+                const byPath = all.filter((s) => s.path === path);
+                const filtered = query ? byPath.filter((s) => s.name.toLowerCase().includes(query.toLowerCase())) : byPath;
+                return filtered.slice(0, limit).map((s) => ({
+                  name: s.name,
+                  kind: s.kind,
+                  ...(s.line !== undefined ? { line: s.line } : {}),
+                  detail: s.detail,
+                }));
+              },
+              lspDiagnostics: (path, severity, limit) => {
+                const all = this.lastLspFacts?.diagnostics ?? [];
+                let filtered = path ? all.filter((d) => d.path === path) : all;
+                if (severity) filtered = filtered.filter((d) => d.severity === severity);
+                return filtered.slice(0, limit ?? 30);
+              },
               mcpTools: this.mcp.agentTools(),
               images: this.lastUserImages,
               rtk: settings.agent.rtkCompression,
@@ -2948,7 +2971,7 @@ Rules:
               },
             });
             if (eko.edits.length === 0) {
-              throw new Error(`Task ${index + 1} did not stage any source changes.`);
+              throw new Error(this.t("session.taskNoStagedChanges", { index: index + 1 }));
             }
             return { worker, eko };
           } finally {
@@ -2971,7 +2994,8 @@ Rules:
         .join("\n");
       notes = workerResults.flatMap(({ eko }) => eko.notes);
       warnings.push(...workerResults.flatMap(({ eko }) => eko.warnings));
-      this.finishStream();
+      // The stream stays alive through the repair pass so its tool calls are
+      // captured too; it is finished just before the result message is added.
       const changedFiles: string[] = [];
       const deletedFiles: string[] = [];
       const appliedEdits: Array<{ path: string; content: string }> = [];
@@ -3198,6 +3222,23 @@ Rules:
               ops: proposal.ops,
               reusePlan,
               searchCode: (query, limit) => this.rag.search(query, limit ?? 8),
+              lspSymbols: (path, query, limit) => {
+                const all = this.lastLspFacts?.symbols ?? [];
+                const byPath = all.filter((s) => s.path === path);
+                const filtered = query ? byPath.filter((s) => s.name.toLowerCase().includes(query.toLowerCase())) : byPath;
+                return filtered.slice(0, limit).map((s) => ({
+                  name: s.name,
+                  kind: s.kind,
+                  ...(s.line !== undefined ? { line: s.line } : {}),
+                  detail: s.detail,
+                }));
+              },
+              lspDiagnostics: (path, severity, limit) => {
+                const all = this.lastLspFacts?.diagnostics ?? [];
+                let filtered = path ? all.filter((d) => d.path === path) : all;
+                if (severity) filtered = filtered.filter((d) => d.severity === severity);
+                return filtered.slice(0, limit ?? 30);
+              },
               mcpTools: this.mcp.agentTools(),
               images: this.lastUserImages,
               rtk: settings.agent.rtkCompression,
@@ -3259,6 +3300,12 @@ Rules:
         implementation.checks.some((check) => check.status === "fail") ||
         verification.results.some((result) => result.status === "fail");
       const verified = this.snapshot.versions[proposal.id]?.status === "verified";
+      // Finish the stream now (after the repair pass, so its tool calls are
+      // included) and capture the full activity log for the persistent message.
+      const activityLog = (this.stream?.activity ?? [])
+        .map((entry) => `[${entry.isError ? "✗" : "✓"}] ${entry.tool} · ${entry.detail}`)
+        .join("\n");
+      this.finishStream();
       const details = [
         this.t("session.summary", { summary: summary || this.t("common.none") }),
         ...notes,
@@ -3275,6 +3322,7 @@ Rules:
           .map((result) =>
             this.t("session.conformanceLine", { evidence: result.evidence.join("; ") }),
           ),
+        ...(activityLog ? ["\n---\n" + activityLog] : []),
       ].join("\n");
       this.addMessage(
         "assistant",
@@ -3284,7 +3332,12 @@ Rules:
           : failed
             ? this.t("session.implementationChecksFailed", { title: proposal.intent.title })
             : this.t("session.implementationIncomplete", { title: proposal.intent.title }),
-        { proposalId: proposal.id, details },
+        {
+          proposalId: proposal.id,
+          details,
+          // Failed checks / incomplete: offer a retry affordance in the chat.
+          ...(failed ? { action: "retry-implementation" as const } : {}),
+        },
       );
       this.agentStatus = this.emptyAgentStatus();
       this.emitState();
@@ -3306,6 +3359,11 @@ Rules:
       // Keeping the partial implementation summary means "stopping" never
       // loses the work-in-progress text the user was following.
       const stoppedContent = this.stream?.content?.trim();
+      // Preserve the tool activity log on failure too, so the user can see
+      // exactly what the agent was doing when it stopped.
+      const failedActivityLog = (this.stream?.activity ?? [])
+        .map((entry) => `[${entry.isError ? "✗" : "✓"}] ${entry.tool} · ${entry.detail}`)
+        .join("\n");
       this.finishStream();
       this.addMessage(
         "assistant",
@@ -3317,16 +3375,23 @@ Rules:
             }),
         {
           proposalId: proposal.id,
-          details: toolsUnsupported
-            ? [
-                error instanceof Error ? error.message : String(error),
-                error instanceof ProviderError ? (error.details ?? "") : "",
-              ]
-                .filter(Boolean)
-                .join("\n\n") || undefined
-            : error instanceof ProviderError
-              ? error.details
-              : undefined,
+          details: [
+            toolsUnsupported
+              ? [
+                  error instanceof Error ? error.message : String(error),
+                  error instanceof ProviderError ? (error.details ?? "") : "",
+                ]
+                  .filter(Boolean)
+                  .join("\n\n")
+              : error instanceof ProviderError
+                ? error.details
+                : error instanceof Error
+                  ? error.message
+                  : String(error),
+            ...(failedActivityLog ? ["\n---\n" + failedActivityLog] : []),
+          ].join("\n") || undefined,
+          // A non-cancelled implementation failure: offer a retry in the chat.
+          ...(cancelled ? {} : { action: "retry-implementation" as const }),
         },
       );
       this.emitState();
@@ -3407,7 +3472,7 @@ Rules:
     }
     const version = this.snapshot.versions[targetId];
     if (!version) throw new Error(this.t("error.unknownVersionShort"));
-    if (!["approved", "implemented", "verified"].includes(version.status)) {
+    if (!["approved", "pending_implementation", "implemented", "verified"].includes(version.status)) {
       throw new Error(this.t("error.approvedOnly"));
     }
     const intent = this.snapshot.intents[version.intentId];

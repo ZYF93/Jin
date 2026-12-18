@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronRight,
   Circle,
+  CircleDot,
   Code2,
   Gauge,
   GitCommitHorizontal,
@@ -331,7 +332,9 @@ function VersionRow({ version, current }: { version: VersionState; current: bool
   const canRetry =
     configured &&
     intent?.mode !== "architecture" &&
-    ["approved", "implemented", "verified"].includes(version.status) &&
+    ["approved", "pending_implementation", "implemented", "verified"].includes(
+      version.status,
+    ) &&
     (app?.agent.phase === "idle" || app?.agent.phase === "error");
   const canAmend =
     version.status === "implemented" &&
@@ -355,19 +358,26 @@ function VersionRow({ version, current }: { version: VersionState; current: bool
             {intent?.title ?? t("common.unknownIntent")}
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-1.5">
-            <span
-              className={`chip h-[20px] px-1.5 text-[11px] ${
-                statusTone(version.status) === "success"
+            {(() => {
+              const pendingImpl = version.status === "pending_implementation";
+              const label = pendingImpl
+                ? t("status.pending_implementation")
+                : statusLabel(version.status);
+              const chipClass = pendingImpl
+                ? "chip-warning"
+                : statusTone(version.status) === "success"
                   ? "chip-success"
                   : statusTone(version.status) === "danger"
                     ? "chip-danger"
                     : statusTone(version.status) === "accent"
                       ? "chip-accent"
-                      : ""
-              }`}
-            >
-              {statusLabel(version.status)}
-            </span>
+                      : "";
+              return (
+                <span className={`chip h-[20px] px-1.5 text-[11px] ${chipClass}`}>
+                  {label}
+                </span>
+              );
+            })()}
             <span className="text-[11px] text-[var(--faint)]">
               {formatDate(version.updatedAt || version.createdAt)}
             </span>
@@ -475,7 +485,9 @@ function HistorySection() {
     (a, b) => (b.ordinal ?? 0) - (a.ordinal ?? 0),
   );
   const current = versions.find((version) =>
-    ["approved", "implemented", "verified"].includes(version.status),
+    ["approved", "pending_implementation", "implemented", "verified"].includes(
+      version.status,
+    ),
   );
   return (
     <section>
@@ -717,11 +729,29 @@ export function IntentPanel() {
         {proposal && proposal.status === "approved" ? (
           <div className="inner-panel p-3">
             <div className="flex items-center gap-2">
-              <ShieldCheck size={14} className="text-[var(--success)]" />
+              {(() => {
+                const version = app?.snapshot?.versions[proposal.id];
+                const pendingImpl = version?.status === "pending_implementation";
+                return pendingImpl ? (
+                  <CircleDot size={14} className="shrink-0 text-[var(--warning)]" />
+                ) : (
+                  <ShieldCheck size={14} className="text-[var(--success)]" />
+                );
+              })()}
               <span className="text-[12.5px] font-semibold">{t("intent.latestApproval")}</span>
-              <span className="chip chip-success ml-auto h-[20px] px-1.5 text-[11px]">
-                {t("intent.approved")}
-              </span>
+              {(() => {
+                const version = app?.snapshot?.versions[proposal.id];
+                const pendingImpl = version?.status === "pending_implementation";
+                return pendingImpl ? (
+                  <span className="chip chip-warning ml-auto h-[20px] px-1.5 text-[11px]">
+                    {t("status.pending_implementation")}
+                  </span>
+                ) : (
+                  <span className="chip chip-success ml-auto h-[20px] px-1.5 text-[11px]">
+                    {t("intent.approved")}
+                  </span>
+                );
+              })()}
             </div>
             <div className="mt-1.5 line-clamp-2 text-[12px] text-[var(--muted)]">
               {proposal.intent.title}

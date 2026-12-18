@@ -536,7 +536,7 @@ export interface ChatMessage {
   proposalId?: string;
   details?: string;
   /** An inline affordance rendered inside the bubble (e.g. a scan retry action). */
-  action?: "retry-scan";
+  action?: "retry-scan" | "retry-implementation" | "continue-implementation";
 }
 
 /** One visible tool call or error row inside the streaming activity feed. */

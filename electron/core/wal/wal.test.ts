@@ -22,7 +22,7 @@ import { formatHlc } from "../time/hlc";
 import { foldWal } from "./fold";
 import { appendRecord, appendRecords, loadWal, writeWalAtomic } from "./io";
 import { mergeWalRecords } from "./merge";
-import { sealRecord } from "./record";
+import { sealRecord, makeImplementationRecord } from "./record";
 
 const ACTOR: Actor = { id: "user:test", kind: "user", name: "Test" };
 const BASE_TIME = 1_700_000_000_000;
@@ -202,6 +202,85 @@ describe("foldWal", () => {
     expect(result.snapshot.versions[versionId]?.status).toBe("approved");
     expect(result.snapshot.versions[versionId]?.ordinal).toBe(1);
     expect(result.snapshot.recordCount).toBe(3);
+  });
+
+  it("marks an approved code-mode version without an implementation as pending_implementation", () => {
+    const versionId = nextId();
+    const nodeId = nextId();
+    const intent = makeIntent(versionId, "Add feature", [
+      { nodeId, statement: "Own the feature", invariants: [], acceptance: [] },
+    ]);
+    intent.mode = "code";
+    const intentRec = intentRecord(intent);
+    const op = opRecord(versionId, { op: "node.add", node: makeNode(nodeId, "Feature") }, [
+      intentRec.id,
+    ]);
+    const decision = decisionRecord(versionId, "approved", diffHashForVersion(intent, [op], []), [
+      op.id,
+    ]);
+
+    const result = foldWal([intentRec, op, decision]);
+
+    expect(result.conflicts).toEqual([]);
+    expect(result.snapshot.versions[versionId]?.status).toBe("pending_implementation");
+  });
+
+  it("leaves an approved architecture-only version as approved (no implementation expected)", () => {
+    const versionId = nextId();
+    const nodeId = nextId();
+    const intent = makeIntent(versionId, "Import module");
+    intent.mode = "architecture";
+    const intentRec = intentRecord(intent);
+    const op = opRecord(versionId, { op: "node.add", node: makeNode(nodeId, "Module") }, [
+      intentRec.id,
+    ]);
+    const decision = decisionRecord(versionId, "approved", diffHashForVersion(intent, [op], []), [
+      op.id,
+    ]);
+
+    const result = foldWal([intentRec, op, decision]);
+
+    expect(result.snapshot.versions[versionId]?.status).toBe("approved");
+  });
+
+  it("promotes a pending_implementation version to implemented once an implementation record lands", () => {
+    const versionId = nextId();
+    const nodeId = nextId();
+    const intent = makeIntent(versionId, "Add feature");
+    intent.mode = "code";
+    const intentRec = intentRecord(intent);
+    const op = opRecord(versionId, { op: "node.add", node: makeNode(nodeId, "Feature") }, [
+      intentRec.id,
+    ]);
+    const decision = decisionRecord(versionId, "approved", diffHashForVersion(intent, [op], []), [
+      op.id,
+    ]);
+    const implementationRecord = makeImplementationRecord(
+      {
+        id: nextId(),
+        versionId,
+        actor: ACTOR,
+        hlc: nextHlc(),
+        parents: [decision.id],
+      },
+      {
+        id: nextId(),
+        versionId,
+        gitCommit: "test-commit",
+        files: ["src/Feature.tsx"],
+        checks: [
+          { name: "architecture conformance", status: "pass", detail: "all checks passed" },
+        ],
+        conformance: [{ opId: op.id, status: "pass", evidence: ["node applied"] }],
+        actor: ACTOR,
+        createdAt: new Date(BASE_TIME + idCounter).toISOString(),
+      },
+    );
+
+    const result = foldWal([intentRec, op, decision, implementationRecord]);
+
+    expect(result.snapshot.versions[versionId]?.status).toBe("verified");
+    expect(result.snapshot.versions[versionId]?.implementations.length).toBe(1);
   });
 
   it("keeps draft and rejected versions in history without applying them", () => {

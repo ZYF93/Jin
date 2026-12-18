@@ -144,6 +144,7 @@ export type VersionStatus =
   | "draft"
   | "in_review"
   | "approved"
+  | "pending_implementation"
   | "implemented"
   | "verified"
   | "rejected"

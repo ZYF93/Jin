@@ -231,6 +231,25 @@ export interface EkoCoderInput {
   ops: ArchOp[];
   reusePlan: ReusePlan | null;
   searchCode: (query: string, limit?: number) => ReuseCandidate[] | Promise<ReuseCandidate[]>;
+  /** LSP symbol lookup for the `lsp_symbols` tool. Returns symbols filtered by path and optional name query. */
+  lspSymbols?: (
+    path: string,
+    query: string,
+    limit: number,
+  ) => Array<{ name: string; kind: string; line?: number; detail: string }>;
+  /** LSP diagnostics lookup for the `lsp_diagnostics` tool. */
+  lspDiagnostics?: (
+    path?: string,
+    severity?: "error" | "warning" | "info",
+    limit?: number,
+  ) => Array<{
+    path: string;
+    line: number;
+    character: number;
+    severity: string;
+    message: string;
+    source: string;
+  }>;
   /** MCP tools exposed to the agent, in addition to Jin's built-ins. */
   mcpTools?: readonly EkoMcpTool[];
   /** Optional configured search endpoint for the web_search tool. */
@@ -438,6 +457,105 @@ export async function runEkoCoder(
           }
           const body = result.hits.map((hit) => `${hit.path}:${hit.line}: ${hit.text}`).join("\n");
           return toolResult(`${body}${result.truncated ? "\n… [results truncated]" : ""}`);
+        } catch (error) {
+          return toolResult(
+            `Error: ${error instanceof Error ? error.message : String(error)}`,
+            true,
+          );
+        }
+      },
+    },
+    {
+      name: "lsp_symbols",
+      description:
+        "Query the language server's symbol index for a specific file. Returns the symbols found by LSP (functions, classes, methods, properties, etc.) with their names, kinds, and line numbers. Use this instead of reading a whole file when you only need to know what symbols a file exports or defines. Falls back to grep if the LSP has no data for that file.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Project-relative file path." },
+          query: {
+            type: "string",
+            description:
+              "Optional symbol name substring to filter results. Empty returns all symbols.",
+          },
+          limit: {
+            type: "number",
+            description: "Maximum symbols to return, 1-100 (default 40).",
+          },
+        },
+        required: ["path"],
+      },
+      supportParallelCalls: true,
+      execute: async (args) => {
+        const path = typeof args.path === "string" ? args.path : "";
+        if (!path) return toolResult("Error: path is required", true);
+        const query = typeof args.query === "string" ? args.query : "";
+        const limit =
+          typeof args.limit === "number" && Number.isFinite(args.limit)
+            ? Math.max(1, Math.min(100, Math.trunc(args.limit)))
+            : 40;
+        try {
+          const symbols = input.lspSymbols?.(path, query, limit) ?? [];
+          if (symbols.length === 0) {
+            return toolResult(
+              `No LSP symbols found for ${path}${query ? ` matching "${query}"` : ""}. Use read_file to inspect the content.`,
+            );
+          }
+          const lines = symbols.map((s) => `${s.kind} ${s.name}${s.line !== undefined ? ` (line ${s.line})` : ""}`);
+          return toolResult(`${lines.join("\n")}\n(${symbols.length} symbol${symbols.length === 1 ? "" : "s"} in ${path})`);
+        } catch (error) {
+          return toolResult(
+            `Error: ${error instanceof Error ? error.message : String(error)}`,
+            true,
+          );
+        }
+      },
+    },
+    {
+      name: "lsp_diagnostics",
+      description:
+        "Query the language server's current diagnostics for one or more files. Returns type errors, lint warnings, and info messages. Use this instead of running the full typecheck when you only need to know about problems in specific files you are editing.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: {
+            type: "string",
+            description: "Project-relative file path. Omit to list all files with diagnostics.",
+          },
+          severity: {
+            type: "string",
+            enum: ["error", "warning", "info"],
+            description: "Optional severity filter. Defaults to all.",
+          },
+          limit: {
+            type: "number",
+            description: "Maximum diagnostics to return, 1-50 (default 30).",
+          },
+        },
+      },
+      supportParallelCalls: true,
+      execute: async (args) => {
+        const path = typeof args.path === "string" ? args.path : undefined;
+        const severity =
+          typeof args.severity === "string" && ["error", "warning", "info"].includes(args.severity)
+            ? (args.severity as "error" | "warning" | "info")
+            : undefined;
+        const limit =
+          typeof args.limit === "number" && Number.isFinite(args.limit)
+            ? Math.max(1, Math.min(50, Math.trunc(args.limit)))
+            : 30;
+        try {
+          const diags = input.lspDiagnostics?.(path, severity, limit) ?? [];
+          if (diags.length === 0) {
+            return toolResult(
+              `No ${severity ?? ""} diagnostics found${path ? ` for ${path}` : ""}.`,
+            );
+          }
+          const lines = diags.map(
+            (d) =>
+              `${d.path}:${d.line}:${d.character} [${d.severity}]${d.source ? ` ${d.source}:` : ""} ${d.message}`,
+          );
+          return toolResult(lines.join("\n"));
         } catch (error) {
           return toolResult(
             `Error: ${error instanceof Error ? error.message : String(error)}`,

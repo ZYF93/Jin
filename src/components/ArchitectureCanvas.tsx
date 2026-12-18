@@ -1434,7 +1434,7 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
         ) : null}
       </div>
 
-      {!compact && selected && inspectorContext ? (
+      {selected && inspectorContext ? (
         <NodeInspector
           node={selected}
           onClose={() => setSelectedNode(null)}

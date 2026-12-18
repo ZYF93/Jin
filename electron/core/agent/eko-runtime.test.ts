@@ -307,6 +307,107 @@ describe("runEkoCoder callbacks", () => {
   });
 });
 
+describe("lsp tool callbacks", () => {
+  it("exposes lsp_symbols and lsp_diagnostics wired to the provided callbacks", async () => {
+    const root = fixture();
+    let capturedTools: Array<{ name: string; execute: (a: Record<string, unknown>) => Promise<unknown> }> =
+      [];
+    const fakeModule = {
+      config: {},
+      Agent: class {
+        constructor(options: { tools: typeof capturedTools }) {
+          capturedTools = options.tools;
+        }
+      },
+      buildSimpleAgentWorkflow: (input: { taskId: string }) => ({ taskId: input.taskId }),
+      Eko: class {
+        constructor() {}
+        async initContext(): Promise<void> {}
+        async execute(): Promise<{ success: boolean; stopReason: string; result: string }> {
+          return { success: true, stopReason: "complete", result: "ok" };
+        }
+        abortTask(): void {}
+        deleteTask(): void {}
+      },
+    };
+    await runEkoCoder(
+      {
+        root,
+        provider: {
+          kind: "openai-compatible",
+          baseUrl: "http://127.0.0.1:8787/v1",
+          model: "mock-model",
+          apiKey: null,
+        },
+        system: "",
+        task: "t",
+        temperature: 0,
+        maxTokens: 100,
+        signal: new AbortController().signal,
+        snapshot: emptySnapshot(),
+        intent: {
+          id: "intent",
+          versionId: "version",
+          title: "x",
+          goal: "y",
+          tasks: [],
+          nodeIntents: [],
+          author: { id: "actor", kind: "user", name: "Tester", email: "" },
+          createdAt: new Date().toISOString(),
+        },
+        ops: [],
+        reusePlan: null,
+        searchCode: () => [],
+        lspSymbols: (_path, query, limit) =>
+          [
+            { name: "add", kind: "method", line: 10, detail: "method" },
+            { name: "remove", kind: "method", line: 20, detail: "method" },
+            { name: "count", kind: "property", line: 30, detail: "property" },
+          ]
+            .filter((s) => (query ? s.name.includes(query) : true))
+            .slice(0, limit),
+        lspDiagnostics: (path, severity, limit) =>
+          [
+            {
+              path: path ?? "src/counter.ts",
+              line: 5,
+              character: 2,
+              severity: "error",
+              message: "Type error",
+              source: "ts",
+            },
+            {
+              path: path ?? "src/counter.ts",
+              line: 8,
+              character: 1,
+              severity: "warning",
+              message: "Unused",
+              source: "eslint",
+            },
+          ]
+            .filter((d) => (severity ? d.severity === severity : true))
+            .slice(0, limit ?? 30),
+      },
+      { load: async () => fakeModule as unknown as EkoModule },
+    );
+    const symbolTool = capturedTools.find((t) => t.name === "lsp_symbols");
+    const diagTool = capturedTools.find((t) => t.name === "lsp_diagnostics");
+    expect(symbolTool).toBeDefined();
+    expect(diagTool).toBeDefined();
+    const symbolOut = (await symbolTool!.execute({ path: "src/counter.ts" })) as {
+      content: Array<{ text: string }>;
+    };
+    expect(symbolOut.content[0].text).toContain("add");
+    expect(symbolOut.content[0].text).toContain("count");
+    const diagOut = (await diagTool!.execute({
+      path: "src/counter.ts",
+      severity: "error",
+    })) as { content: Array<{ text: string }> };
+    expect(diagOut.content[0].text).toContain("Type error");
+    expect(diagOut.content[0].text).not.toContain("Unused");
+  });
+});
+
 describe("withImageFetch", () => {
   it("injects image_url parts into the first user message", async () => {
     const base = async (_input: RequestInfo | URL, init?: RequestInit) => {
