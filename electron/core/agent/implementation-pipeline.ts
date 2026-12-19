@@ -299,6 +299,24 @@ export async function runVerificationPipeline<E>(
     }
   }
 
+  if (options.skipProjectChecks) {
+    // Acceptance-only re-run: the prior checks are the only evidence the
+    // deterministic stage passed. If any of them failed (project checks,
+    // plan assertions, standing constraints), the model acceptance review
+    // must not be able to release the retained edits anyway.
+    const priorFailing = projectChecks.filter((check) => check.status === "fail");
+    if (priorFailing.length > 0) {
+      throw new ImplementationPipelineError({
+        stage: "project-checks",
+        message: `Prior project checks failed (${priorFailing.map((check) => check.name).join(", ")}); an acceptance-only re-run cannot override deterministic failures.`,
+        staged,
+        projectChecks,
+        repairRounds,
+        warnings,
+      });
+    }
+  }
+
   // Cancellation between stages must stop the pipeline before acceptance
   // and, critically, before commit: a run cancelled during project checks
   // must never land files or proceed as if it finished.

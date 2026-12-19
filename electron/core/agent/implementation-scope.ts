@@ -60,7 +60,10 @@ export function independentImplementationTasks(
   if (tasks.length < 2 || tasks.length > maxAgents) return null;
   if (
     tasks.some(
-      (task) => !task.files?.length || !task.acceptance.length || task.dependsOn.length > 0,
+      (task) =>
+        !task.files?.length ||
+        (!task.acceptance.length && !task.assertions?.length) ||
+        task.dependsOn.length > 0,
     )
   ) {
     return null;

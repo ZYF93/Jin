@@ -149,3 +149,60 @@ describe("acceptanceEvidenceFiles truncation", () => {
     expect(files[1]).toMatchObject({ after: "(deleted)", beforeTruncated: false });
   });
 });
+
+describe("deterministic assertions vs model acceptance", () => {
+  const assertionIntent: Intent = {
+    id: "i1",
+    versionId: "v1",
+    title: "T",
+    goal: "G",
+    tasks: [
+      {
+        id: "t1",
+        title: "Edit",
+        status: "pending",
+        dependsOn: [],
+        acceptance: [],
+        assertions: [{ kind: "file-exists", path: "src/a.ts" }],
+      },
+    ],
+    nodeIntents: [],
+    author: { id: "a", kind: "agent", name: "agent" },
+    createdAt: "",
+  };
+
+  it("assertions count as acceptance for the guard but stay out of model criteria", async () => {
+    const { hasAcceptance, reviewProposalAcceptance } = await import("./acceptance");
+    expect(hasAcceptance(assertionIntent)).toBe(true);
+    expect(acceptanceCriteria(assertionIntent)).toEqual([]);
+    // Assertions-only: no model call is needed (provider would throw if used).
+    const check = await reviewProposalAcceptance({
+      provider: undefined as never,
+      intent: assertionIntent,
+      ops: [],
+      snapshot: { nodes: {} } as never,
+      edits: [],
+      signal: new AbortController().signal,
+    });
+    expect(check.status).toBe("pass");
+    expect(check.detail).toContain("deterministic assertion");
+  });
+
+  it("no criteria and no assertions still fails closed", async () => {
+    const { hasAcceptance, reviewProposalAcceptance } = await import("./acceptance");
+    const empty: Intent = {
+      ...assertionIntent,
+      tasks: [{ id: "t1", title: "Edit", status: "pending", dependsOn: [], acceptance: [] }],
+    };
+    expect(hasAcceptance(empty)).toBe(false);
+    const check = await reviewProposalAcceptance({
+      provider: undefined as never,
+      intent: empty,
+      ops: [],
+      snapshot: { nodes: {} } as never,
+      edits: [],
+      signal: new AbortController().signal,
+    });
+    expect(check.status).toBe("fail");
+  });
+});

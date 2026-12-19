@@ -6,6 +6,8 @@
  * snapshot is a fold of approved WAL records, never the source of truth.
  */
 
+import type { DeterministicAssertion } from "../constraints";
+
 export type ActorKind = "user" | "agent" | "system";
 
 export interface Actor {
@@ -96,6 +98,13 @@ export interface IntentTask {
   status: "pending" | "in_progress" | "done" | "blocked";
   dependsOn: string[];
   acceptance: string[];
+  /**
+   * Machine-checkable acceptance, evaluated by code in the isolated
+   * workspace. A failure is a hard failure; the model acceptance review
+   * only judges the free-text `acceptance` strings. Optional so WAL
+   * records written before assertions existed fold unchanged.
+   */
+  assertions?: DeterministicAssertion[];
   /** Project-relative implementation paths approved for this task. */
   files?: string[];
 }
@@ -107,6 +116,8 @@ export interface NodeIntent {
   statement: string;
   invariants: string[];
   acceptance: string[];
+  /** Deterministic assertions for this node; see IntentTask.assertions. */
+  assertions?: DeterministicAssertion[];
 }
 
 export interface Intent {

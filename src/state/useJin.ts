@@ -38,7 +38,7 @@ import {
   type ProjectDrafts,
 } from "../lib/utils";
 
-export type LeftTab = "intents" | "files" | "git";
+export type LeftTab = "intents" | "files" | "git" | "constraints";
 export type SettingsTab = "general" | "provider" | "team" | "tools";
 export type ToastKind = "info" | "success" | "error";
 
@@ -162,6 +162,14 @@ interface JinStore {
    */
   requestProposalChanges: (feedback: string) => Promise<boolean>;
   retryImplementation: (versionId?: string) => Promise<void>;
+  /** Draft a pending constraint proposal from a correction; never auto-enabled. */
+  proposeConstraint: (correctionText: string) => Promise<boolean>;
+  /** Draft a pending property-test proposal from an invariant description. */
+  proposeInvariantTest: (invariantText: string) => Promise<boolean>;
+  approveConstraintProposal: (id: string) => Promise<void>;
+  rejectConstraintProposal: (id: string) => Promise<void>;
+  toggleConstraint: (id: string, enabled: boolean) => Promise<void>;
+  deleteConstraint: (id: string) => Promise<void>;
   /** Acceptance-only re-run against retained staged edits. */
   reacceptImplementation: (versionId?: string) => Promise<void>;
   undoImplementation: (versionId?: string) => Promise<void>;
@@ -747,6 +755,56 @@ export const useJin = create<JinStore>((set, get) => {
       const revised = Boolean(app.proposal && app.proposal.id !== proposal.id);
       notify(revised ? "success" : "info", t(revised ? "toast.revised" : "toast.revisionKept"));
       return revised;
+    },
+
+    proposeConstraint: async (correctionText) => {
+      const text = correctionText.trim();
+      if (!text) return false;
+      const app = await execute(t("busy.proposingConstraint"), () =>
+        window.jin.proposeConstraint(text, "manual"),
+      );
+      if (!app) return false;
+      notify("success", t("toast.constraintProposed"));
+      return true;
+    },
+
+    proposeInvariantTest: async (invariantText) => {
+      const text = invariantText.trim();
+      if (!text) return false;
+      const app = await execute(t("busy.proposingConstraint"), () =>
+        window.jin.proposeInvariantTest(text),
+      );
+      if (!app) return false;
+      notify("success", t("toast.constraintProposed"));
+      return true;
+    },
+
+    approveConstraintProposal: async (id) => {
+      const app = await execute(t("busy.updatingConstraint"), () =>
+        window.jin.approveConstraintProposal(id),
+      );
+      if (app) notify("success", t("toast.constraintApproved"));
+    },
+
+    rejectConstraintProposal: async (id) => {
+      const app = await execute(t("busy.updatingConstraint"), () =>
+        window.jin.rejectConstraintProposal(id),
+      );
+      if (app) notify("info", t("toast.constraintRejected"));
+    },
+
+    toggleConstraint: async (id, enabled) => {
+      const app = await execute(t("busy.updatingConstraint"), () =>
+        window.jin.toggleConstraint(id, enabled),
+      );
+      if (app) notify("success", t("toast.constraintToggled"));
+    },
+
+    deleteConstraint: async (id) => {
+      const app = await execute(t("busy.updatingConstraint"), () =>
+        window.jin.deleteConstraint(id),
+      );
+      if (app) notify("info", t("toast.constraintDeleted"));
     },
 
     retryImplementation: async (versionId) => {

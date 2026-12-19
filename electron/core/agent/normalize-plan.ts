@@ -344,6 +344,7 @@ export function normalizePlan(
       statement: planned.statement,
       invariants: planned.invariants ?? [],
       acceptance: planned.acceptance ?? [],
+      ...(planned.assertions?.length ? { assertions: planned.assertions } : {}),
     });
   }
 
@@ -365,6 +366,7 @@ export function normalizePlan(
           status: "pending" as const,
           dependsOn: [],
           acceptance: task.acceptance,
+          ...(task.assertions?.length ? { assertions: task.assertions } : {}),
           files: task.files,
         })),
         nodeIntents,
@@ -386,10 +388,15 @@ export function normalizePlan(
         typeof op.patch.file === "string" &&
         implementationTaskPaths([op.patch.file]).size > 0,
     );
-    const criteriaCount = [
-      ...plan.tasks.flatMap((task) => task.acceptance),
-      ...nodeIntents.flatMap((intent) => [...intent.invariants, ...intent.acceptance]),
-    ].filter((item) => item.trim()).length;
+    // Deterministic assertions count as acceptance: a plan whose criteria
+    // are all machine-checkable needs no prose for the model to judge.
+    const criteriaCount =
+      [
+        ...plan.tasks.flatMap((task) => task.acceptance),
+        ...nodeIntents.flatMap((intent) => [...intent.invariants, ...intent.acceptance]),
+      ].filter((item) => item.trim()).length +
+      plan.tasks.reduce((sum, task) => sum + (task.assertions?.length ?? 0), 0) +
+      nodeIntents.reduce((sum, intent) => sum + (intent.assertions?.length ?? 0), 0);
     warnings.push(
       ...planApprovalBlockers(
         {

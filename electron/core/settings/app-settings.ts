@@ -98,6 +98,8 @@ function defaults(): StoredSettings {
       maxTokens: 8000,
       maxWorkers: 0,
       rtkCompression: false,
+      smokeTest: "off",
+      sandbox: false,
     },
     identity: {
       actorId: `user:${currentUserName()}:${ulid()}`,
@@ -255,6 +257,11 @@ function normalize(raw: unknown): StoredSettings {
         typeof agent.rtkCompression === "boolean"
           ? agent.rtkCompression
           : fallback.agent.rtkCompression,
+      smokeTest:
+        agent.smokeTest === "auto" || agent.smokeTest === "off"
+          ? agent.smokeTest
+          : fallback.agent.smokeTest,
+      sandbox: typeof agent.sandbox === "boolean" ? agent.sandbox : fallback.agent.sandbox,
     },
     identity: {
       actorId:
@@ -489,6 +496,12 @@ export class SettingsStore {
     }
     if (typeof patch.agentRtkCompression === "boolean") {
       raw.agent.rtkCompression = patch.agentRtkCompression;
+    }
+    if (patch.agentSmokeTest === "auto" || patch.agentSmokeTest === "off") {
+      raw.agent.smokeTest = patch.agentSmokeTest;
+    }
+    if (typeof patch.agentSandbox === "boolean") {
+      raw.agent.sandbox = patch.agentSandbox;
     }
     if (typeof patch.userName === "string" && patch.userName.trim()) {
       raw.identity.name = patch.userName.trim();

@@ -8,3 +8,4 @@
  */
 export * from "../arch/types";
 export * from "../wal/types";
+export * from "../constraints";

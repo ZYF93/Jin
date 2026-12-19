@@ -7,6 +7,7 @@ import type {
   L1Kind,
   NodeIntent,
   NodeStatus,
+  DeterministicAssertion,
 } from "../../../shared/ledger/types";
 
 export type NodePatch = Partial<
@@ -75,6 +76,8 @@ export type PlannedOp =
 export interface PlannedTask {
   title: string;
   acceptance: string[];
+  /** Machine-checkable acceptance; see DeterministicAssertion. */
+  assertions?: DeterministicAssertion[];
   files?: string[];
   dependsOn?: string[];
 }
@@ -85,6 +88,7 @@ export interface PlannedNodeIntent {
   statement: string;
   invariants?: string[];
   acceptance?: string[];
+  assertions?: DeterministicAssertion[];
 }
 
 /** A turn is either a direct conversational reply or an architecture proposal. */

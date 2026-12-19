@@ -125,6 +125,9 @@ export function foldWal(records: readonly WalRecord[]): FoldResult {
   // Second pass: group changes, rejecting records for versions without intents.
   for (const record of ordered.records) {
     if (record.t === "intent") continue;
+    // Constraint audit records are not versions; they never mutate the
+    // snapshot and must not trip the missing-intent conflict.
+    if (record.t === "constraint") continue;
     if (!intents.has(record.versionId)) {
       conflicts.push({
         code: "missing-intent",

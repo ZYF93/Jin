@@ -383,6 +383,13 @@ export interface EkoCoderInput {
   images?: readonly import("./provider").ImageAttachment[];
   /** Compress shell tool output through the RTK proxy when enabled in settings. */
   rtk?: boolean;
+  /**
+   * Restricted execution for run_shell/run_checks (settings agent.sandbox):
+   * env whitelist, best-effort network isolation, and write-scope detection
+   * against allowedPaths — a shell write outside the whitelist is reported
+   * as a tool error, closing the shell bypass around staged edits.
+   */
+  sandbox?: boolean;
   onProgress?: (message: string) => void;
   /** Tool-step progress within the 32-step budget (resets on continuation). */
   onStep?: (step: number, total: number) => void;
@@ -935,7 +942,10 @@ export async function runEkoCoder(
     {
       name: "run_shell",
       description:
-        "Run one bounded shell command inside the project (default 15s, max 30s, 32 KB output). Use for tests, builds and read-only inspection. Absolute paths, home shortcuts and destructive commands are rejected; every call is audited.",
+        "Run one bounded shell command inside the project (default 15s, max 30s, 32 KB output). Use for tests, builds and read-only inspection. Absolute paths, home shortcuts and destructive commands are rejected; every call is audited." +
+        (input.sandbox
+          ? " Sandbox mode is ON: the environment is whitelisted (secret-looking variables are stripped), HOME/TMPDIR point inside the workspace, network access is blocked where the platform supports it (the result reports the isolation level achieved), and any file the command writes outside the approved paths is detected and reported as an error — use write_file/apply_patch for edits, not shell redirection."
+          : ""),
       parameters: {
         type: "object",
         properties: {
@@ -970,11 +980,13 @@ export async function runEkoCoder(
               timeoutMs,
               signal: input.signal,
               rtk: input.rtk,
+              ...(input.sandbox ? { sandbox: { allowedPaths: input.allowedPaths ?? [] } } : {}),
             }),
           );
+          const writeViolation = (result.sandbox?.writeViolations.length ?? 0) > 0;
           return toolResult(
             shellResultText(result),
-            result.exitCode !== 0 && !result.timedOut ? true : false,
+            writeViolation || (result.exitCode !== 0 && !result.timedOut) ? true : false,
           );
         } catch (error) {
           return toolResult(
@@ -1059,7 +1071,9 @@ export async function runEkoCoder(
           // Materialize staged edits so checks judge the new code, then
           // restore the pre-edit disk state for the session's baselines.
           const checks = await workspace.withMaterialized(() =>
-            runProjectChecks(input.root, input.signal),
+            runProjectChecks(input.root, input.signal, undefined, {
+              sandbox: input.sandbox === true,
+            }),
           );
           if (checks.length === 0) return toolResult("No project checks to run.");
           const lines = checks.map((check) => {

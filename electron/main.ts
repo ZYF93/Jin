@@ -21,6 +21,7 @@ import type { MenuAction } from "../shared/ipc";
 import { translate, type MessageKey, type TranslationParams } from "../shared/i18n";
 import { RELEASES_FEED_URL, RELEASES_URL } from "../shared/links";
 import {
+  EMPTY_DELIVERY_METRICS,
   IPC_CHANNELS,
   type AppSettings,
   type AppState,
@@ -193,6 +194,8 @@ function emptySettings(): AppSettings {
       maxTokens: 8000,
       maxWorkers: 0,
       rtkCompression: false,
+      smokeTest: "off",
+      sandbox: false,
     },
     identity: { actorId: "user:uninitialized", name: t("common.jinUser"), email: "" },
     ui: { reduceMotion: false },
@@ -239,6 +242,7 @@ function emptyState(): AppState {
         costUsd: 0,
         pricedCalls: 0,
       },
+      delivery: { ...EMPTY_DELIVERY_METRICS },
     },
     context: {
       promptTokens: 0,
@@ -256,6 +260,7 @@ function emptyState(): AppState {
     agent: { phase: "idle", message: t("scan.ready") },
     fold: null,
     chatTruncatedCount: 0,
+    constraints: { rules: [], proposals: [], error: null },
   };
 }
 
@@ -760,6 +765,41 @@ function registerIpcHandlers(): void {
       );
     },
   );
+
+  ipcMain.handle(
+    IPC_CHANNELS.proposeConstraint,
+    async (_event, correctionText: unknown, source: unknown) => {
+      if (typeof correctionText !== "string") throw new Error(t("error.constraintTextRequired"));
+      return requireSession().proposeConstraint(
+        correctionText,
+        typeof source === "string" && source ? source : "manual",
+      );
+    },
+  );
+
+  ipcMain.handle(IPC_CHANNELS.proposeInvariantTest, async (_event, invariantText: unknown) => {
+    if (typeof invariantText !== "string") throw new Error(t("error.invariantTextRequired"));
+    return requireSession().proposeInvariantTest(invariantText);
+  });
+  ipcMain.handle(IPC_CHANNELS.approveConstraintProposal, async (_event, id: unknown) => {
+    if (typeof id !== "string") throw new Error(t("error.constraintProposalUnknown"));
+    return requireSession().approveConstraintProposal(id);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.rejectConstraintProposal, async (_event, id: unknown) => {
+    if (typeof id !== "string") throw new Error(t("error.constraintProposalUnknown"));
+    return requireSession().rejectConstraintProposal(id);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.toggleConstraint, async (_event, id: unknown, enabled: unknown) => {
+    if (typeof id !== "string") throw new Error(t("error.constraintUnknown"));
+    return requireSession().toggleConstraint(id, enabled === true);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.deleteConstraint, async (_event, id: unknown) => {
+    if (typeof id !== "string") throw new Error(t("error.constraintUnknown"));
+    return requireSession().deleteConstraint(id);
+  });
 
   ipcMain.handle(IPC_CHANNELS.retryImplementation, async (_event, versionId: unknown) => {
     if (versionId !== undefined && typeof versionId !== "string") {

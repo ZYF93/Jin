@@ -110,9 +110,13 @@ export function diffProposalRevision(
     }
     const filesAdded = difference(task.files ?? [], before.files ?? []);
     const filesRemoved = difference(before.files ?? [], task.files ?? []);
+    const assertionKeys = (assertions: typeof task.assertions): string[] =>
+      (assertions ?? []).map((assertion) => JSON.stringify(assertion));
     const acceptanceChanged =
       difference(task.acceptance, before.acceptance).length > 0 ||
-      difference(before.acceptance, task.acceptance).length > 0;
+      difference(before.acceptance, task.acceptance).length > 0 ||
+      difference(assertionKeys(task.assertions), assertionKeys(before.assertions)).length > 0 ||
+      difference(assertionKeys(before.assertions), assertionKeys(task.assertions)).length > 0;
     const changes: ProposalRevisionTaskChange["changes"] = [
       ...(filesAdded.length || filesRemoved.length ? (["files"] as const) : []),
       ...(acceptanceChanged ? (["acceptance"] as const) : []),
@@ -139,7 +143,8 @@ export function diffProposalRevision(
           difference(nodeIntent.acceptance, before.acceptance).length > 0 ||
           difference(before.acceptance, nodeIntent.acceptance).length > 0 ||
           difference(nodeIntent.invariants, before.invariants).length > 0 ||
-          difference(before.invariants, nodeIntent.invariants).length > 0)
+          difference(before.invariants, nodeIntent.invariants).length > 0 ||
+          JSON.stringify(nodeIntent.assertions ?? []) !== JSON.stringify(before.assertions ?? []))
       );
     })
     .map(([key]) => key);

@@ -9,6 +9,7 @@ import type { StagedFileEdit } from "./file-transaction";
 import type { ProviderConfig, ProviderTokenUsage } from "./provider";
 import { translate, type Language } from "../../../shared/i18n";
 import { completeJson } from "./provider";
+import { intentAssertions } from "../../../shared/constraints";
 import { truncateEvidence } from "./implementation-pipeline";
 
 export interface AcceptanceResult {
@@ -67,10 +68,11 @@ export function validateAcceptanceResults(
 }
 
 /**
- * Every verifiable criterion an approved intent carries: task acceptance plus
- * node-intent invariants/acceptance. Empty means the acceptance review can
- * only fail deterministically, so callers must block before implementation
- * instead of burning a full agent run to discover it.
+ * Every semantic criterion an approved intent carries: task acceptance plus
+ * node-intent invariants/acceptance. Deterministic assertions are NOT in
+ * here — they are evaluated by code as project checks, and the model must
+ * not re-judge (or talk past) them. Use {@link hasAcceptance} for the
+ * empty-acceptance guard, which assertions do satisfy.
  */
 export function acceptanceCriteria(intent: Intent): string[] {
   // Filter blank items before prefixing: a whitespace-only criterion would
@@ -95,6 +97,16 @@ export function acceptanceCriteria(intent: Intent): string[] {
     ]),
   ];
   return [...new Set(criteria)];
+}
+
+/**
+ * Whether an intent carries any acceptance at all: semantic criteria for
+ * the model, deterministic assertions for the executor, or both. Empty
+ * means verification can only fail, so callers block before implementation
+ * instead of burning a full agent run to discover it.
+ */
+export function hasAcceptance(intent: Intent): boolean {
+  return acceptanceCriteria(intent).length > 0 || intentAssertions(intent).length > 0;
 }
 
 export const ACCEPTANCE_EVIDENCE_LIMIT = 12_000;
@@ -141,6 +153,18 @@ export async function reviewProposalAcceptance(input: {
 }): Promise<ImplementationCheck> {
   const criteria = acceptanceCriteria(input.intent);
   if (criteria.length === 0) {
+    // Assertions-only intent: every criterion was already decided by code
+    // in the project-checks stage (a failure there never reaches this
+    // review), so there is nothing left for the model to judge. No
+    // criteria at all still fails closed.
+    const assertions = intentAssertions(input.intent);
+    if (assertions.length > 0) {
+      return {
+        name: "proposal acceptance",
+        status: "pass",
+        detail: `${assertions.length} deterministic assertion(s) passed as project checks; no semantic criteria required model review.`,
+      };
+    }
     return {
       name: "proposal acceptance",
       status: "fail",

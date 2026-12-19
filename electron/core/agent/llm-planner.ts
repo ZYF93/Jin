@@ -9,6 +9,7 @@ import type { ProviderConfig } from "./provider";
 import { completeJson, ProviderError } from "./provider";
 import { clipPreview } from "../log/llm-log";
 import { translate, type Language } from "../../../shared/i18n";
+import { parseDeterministicAssertions } from "../../../shared/constraints";
 import type {
   PlannedNodeAdd,
   PlannedOp,
@@ -185,9 +186,12 @@ function parseTasks(value: unknown, drops: ParseDrops): PlannedTask[] {
       drops.tasks += 1;
       continue;
     }
+    const assertions = parseDeterministicAssertions(task.assertions);
+    drops.fields += assertions.dropped;
     tasks.push({
       title: title.slice(0, 300),
       acceptance: stringArray(task.acceptance, drops).map((item) => item.slice(0, 300)),
+      ...(assertions.assertions.length > 0 ? { assertions: assertions.assertions } : {}),
       files: stringArray(task.files, drops).map((item) => item.slice(0, 500)),
       dependsOn: stringArray(task.dependsOn, drops),
     });
@@ -209,12 +213,15 @@ function parseNodeIntents(value: unknown, drops: ParseDrops): PlanDraft["nodeInt
       drops.nodeIntents += 1;
       continue;
     }
+    const assertions = parseDeterministicAssertions(item.assertions);
+    drops.fields += assertions.dropped;
     intents.push({
       nodeId,
       facetId: stringValue(item.facetId).trim() || undefined,
       statement: statement.slice(0, 600),
       invariants: stringArray(item.invariants, drops),
       acceptance: stringArray(item.acceptance, drops),
+      ...(assertions.assertions.length > 0 ? { assertions: assertions.assertions } : {}),
     });
   }
   return intents;
@@ -350,6 +357,8 @@ Planning rules (kind "plan" only):
 - Reuse an existing L1 before adding a duplicate. If the change is code-only, use zero ops and put the affected existing node(s) in nodeIntents.
 - Keep changes small enough for one human approval. Do not redesign unrelated modules.
 - Give each task concrete, checkable acceptance criteria and list every source/test file it is authorized to change in "files". Use only paths supported by the approved architecture; do not use broad directories or globs.
+- Prefer deterministic "assertions" over prose whenever a criterion is machine-checkable: they run as code in the isolated workspace and cannot be talked past. Assertion kinds: {"kind":"command","command":"single-line project-relative command","expectExitCode":0}, {"kind":"file-exists","path":"src/x.ts"}, {"kind":"file-absent","path":"src/old.ts"}, {"kind":"export-exists","path":"src/x.ts","symbol":"createX"}, {"kind":"grep","pattern":"regex","path":"src/dir","glob":"src/**/*.ts","shouldMatch":true}. Keep semantic criteria (behavior, design quality) in "acceptance" prose; do not duplicate an assertion as prose. Commands must be project-relative, single-line, and finish within 30 seconds.
+- Invariants first as property tests: when a nodeIntent invariant states a property over many inputs (round-trip, ordering, idempotence, bounds), do not leave it as prose alone. Put a property-test file in the task "files" (e.g. "jin-invariants/<slug>.property.mjs", fast-check style when the project already depends on fast-check, otherwise a zero-dependency seeded sampler runnable with plain node) and add a command assertion that runs it, e.g. {"kind":"command","command":"node jin-invariants/<slug>.property.mjs","expectExitCode":0}. The invariant prose stays in "invariants" as the statement; the property file + command assertion are its executable form.
 - Use "dependsOn" for prerequisite task titles. Independent tasks must be safe to implement without seeing one another's intermediate edits.
 - L0 kinds: system, domain, module, layer, external. L1 kinds: component, hook, entity, service, repository, route, store, type, module, function, table, schema, config. Use module as the neutral L1 kind when a file does not clearly fit another role. Facets: method, field, property.
 - node.add requires: level, kind, parentId, name, path, file, symbol, responsibility, status, metadata.
@@ -371,8 +380,8 @@ JSON shape for a plan turn:
   "goal": "one paragraph",
   "message": "what you want the user to review",
   "reuseQuery": "code/reuse search query",
-  "tasks": [{"title": "...", "acceptance": ["observable check ..."], "files": ["src/file.ts", "src/file.test.ts"], "dependsOn": []}],
-  "nodeIntents": [{"nodeId": "ULID or new:slug", "facetId": "optional", "statement": "...", "invariants": [], "acceptance": []}],
+  "tasks": [{"title": "...", "acceptance": ["semantic check ..."], "assertions": [{"kind": "export-exists", "path": "src/file.ts", "symbol": "createThing"}], "files": ["src/file.ts", "src/file.test.ts"], "dependsOn": []}],
+  "nodeIntents": [{"nodeId": "ULID or new:slug", "facetId": "optional", "statement": "...", "invariants": [], "acceptance": [], "assertions": []}],
   "ops": [
     {"op":"node.add","node":{"id":"new:slug","level":"L1","kind":"component","parentId":"ULID","name":"...","path":"src/...","file":"src/...","symbol":"","responsibility":"...","status":"planned","metadata":{}}},
     {"op":"node.update","id":"ULID","patch":{"responsibility":"..."}},

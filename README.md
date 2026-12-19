@@ -71,7 +71,7 @@ A full walkthrough of the differences is in [docs/overview.md](docs/overview.md)
 
 **Jin fits when** the change is big enough that a diff is hard to trust: refactors, feature work across modules, and production code where a wrong edit is expensive. If you want to approve _what_ changes before _how_ it changes, this is the tool.
 
-**Jin is not for** one-off scripts, demos, or quick prototypes — a small fix doesn't need a proposal round-trip. It's also honest about its current limits: there is no true sandbox yet (safety is enforced by allowlist + audit, not isolation), the acceptance judge is still a model, and it's a 0.2.x project. See [docs/overview.md](docs/overview.md) for the full picture.
+**Jin is not for** one-off scripts, demos, or quick prototypes — a small fix doesn't need a proposal round-trip. It's also honest about its current limits: there is no true OS sandbox yet — an opt-in restricted-execution mode (environment whitelist with secret-looking variables stripped, best-effort network isolation via Linux `unshare` / macOS `sandbox-exec`, none on Windows, and post-run write-scope detection) is a first step on top of allowlist + audit, not full isolation, the acceptance judge is still a model, and it's a 0.2.x project. See [docs/overview.md](docs/overview.md) for the full picture.
 
 ## What Jin does
 
@@ -88,6 +88,7 @@ A full walkthrough of the differences is in [docs/overview.md](docs/overview.md)
 - Accepts images in chat (paste or attach) for vision-capable models, in both planning and implementation.
 - Keeps long chats usable with automatic context compaction: a local trim mode needs no LLM, and auto mode only summarizes with the model when trimming cannot fit the budget.
 - Includes Git branch switching, change staging, commits, history, and remote operations in the desktop app.
+- Verification goes beyond typecheck/test/lint: deterministic plan assertions and standing constraint rules run as code, invariants can be drafted into property-test templates that only land on approval, and an opt-in startup smoke check briefly launches the project's start/dev script in the isolated workspace. Delivery metrics (first-pass acceptance, repair rounds, tokens per task, scans, request-changes, undos) are recorded locally from instrumentation onwards — never back-filled.
 
 ## Install
 

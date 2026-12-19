@@ -3,6 +3,18 @@ import { appendFileSync, existsSync, mkdirSync, realpathSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { normalizeProjectPath } from "./path-safety";
 import { rewriteWithRtk, rtkPathEnv, type RtkRewrite } from "./rtk";
+import {
+  buildSandboxEnv,
+  detectNetworkIsolation,
+  diffWorkspaceWrites,
+  snapshotWorkspaceWrites,
+  wrapWithNetworkIsolation,
+  type NetworkIsolation,
+  type SandboxOptions,
+  type WorkspaceWriteSnapshot,
+} from "./sandbox";
+
+export type { NetworkIsolation, SandboxOptions } from "./sandbox";
 
 export const DEFAULT_SHELL_TIMEOUT_MS = 15_000;
 export const MAX_SHELL_TIMEOUT_MS = 30_000;
@@ -21,6 +33,31 @@ export interface ShellRunInput {
    * tool never breaks the agent.
    */
   rtk?: boolean;
+  /**
+   * Restricted execution (settings `agent.sandbox`): env whitelist with
+   * secret-looking variables stripped, HOME/TMPDIR redirected into the
+   * workspace, best-effort network isolation, and post-run write-scope
+   * detection. `true` = escape detection only; pass `allowedPaths` to also
+   * flag writes outside the approved scope. See sandbox.ts for the honest
+   * limits (detection, not prevention; Windows has no network isolation).
+   */
+  sandbox?: boolean | SandboxOptions;
+}
+
+export interface ShellSandboxReport {
+  /** Isolation level actually achieved, never assumed. */
+  networkIsolation: NetworkIsolation;
+  /** Paths the command created/modified/deleted (bounded, sorted). */
+  changedPaths: string[];
+  /**
+   * Writes outside `allowedPaths`, plus symlink escapes. Non-empty means
+   * the command bypassed the write whitelist through the shell; consumers
+   * (eko tool, deterministic checks) must treat the run as an error even
+   * when the exit code is 0. Nothing was rolled back.
+   */
+  writeViolations: string[];
+  /** True when the write scan hit its file bound (detection partial). */
+  writeScanTruncated: boolean;
 }
 
 export interface ShellRunResult {
@@ -32,6 +69,8 @@ export interface ShellRunResult {
   truncated: boolean;
   timedOut: boolean;
   durationMs: number;
+  /** Present only when sandbox mode was requested. */
+  sandbox?: ShellSandboxReport;
 }
 
 export interface ShellAuditEntry {
@@ -44,6 +83,12 @@ export interface ShellAuditEntry {
   timedOut?: boolean;
   truncated?: boolean;
   rejected?: string;
+  /** True when restricted execution was requested for this call. */
+  sandbox?: boolean;
+  /** Isolation level actually achieved under sandbox mode. */
+  networkIsolation?: NetworkIsolation;
+  /** Write-scope violations detected after the command (sandbox mode). */
+  writeViolations?: string[];
 }
 
 function shellWord(command: string): string {
@@ -194,9 +239,8 @@ function approvedRtkRewrite(root: string, command: string, cwd: string): RtkRewr
 }
 
 /** Make sure the shell can find the same RTK binary that produced the rewrite. */
-function shellEnv(rtk: RtkRewrite | null): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
+function shellEnv(rtk: RtkRewrite | null, sandboxRoot: string | null = null): NodeJS.ProcessEnv {
+  const forced = {
     CI: "1",
     NO_COLOR: "1",
     FORCE_COLOR: "0",
@@ -204,6 +248,9 @@ function shellEnv(rtk: RtkRewrite | null): NodeJS.ProcessEnv {
     GIT_PAGER: "cat",
     PAGER: "cat",
   };
+  const env: NodeJS.ProcessEnv = sandboxRoot
+    ? buildSandboxEnv(sandboxRoot, process.env, forced)
+    : { ...process.env, ...forced };
   if (!rtk) return env;
   for (const key of Object.keys(env)) {
     if (key.toLowerCase() === "path") delete env[key];
@@ -244,17 +291,28 @@ export async function runShell(input: ShellRunInput): Promise<ShellRunResult> {
   const rtkRewrite = input.rtk === true ? approvedRtkRewrite(input.root, original, cwd) : null;
   const command = rtkRewrite?.command ?? original;
   const isWindows = process.platform === "win32";
-  const executable = isWindows ? (process.env.ComSpec ?? "cmd.exe") : "/bin/sh";
-  const args = isWindows ? ["/d", "/s", "/c", command] : ["-c", command];
+  const baseExecutable = isWindows ? (process.env.ComSpec ?? "cmd.exe") : "/bin/sh";
+  const baseArgs = isWindows ? ["/d", "/s", "/c", command] : ["-c", command];
+  const sandboxOptions: SandboxOptions | null =
+    input.sandbox === true ? {} : input.sandbox ? input.sandbox : null;
+  const networkIsolation: NetworkIsolation = sandboxOptions ? detectNetworkIsolation() : "none";
+  const wrapped = sandboxOptions
+    ? wrapWithNetworkIsolation(baseExecutable, baseArgs, networkIsolation)
+    : { executable: baseExecutable, args: baseArgs };
+  // Snapshot before spawn so the post-run diff sees exactly this command's
+  // writes (build-output dirs and .jin are excluded inside the snapshot).
+  const writesBefore: WorkspaceWriteSnapshot | null = sandboxOptions
+    ? snapshotWorkspaceWrites(input.root)
+    : null;
 
   return new Promise<ShellRunResult>((resolvePromise) => {
     const stdout = { text: "", truncated: false };
     const stderr = { text: "", truncated: false };
     let timedOut = false;
     let settled = false;
-    const child = spawn(executable, args, {
+    const child = spawn(wrapped.executable, wrapped.args, {
       cwd: absoluteCwd,
-      env: shellEnv(rtkRewrite),
+      env: shellEnv(rtkRewrite, sandboxOptions ? input.root : null),
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       detached: !isWindows,
@@ -265,6 +323,21 @@ export async function runShell(input: ShellRunInput): Promise<ShellRunResult> {
       clearTimeout(timer);
       input.signal?.removeEventListener("abort", onAbort);
       const durationMs = Date.now() - started;
+      let sandboxReport: ShellSandboxReport | undefined;
+      if (sandboxOptions && writesBefore) {
+        const diff = diffWorkspaceWrites(
+          input.root,
+          writesBefore,
+          snapshotWorkspaceWrites(input.root),
+          sandboxOptions.allowedPaths,
+        );
+        sandboxReport = {
+          networkIsolation,
+          changedPaths: diff.changedPaths,
+          writeViolations: diff.violations,
+          writeScanTruncated: diff.truncated,
+        };
+      }
       auditShell(input.root, {
         command: original,
         ...(rtkRewrite ? { rtkCommand: rtkRewrite.command } : {}),
@@ -273,6 +346,15 @@ export async function runShell(input: ShellRunInput): Promise<ShellRunResult> {
         durationMs,
         timedOut,
         truncated: stdout.truncated || stderr.truncated,
+        ...(sandboxReport
+          ? {
+              sandbox: true,
+              networkIsolation: sandboxReport.networkIsolation,
+              ...(sandboxReport.writeViolations.length > 0
+                ? { writeViolations: sandboxReport.writeViolations }
+                : {}),
+            }
+          : {}),
       });
       resolvePromise({
         command: original,
@@ -283,6 +365,7 @@ export async function runShell(input: ShellRunInput): Promise<ShellRunResult> {
         truncated: stdout.truncated || stderr.truncated,
         timedOut,
         durationMs,
+        ...(sandboxReport ? { sandbox: sandboxReport } : {}),
       });
     };
     const onAbort = (): void => {
@@ -319,6 +402,21 @@ export function shellResultText(result: ShellRunResult): string {
     `exit: ${result.exitCode ?? "killed"}${result.timedOut ? " (timed out)" : ""}`,
     `${result.durationMs}ms${result.truncated ? " · output truncated" : ""}`,
   ].join("\n");
-  const body = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join("\n");
+  const sandboxLines: string[] = [];
+  if (result.sandbox) {
+    sandboxLines.push(
+      `sandbox: network isolation ${result.sandbox.networkIsolation}` +
+        (result.sandbox.writeScanTruncated ? " · write scan truncated (partial detection)" : ""),
+    );
+    if (result.sandbox.writeViolations.length > 0) {
+      sandboxLines.push(
+        `ERROR: shell wrote outside the approved paths: ${result.sandbox.writeViolations.join(", ")}. ` +
+          `These writes bypassed the staged-edit whitelist, were not rolled back, and do not count as implementation edits. Use write_file/apply_patch inside the approved scope instead.`,
+      );
+    }
+  }
+  const body = [result.stdout.trim(), result.stderr.trim(), ...sandboxLines]
+    .filter(Boolean)
+    .join("\n");
   return body ? `${header}\n\n${body}` : header;
 }

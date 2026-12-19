@@ -1,9 +1,11 @@
-import type {
-  ApprovalMetrics,
-  DriftMetrics,
-  ProjectMetrics,
-  ReuseMetrics,
-  UsageMetrics,
+import {
+  EMPTY_DELIVERY_METRICS,
+  type ApprovalMetrics,
+  type DeliveryMetrics,
+  type DriftMetrics,
+  type ProjectMetrics,
+  type ReuseMetrics,
+  type UsageMetrics,
 } from "../../../shared/ipc";
 import type { ArchSnapshot } from "../../../shared/ledger/types";
 import { hasFailedDrift, latestImplementation } from "../../../shared/arch/conformance";
@@ -87,16 +89,22 @@ function reuseMetrics(snapshot: ArchSnapshot): ReuseMetrics {
 }
 
 /**
- * Project-level delivery metrics derived from the ledger plus the local usage
- * cache. Everything except provider tokens is reproducible from the WAL, so a
- * teammate opening the same repository sees the same approval/drift/reuse
- * numbers.
+ * Project-level delivery metrics derived from the ledger plus the local
+ * caches. Approval/drift/reuse are reproducible from the WAL, so a teammate
+ * opening the same repository sees the same numbers; usage tokens and the
+ * delivery-event summary are local to this machine (see task-metrics.ts for
+ * that口径) and are passed in by the session.
  */
-export function computeProjectMetrics(snapshot: ArchSnapshot, usage: UsageMetrics): ProjectMetrics {
+export function computeProjectMetrics(
+  snapshot: ArchSnapshot,
+  usage: UsageMetrics,
+  delivery: DeliveryMetrics = EMPTY_DELIVERY_METRICS,
+): ProjectMetrics {
   return {
     approval: approvalMetrics(snapshot),
     drift: driftMetrics(snapshot),
     reuse: reuseMetrics(snapshot),
     usage,
+    delivery,
   };
 }

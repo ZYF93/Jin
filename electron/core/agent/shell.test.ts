@@ -152,3 +152,51 @@ describe("runShell RTK compression", () => {
     expect(result.stdout).toContain("hello from src");
   });
 });
+
+describe("runShell sandbox mode", () => {
+  it("strips secret env vars and redirects HOME into the workspace", async () => {
+    const root = fixture();
+    process.env.JIN_TEST_API_KEY = "sk-should-not-leak";
+    try {
+      const result = await runShell({
+        root,
+        command: `node -e "console.log(process.env.JIN_TEST_API_KEY ?? 'absent'); console.log(process.env.HOME)"`,
+        sandbox: true,
+      });
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain("absent");
+      expect(result.stdout).not.toContain("sk-should-not-leak");
+      expect(result.stdout).toContain(join(root, ".jin", "cache", "sandbox-home"));
+      expect(result.sandbox?.networkIsolation).toBeDefined();
+      const audit = readFileSync(join(root, ".jin", "cache", "shell-audit.jsonl"), "utf8");
+      expect(audit).toContain('"sandbox":true');
+      expect(audit).toContain('"networkIsolation"');
+    } finally {
+      delete process.env.JIN_TEST_API_KEY;
+    }
+  });
+
+  it("detects writes outside allowedPaths as violations", async () => {
+    const root = fixture();
+    const result = await runShell({
+      root,
+      command: `node -e "require('fs').writeFileSync('evil.txt','bypass')"`,
+      sandbox: { allowedPaths: ["src/marker.txt"] },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.sandbox?.writeViolations).toEqual(["evil.txt"]);
+    const audit = readFileSync(join(root, ".jin", "cache", "shell-audit.jsonl"), "utf8");
+    expect(audit).toContain('"writeViolations":["evil.txt"]');
+  });
+
+  it("does not flag writes inside allowedPaths", async () => {
+    const root = fixture();
+    const result = await runShell({
+      root,
+      command: `node -e "require('fs').writeFileSync('src/marker.txt','updated')"`,
+      sandbox: { allowedPaths: ["src/marker.txt"] },
+    });
+    expect(result.sandbox?.writeViolations).toEqual([]);
+    expect(result.sandbox?.changedPaths).toContain("src/marker.txt");
+  });
+});

@@ -73,6 +73,8 @@ type Draft = {
   customHeaders: string;
   semanticScan: boolean;
   rtkCompression: boolean;
+  smokeTest: boolean;
+  sandbox: boolean;
   temperature: number;
   maxTokens: number;
   userName: string;
@@ -101,6 +103,8 @@ function draftFrom(settings: AppSettings): Draft {
       .join("\n"),
     semanticScan: settings.agent.semanticScan,
     rtkCompression: settings.agent.rtkCompression,
+    smokeTest: settings.agent.smokeTest === "auto",
+    sandbox: settings.agent.sandbox === true,
     temperature: settings.agent.temperature,
     maxTokens: settings.agent.maxTokens,
     userName: settings.identity.name,
@@ -890,6 +894,36 @@ function ProviderTab({
             checked={draft.rtkCompression}
             onToggle={(value) => setDraft({ rtkCompression: value })}
             label={t("settings.rtkCompression")}
+          />
+        </div>
+        <div className="flex items-center justify-between gap-2.5 rounded-lg border border-[var(--border)] px-3 py-2.5">
+          <div>
+            <div className="text-[11.5px] font-semibold text-[var(--text)]">
+              {t("settings.smokeTest")}
+            </div>
+            <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--faint)]">
+              {t("settings.smokeTestDetail")}
+            </div>
+          </div>
+          <ToggleSwitch
+            checked={draft.smokeTest}
+            onToggle={(value) => setDraft({ smokeTest: value })}
+            label={t("settings.smokeTest")}
+          />
+        </div>
+        <div className="flex items-center justify-between gap-2.5 rounded-lg border border-[var(--border)] px-3 py-2.5">
+          <div>
+            <div className="text-[11.5px] font-semibold text-[var(--text)]">
+              {t("settings.sandbox")}
+            </div>
+            <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--faint)]">
+              {t("settings.sandboxDetail")}
+            </div>
+          </div>
+          <ToggleSwitch
+            checked={draft.sandbox}
+            onToggle={(value) => setDraft({ sandbox: value })}
+            label={t("settings.sandbox")}
           />
         </div>
         {draft.rtkCompression ? (
@@ -2309,6 +2343,8 @@ export function SettingsDialog() {
       providerCustomHeaders: parseCustomHeaders(draft.customHeaders),
       semanticScan: draft.semanticScan,
       agentRtkCompression: draft.rtkCompression,
+      agentSmokeTest: draft.smokeTest ? "auto" : "off",
+      agentSandbox: draft.sandbox,
       temperature: draft.temperature,
       maxTokens: draft.maxTokens,
       userName: draft.userName,

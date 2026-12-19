@@ -387,7 +387,9 @@ export function proposalTaskIssues(
       taskId: task.id,
       title: task.title,
       missingFiles: !(task.files ?? []).some((file) => file.trim()),
-      missingAcceptance: !(task.acceptance ?? []).some((item) => item.trim()),
+      // Deterministic assertions are acceptance too (checked by code).
+      missingAcceptance:
+        !(task.acceptance ?? []).some((item) => item.trim()) && !(task.assertions ?? []).length,
     }))
     .filter((issue) => issue.missingFiles || issue.missingAcceptance);
   const noTasks = tasks.length === 0;

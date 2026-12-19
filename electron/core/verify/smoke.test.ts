@@ -1,0 +1,100 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vite-plus/test";
+import { runSmokeCheck } from "./smoke";
+
+const roots: string[] = [];
+
+function fixture(scripts: Record<string, string> | null): string {
+  const root = mkdtempSync(join(tmpdir(), "jin-smoke-"));
+  roots.push(root);
+  if (scripts !== null) {
+    writeFileSync(
+      join(root, "package.json"),
+      JSON.stringify({ name: "fixture", private: true, scripts }),
+      "utf8",
+    );
+  }
+  return root;
+}
+
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+describe("runSmokeCheck", () => {
+  it("passes when the start script stays alive for the probe window", async () => {
+    const root = fixture({ start: 'node -e "setTimeout(() => {}, 30000)"' });
+    const started = Date.now();
+    const check = await runSmokeCheck(root, { probeMs: 700 });
+    expect(check.status).toBe("pass");
+    expect(check.detail).toContain("stayed alive");
+    // Killed at the probe end, not left running for the script's 30s.
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it("passes early on ready output", async () => {
+    const root = fixture({
+      start: "node -e \"console.log('listening on port'); setTimeout(() => {}, 30000)\"",
+    });
+    const started = Date.now();
+    const check = await runSmokeCheck(root, { probeMs: 10_000 });
+    expect(check.status).toBe("pass");
+    expect(check.detail).toContain("ready/listening");
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it("fails when the script exits early, with the output tail", async () => {
+    const root = fixture({
+      start: "node -e \"console.error('boot crash: missing config'); process.exit(3)\"",
+    });
+    const check = await runSmokeCheck(root, { probeMs: 5_000 });
+    expect(check.status).toBe("fail");
+    expect(check.detail).toContain("exited");
+    expect(check.detail).toContain("boot crash");
+  });
+
+  it("skips with a reason when there is no start/dev script", async () => {
+    const root = fixture({ test: "node --version" });
+    const check = await runSmokeCheck(root, { probeMs: 300 });
+    expect(check.status).toBe("skip");
+    expect(check.detail).toContain("No start/dev script");
+  });
+
+  it("skips when there is no package.json", async () => {
+    const root = fixture(null);
+    const check = await runSmokeCheck(root, { probeMs: 300 });
+    expect(check.status).toBe("skip");
+  });
+
+  it("prefers start over dev and injects PORT", async () => {
+    const root = fixture({
+      start:
+        "node -e \"console.log('ready PORT=' + process.env.PORT); setTimeout(() => {}, 30000)\"",
+      dev: 'node -e "process.exit(9)"',
+    });
+    const check = await runSmokeCheck(root, { probeMs: 5_000 });
+    expect(check.status).toBe("pass");
+    expect(check.detail).toMatch(/PORT=\d+/);
+  });
+
+  it("kills the process group and rejects on abort", async () => {
+    const root = fixture({ start: 'node -e "setTimeout(() => {}, 30000)"' });
+    const controller = new AbortController();
+    const started = Date.now();
+    const pending = runSmokeCheck(root, { probeMs: 20_000, signal: controller.signal });
+    setTimeout(() => controller.abort(), 250);
+    await expect(pending).rejects.toThrow(/cancel/i);
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it("rejects immediately when already aborted", async () => {
+    const root = fixture({ start: 'node -e "setTimeout(() => {}, 30000)"' });
+    const controller = new AbortController();
+    controller.abort();
+    await expect(runSmokeCheck(root, { probeMs: 300, signal: controller.signal })).rejects.toThrow(
+      /cancel/i,
+    );
+  });
+});

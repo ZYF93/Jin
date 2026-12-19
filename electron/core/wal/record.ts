@@ -11,6 +11,7 @@ import type {
   NodeKind,
   NodeLevel,
   Touch,
+  ConstraintAudit,
   WalRecord,
   WalRecordDraft,
   WalRecordType,
@@ -22,6 +23,7 @@ const RECORD_TYPES: ReadonlySet<string> = new Set<WalRecordType>([
   "touch",
   "decision",
   "implementation",
+  "constraint",
 ]);
 
 const NODE_LEVELS: ReadonlySet<string> = new Set<NodeLevel>(["L0", "L1", "facet"]);
@@ -214,6 +216,26 @@ function validateImplementation(payload: unknown, versionId: string): string[] {
   return issues;
 }
 
+function validateConstraint(payload: unknown): string[] {
+  if (!isObject(payload)) return ["constraint payload must be an object"];
+  const issues: string[] = [];
+  if (!isUlid(payload.id)) issues.push("constraint.id must be a ULID");
+  if (
+    payload.action !== "proposed" &&
+    payload.action !== "approved" &&
+    payload.action !== "rejected" &&
+    payload.action !== "toggled" &&
+    payload.action !== "deleted"
+  ) {
+    issues.push("constraint.action is invalid");
+  }
+  if (!isNonEmptyString(payload.ruleId)) issues.push("constraint.ruleId is required");
+  if (!isNonEmptyString(payload.name)) issues.push("constraint.name is required");
+  if (typeof payload.detail !== "string") issues.push("constraint.detail must be a string");
+  if (!isNonEmptyString(payload.createdAt)) issues.push("constraint.createdAt is required");
+  return issues;
+}
+
 /**
  * Validate shape, ULIDs, HLC, and the content hash. Returns human-readable
  * issues; an empty array means the record is safe to apply.
@@ -255,6 +277,7 @@ export function validateRecord(value: unknown): string[] {
   if (value.t === "implementation") {
     issues.push(...validateImplementation(value.payload, String(value.versionId)));
   }
+  if (value.t === "constraint") issues.push(...validateConstraint(value.payload));
 
   if (issues.length === 0) {
     const expected = hashRecord(value as unknown as WalRecord);
@@ -323,6 +346,13 @@ export function makeImplementationRecord(
   payload: ImplementationRecord,
 ): ReturnType<typeof sealRecord> {
   return sealRecord({ ...base, t: "implementation", payload });
+}
+
+export function makeConstraintRecord(
+  base: Omit<WalRecordDraft, "t" | "payload">,
+  payload: ConstraintAudit,
+): ReturnType<typeof sealRecord> {
+  return sealRecord({ ...base, t: "constraint", payload });
 }
 
 export type RecordBase = {

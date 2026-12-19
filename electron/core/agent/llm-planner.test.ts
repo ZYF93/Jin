@@ -628,3 +628,101 @@ describe("planner repair labelling + language (mid-change 18)", () => {
     expect(zh[0]).toContain("阻断");
   });
 });
+
+describe("planner deterministic assertions", () => {
+  const config = {
+    kind: "openai-compatible" as const,
+    baseUrl: "https://provider.test/v1",
+    model: "test-model",
+    apiKey: "test-key",
+    reasoningEffort: "auto" as const,
+    contextWindow: 128_000,
+    compactionRatio: 0.8,
+    inputPricePerMillion: 0,
+    outputPricePerMillion: 0,
+  };
+
+  it("parses task/node-intent assertions and counts invalid ones as drops", async () => {
+    const original = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  kind: "plan",
+                  title: "Add unit",
+                  goal: "Add it",
+                  message: "Review",
+                  tasks: [
+                    {
+                      title: "Add unit",
+                      acceptance: [],
+                      assertions: [
+                        { kind: "export-exists", path: "src/unit.ts", symbol: "createUnit" },
+                        { kind: "grep", pattern: "([" },
+                        { kind: "file-exists", path: "../escape.ts" },
+                      ],
+                      files: ["src/unit.ts"],
+                      dependsOn: [],
+                    },
+                  ],
+                  nodeIntents: [],
+                  ops: [],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as typeof fetch;
+    try {
+      const draft = await planWithProvider(config, "Add it", {
+        snapshot: emptySnapshot(),
+        skills: "",
+        reuseSummary: "",
+      });
+      expect(draft.tasks[0]?.assertions).toEqual([
+        { kind: "export-exists", path: "src/unit.ts", symbol: "createUnit" },
+      ]);
+      expect(draft.warnings?.join("\n")).toContain("2");
+      // Assertions alone satisfy the empty-acceptance blocker in normalize.
+      const normalized = normalizePlan(draft, emptySnapshot(), "v1");
+      expect(normalized.warnings.join("\n")).not.toContain("验收标准");
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  it("normalize passes node-intent assertions through and counts them as acceptance", () => {
+    const snapshot = populatedSnapshot();
+    const existingId = Object.keys(snapshot.nodes)[0] as string;
+    const normalized = normalizePlan(
+      {
+        kind: "plan",
+        title: "T",
+        goal: "G",
+        tasks: [{ title: "Edit", acceptance: [], files: ["src/unit.ts"] }],
+        nodeIntents: [
+          {
+            nodeId: existingId,
+            statement: "s",
+            invariants: [],
+            acceptance: [],
+            assertions: [{ kind: "file-exists", path: "src/unit.ts" }],
+          },
+        ],
+        ops: [],
+        reuseQuery: "",
+        assistantMessage: "Review",
+      },
+      snapshot,
+      "v1",
+    );
+    expect(normalized.nodeIntents[0]?.assertions).toEqual([
+      { kind: "file-exists", path: "src/unit.ts" },
+    ]);
+    expect(normalized.warnings.join("\n")).not.toContain("验收标准");
+  });
+});

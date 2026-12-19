@@ -13,6 +13,9 @@ import type {
 import type { Language } from "./i18n";
 import type { WaitProgress, WorkerStreamSection } from "./wait-progress";
 import type { ProposalRevisionDiff } from "./plan-revision-diff";
+import type { ConstraintState } from "./constraints";
+
+export type { ConstraintProposal, ConstraintRule, ConstraintState } from "./constraints";
 
 export type { ProposalRevisionDiff } from "./plan-revision-diff";
 
@@ -138,6 +141,24 @@ export interface AppSettings {
      * unchanged.
      */
     rtkCompression: boolean;
+    /**
+     * Startup smoke check during implementation verification. "off" (default,
+     * conservative: a start/dev script may bind ports, write files, or need
+     * real credentials) or "auto": when package.json has a start (preferred)
+     * or dev script, briefly launch it in the isolated workspace and require
+     * it to stay alive for the probe window.
+     */
+    smokeTest: "off" | "auto";
+    /**
+     * Restricted execution for agent shell commands and project checks:
+     * environment whitelist (secret-looking variables stripped), HOME/TMPDIR
+     * redirected into the workspace, best-effort network isolation where the
+     * platform supports it (Linux unshare / macOS sandbox-exec; none on
+     * Windows), and post-run write-scope detection. Default off because
+     * stripping the environment can break projects that legitimately need
+     * variables (private registries, codegen tokens).
+     */
+    sandbox: boolean;
   };
   identity: {
     actorId: string;
@@ -192,6 +213,10 @@ export interface SettingsPatch {
   agentMaxWorkers?: number;
   /** Compress shell/test output through the RTK proxy before model context. */
   agentRtkCompression?: boolean;
+  /** Startup smoke check mode for implementation verification. */
+  agentSmokeTest?: "off" | "auto";
+  /** Restricted execution (env whitelist + best-effort network isolation). */
+  agentSandbox?: boolean;
   userName?: string;
   userEmail?: string;
   reduceMotion?: boolean;
@@ -516,11 +541,64 @@ export interface UsageMetrics {
   pricedCalls: number;
 }
 
+/**
+ * Delivery outcomes recorded locally since task-metrics instrumentation
+ * landed (`.jin/cache/task-metrics.json`). Unlike approval/drift/reuse this
+ * is NOT derivable from the WAL — failed/cancelled attempts and repair
+ * rounds never reach the ledger — so a project with no event file reports
+ * zeroes/nulls with `since: null`, never reconstructed history. Counts cover
+ * only events recorded on this machine from `since` onwards.
+ */
+export interface DeliveryMetrics {
+  /** Implementation attempts recorded (pass + fail + cancelled). */
+  tasks: number;
+  passed: number;
+  failed: number;
+  cancelled: number;
+  /**
+   * Share of completed attempts (pass + fail; cancelled excluded) that
+   * passed acceptance with zero repair rounds. Null with no completed task.
+   */
+  firstPassRate: number | null;
+  /** Mean provider tokens per implementation attempt. Null with no tasks. */
+  averageTokensPerTask: number | null;
+  /** Mean repair rounds per implementation attempt. Null with no tasks. */
+  averageRepairRounds: number | null;
+  /** Review "request changes" revisions recorded. */
+  requestChanges: number;
+  /** Successful undo/rollback operations recorded. */
+  undos: number;
+  /** Scan runs recorded (complete + partial + failed/cancelled). */
+  scans: number;
+  scansPartial: number;
+  /** Mean provider tokens per scan. Null with no scans. */
+  averageScanTokens: number | null;
+  /** ISO time of the first recorded event; null = nothing recorded yet. */
+  since: string | null;
+}
+
+export const EMPTY_DELIVERY_METRICS: DeliveryMetrics = {
+  tasks: 0,
+  passed: 0,
+  failed: 0,
+  cancelled: 0,
+  firstPassRate: null,
+  averageTokensPerTask: null,
+  averageRepairRounds: null,
+  requestChanges: 0,
+  undos: 0,
+  scans: 0,
+  scansPartial: 0,
+  averageScanTokens: null,
+  since: null,
+};
+
 export interface ProjectMetrics {
   approval: ApprovalMetrics;
   drift: DriftMetrics;
   reuse: ReuseMetrics;
   usage: UsageMetrics;
+  delivery: DeliveryMetrics;
 }
 
 export type AgentPhase = "idle" | "planning" | "implementing" | "verifying" | "error";
@@ -713,6 +791,8 @@ export interface AppState {
   } | null;
   /** Older chat messages trimmed by the history cap (0 = nothing trimmed). */
   chatTruncatedCount: number;
+  /** Standing constraint rules + pending correction proposals for this project. */
+  constraints: ConstraintState;
 }
 
 export type MenuAction =
@@ -770,6 +850,12 @@ export const IPC_CHANNELS = {
   rejectProposal: "jin:reject-proposal",
   replanStaleProposal: "jin:replan-stale-proposal",
   requestProposalChanges: "jin:request-proposal-changes",
+  proposeConstraint: "jin:propose-constraint",
+  proposeInvariantTest: "jin:propose-invariant-test",
+  approveConstraintProposal: "jin:approve-constraint-proposal",
+  rejectConstraintProposal: "jin:reject-constraint-proposal",
+  toggleConstraint: "jin:toggle-constraint",
+  deleteConstraint: "jin:delete-constraint",
   retryImplementation: "jin:retry-implementation",
   reacceptImplementation: "jin:reaccept-implementation",
   replayVersion: "jin:replay-version",
@@ -854,6 +940,23 @@ export interface JinBridge {
    * rejected/superseded in the WAL); failure keeps the original.
    */
   requestProposalChanges(id: string, feedback: string): Promise<AppState>;
+  /**
+   * Distill a correction into a pending constraint proposal. The draft is
+   * never enforced until approveConstraintProposal; drafting failure is an
+   * explicit error, never an invented rule.
+   */
+  proposeConstraint(correctionText: string, source?: string): Promise<AppState>;
+  /**
+   * Draft a property-test template for an invariant description as a pending
+   * constraint proposal (command rule + file draft). Nothing is written to
+   * the project until the user approves the proposal; approval writes the
+   * template file and enables the command rule that runs it.
+   */
+  proposeInvariantTest(invariantText: string): Promise<AppState>;
+  approveConstraintProposal(id: string): Promise<AppState>;
+  rejectConstraintProposal(id: string): Promise<AppState>;
+  toggleConstraint(id: string, enabled: boolean): Promise<AppState>;
+  deleteConstraint(id: string): Promise<AppState>;
   retryImplementation(versionId?: string): Promise<AppState>;
   /**
    * Re-run only the acceptance review against staged edits retained after

@@ -8,6 +8,11 @@ import type {
   ImplementationCheck,
 } from "../../../shared/ledger/types";
 import type { ScanResult } from "../scan/scanner";
+import {
+  buildSandboxEnv,
+  detectNetworkIsolation,
+  wrapWithNetworkIsolation,
+} from "../agent/sandbox";
 
 export interface VerifyInput {
   root: string;
@@ -176,9 +181,18 @@ function runScript(
   script: string,
   timeoutMs = 180_000,
   signal?: AbortSignal,
+  sandbox = false,
 ): Promise<ImplementationCheck> {
-  const args = manager === "yarn" || manager === "bun" ? ["run", script] : ["run", script];
-  const command = process.platform === "win32" ? `${manager}.cmd` : manager;
+  const baseArgs = ["run", script];
+  const baseCommand = process.platform === "win32" ? `${manager}.cmd` : manager;
+  // Sandbox mode: same env whitelist + best-effort network isolation as
+  // agent shell commands, so a test script cannot read provider keys from
+  // the environment or phone home where the platform can prevent it.
+  const wrapped = sandbox
+    ? wrapWithNetworkIsolation(baseCommand, baseArgs, detectNetworkIsolation())
+    : { executable: baseCommand, args: baseArgs };
+  const command = wrapped.executable;
+  const args = wrapped.args;
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(abortError());
@@ -194,11 +208,13 @@ function runScript(
         // Stop kills the check process instead of letting it run to the
         // 180s timeout and then writing results for a cancelled run.
         signal,
-        env: {
-          ...process.env,
-          CI: "1",
-          FORCE_COLOR: "0",
-        },
+        env: sandbox
+          ? buildSandboxEnv(root, process.env, { CI: "1", FORCE_COLOR: "0" })
+          : {
+              ...process.env,
+              CI: "1",
+              FORCE_COLOR: "0",
+            },
       },
       (error, stdout, stderr) => {
         if (signal?.aborted) {
@@ -248,6 +264,7 @@ export async function runProjectChecks(
   root: string,
   signal?: AbortSignal,
   onProgress?: (current: number, total: number, script: string) => void,
+  options: { sandbox?: boolean } = {},
 ): Promise<ImplementationCheck[]> {
   const packagePath = join(root, "package.json");
   if (!existsSync(packagePath)) {
@@ -289,7 +306,7 @@ export async function runProjectChecks(
   for (const [index, script] of selected.entries()) {
     if (signal?.aborted) throw abortError();
     onProgress?.(index, selected.length, script);
-    checks.push(await runScript(root, manager, script, 180_000, signal));
+    checks.push(await runScript(root, manager, script, 180_000, signal, options.sandbox === true));
     onProgress?.(index + 1, selected.length, script);
   }
   return checks;
@@ -301,8 +318,9 @@ export async function runScriptCheck(
   script: string,
   timeoutMs = 180_000,
   signal?: AbortSignal,
+  sandbox = false,
 ): Promise<ImplementationCheck> {
-  return runScript(root, manager, script, timeoutMs, signal);
+  return runScript(root, manager, script, timeoutMs, signal, sandbox);
 }
 
 export function packageManagerFor(root: string): string {

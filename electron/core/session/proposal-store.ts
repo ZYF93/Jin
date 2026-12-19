@@ -155,6 +155,7 @@ function planStructureJson(input: ReplanContextInput): string {
     tasks: intent.tasks.map((task) => ({
       title: task.title,
       acceptance: task.acceptance,
+      ...(task.assertions?.length ? { assertions: task.assertions } : {}),
       files: task.files ?? [],
     })),
     nodeIntents: intent.nodeIntents,

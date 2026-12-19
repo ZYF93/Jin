@@ -317,3 +317,48 @@ describe("runVerificationPipeline cancellation", () => {
     expect(order).not.toContain("commit");
   });
 });
+
+describe("deterministic hard failures", () => {
+  it("a failing assertion/constraint check never reaches model acceptance or commit", async () => {
+    const { deps: d, order } = deps({
+      runChecks: async () => {
+        order.push("checks");
+        return [
+          pass("test"),
+          fail("assertion: file exists: src/a.ts"),
+          fail("constraint: no lodash"),
+        ];
+      },
+      repair: async () => {
+        order.push("repair");
+        return { edits: [], summary: "", warnings: [] };
+      },
+    });
+    const error = (await runVerificationPipeline(["a.ts"], d).catch(
+      (e: unknown) => e,
+    )) as ImplementationPipelineError<Edits>;
+    expect(error.stage).toBe("project-checks");
+    expect(order).not.toContain("acceptance");
+    expect(order).not.toContain("commit");
+  });
+
+  it("acceptance-only re-run cannot override a prior deterministic failure", async () => {
+    const { deps: d, order } = deps();
+    const error = (await runVerificationPipeline(["a.ts"], d, {
+      skipProjectChecks: true,
+      priorProjectChecks: [pass("test"), fail("constraint: no lodash")],
+    }).catch((e: unknown) => e)) as ImplementationPipelineError<Edits>;
+    expect(error.stage).toBe("project-checks");
+    expect(order).toEqual([]);
+  });
+
+  it("acceptance-only re-run proceeds when prior deterministic checks passed", async () => {
+    const { deps: d, order } = deps();
+    const result = await runVerificationPipeline(["a.ts"], d, {
+      skipProjectChecks: true,
+      priorProjectChecks: [pass("test"), pass("assertion: file exists: src/a.ts")],
+    });
+    expect(result.projectChecks).toHaveLength(2);
+    expect(order).toEqual(["acceptance", "commit"]);
+  });
+});

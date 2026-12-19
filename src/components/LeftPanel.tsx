@@ -1,10 +1,12 @@
-import { FileCode2, GitBranch, Layers3, Settings, Sparkles } from "lucide-react";
+import { FileCode2, GitBranch, Layers3, Settings, ShieldCheck, Sparkles } from "lucide-react";
 import { useT } from "../lib/i18n";
 import { useJin } from "../state/useJin";
 import { nextOrdinal, ordinalLabel } from "../lib/utils";
 import { FilePanel } from "./FilePanel";
 import { GitPanel } from "./GitPanel";
 import { IntentPanel } from "./IntentPanel";
+import { ConstraintPanel } from "./ConstraintPanel";
+import type { LeftTab } from "../state/useJin";
 
 export function LeftPanel() {
   const t = useT();
@@ -21,7 +23,10 @@ export function LeftPanel() {
       ? t("left.intentsTab")
       : leftTab === "files"
         ? t("left.files")
-        : t("left.git");
+        : leftTab === "constraints"
+          ? t("left.constraintsTab")
+          : t("left.git");
+  const pendingConstraints = app?.constraints?.proposals.length ?? 0;
   const currentOrdinal = nextOrdinal(app?.snapshot) - 1;
   const drawerTag =
     leftTab === "intents"
@@ -34,7 +39,7 @@ export function LeftPanel() {
 
   // Clicking the active activity collapses the content panel; the rail itself
   // always stays visible.
-  const activate = (tab: "intents" | "files" | "git"): void => {
+  const activate = (tab: LeftTab): void => {
     if (leftTab === tab && !collapsed) {
       setIntentsCollapsed(true);
       return;
@@ -43,7 +48,7 @@ export function LeftPanel() {
     setIntentsCollapsed(false);
   };
 
-  const titleFor = (tab: "intents" | "files" | "git", label: string): string =>
+  const titleFor = (tab: LeftTab, label: string): string =>
     leftTab === tab && !collapsed ? t("left.collapsePanel") : label;
 
   return (
@@ -76,6 +81,17 @@ export function LeftPanel() {
         >
           <GitBranch size={16} />
         </button>
+        <button
+          className={`rail-btn ${leftTab === "constraints" && !collapsed ? "active" : ""}`}
+          onClick={() => activate("constraints")}
+          title={titleFor("constraints", t("left.constraints"))}
+          aria-label={titleFor("constraints", t("left.constraints"))}
+        >
+          <ShieldCheck size={16} />
+          {pendingConstraints > 0 ? (
+            <span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
+          ) : null}
+        </button>
         <div className="my-1 h-px w-5 bg-[var(--border)]" />
         <button className="rail-btn" onClick={() => openSettings("tools")} title={t("left.tools")}>
           <Sparkles size={15} />
@@ -104,6 +120,8 @@ export function LeftPanel() {
               <IntentPanel />
             ) : leftTab === "files" ? (
               <FilePanel />
+            ) : leftTab === "constraints" ? (
+              <ConstraintPanel />
             ) : (
               <GitPanel />
             )}

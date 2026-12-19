@@ -56,10 +56,33 @@ import type {
 import { commitFileTransaction, type StagedFileEdit } from "./agent/file-transaction";
 import {
   acceptanceCriteria,
+  hasAcceptance,
   implementationVerified,
   reviewProposalAcceptance,
   skippedChecks,
 } from "./agent/acceptance";
+import {
+  describeConstraintRule,
+  intentAssertions,
+  type ConstraintAudit,
+  type ConstraintFileDraft,
+  type ConstraintProposal,
+  type ConstraintRule,
+} from "../../shared/constraints";
+import {
+  constraintAlreadyKnown,
+  constraintState,
+  loadConstraints,
+  mutateConstraints,
+  validateRuleForProject,
+} from "./constraints/store";
+import {
+  evaluateAssertions,
+  evaluateConstraints,
+  scanWorkspaceFiles,
+} from "./constraints/evaluate";
+import { draftConstraintRule, heuristicConstraintDraft } from "./constraints/propose";
+import { draftInvariantTest } from "./constraints/invariant";
 import {
   applyIntent,
   applyTouch,
@@ -99,6 +122,7 @@ import { replayVersion as replayWalVersion } from "./wal/replay";
 import { FATAL_WAL_CONFLICTS, planMerge } from "./wal/merge-intent";
 import { walHeads } from "./wal/heads";
 import {
+  makeConstraintRecord,
   makeDecisionRecord,
   makeImplementationRecord,
   makeIntentRecord,
@@ -111,6 +135,8 @@ import { RagService, RagStore } from "./rag/rag";
 import { evaluateReuse } from "./rag/reuse-guard";
 import { UsageLedger, type UsageSource } from "./metrics/usage";
 import { computeProjectMetrics } from "./metrics/metrics";
+import { TaskMetricsLedger, type TaskMetricEventInput } from "./metrics/task-metrics";
+import { EMPTY_DELIVERY_METRICS } from "../../shared/ipc";
 import { normalizeProjectPath, runEkoCoder } from "./agent/eko-runtime";
 import {
   formatFacetIntents,
@@ -148,6 +174,7 @@ import { scanProject, listSourceFiles, type ScanResult } from "./scan/scanner";
 import { readScanManifest, writeScanManifest } from "./scan/manifest";
 import { estimateArchitectureDesign, runArchitectureDesignAgent } from "./scan/arch-agent";
 import { gitState, runProjectChecks, verifyArchitecture } from "./verify/verify";
+import { runSmokeCheck } from "./verify/smoke";
 import { installMergeDriver, mergeInstructions } from "./git/merge-driver";
 import type { SettingsStore } from "./settings/app-settings";
 import {
@@ -470,6 +497,8 @@ export class ProjectSession {
   readonly mcp: McpManager;
   private readonly marketplace: LspMarketplace;
   private readonly usage: UsageLedger;
+  /** Local delivery-event ledger (attempts/scans/undos) for metrics. */
+  private readonly taskMetrics: TaskMetricsLedger;
   private tools: ToolsInfo;
   private agentStatus: AgentStatus;
   /** Last provider call's usage; diagnostic only — the context bar口径 is
@@ -565,6 +594,7 @@ export class ProjectSession {
     this.marketplace =
       deps.marketplace ?? new LspMarketplace(join(homedir(), ".config", "jin", "lsp-extensions"));
     this.usage = new UsageLedger(this.root);
+    this.taskMetrics = new TaskMetricsLedger(this.root);
     this.actor = this.currentActor();
     const initialHlc = latestHlc([]);
     this.clock = new HlcClock(this.actor.id, initialHlc ?? undefined);
@@ -660,6 +690,7 @@ export class ProjectSession {
     state.scanResult = null;
     state.rag = {};
     state.usage = new UsageLedger(root);
+    state.taskMetrics = new TaskMetricsLedger(root);
     state.tools = { builtin: [], skills: [], mcpServers: [], updatedAt: nowIso() };
     state.lastContext = {
       promptTokens: 0,
@@ -878,6 +909,20 @@ export class ProjectSession {
       model,
       updatedAt: nowIso(),
     };
+  }
+
+  /** Cumulative provider tokens; delivery events record deltas of this. */
+  private usageTokensTotal(): number {
+    return this.usage.totals().totalTokens;
+  }
+
+  /** Best-effort delivery-event recording; metrics never break the flow. */
+  private recordTaskMetric(event: TaskMetricEventInput): void {
+    try {
+      this.taskMetrics?.record(event);
+    } catch {
+      // Telemetry only.
+    }
   }
 
   private readGitBranch(): string | null {
@@ -1780,6 +1825,7 @@ export class ProjectSession {
             (dependency) => taskIds.get(dependency) ?? dependency,
           ),
           acceptance: task.acceptance,
+          ...(task.assertions?.length ? { assertions: task.assertions } : {}),
           files: task.files,
         }))
       : [
@@ -2520,6 +2566,9 @@ export class ProjectSession {
     }
     const requested = feedback.trim();
     if (!requested) throw new Error(this.t("error.revisionFeedbackRequired"));
+    // Count the request itself: the user asked for a revision, whether or
+    // not the planner then succeeds in producing one.
+    this.recordTaskMetric({ kind: "request-changes", versionId: proposal.id });
     const drifted =
       proposal.staleReason === "code"
         ? this.proposalCodeDrift(true)
@@ -2537,16 +2586,30 @@ export class ProjectSession {
         proposal.architectureOnly || proposal.intent.mode === "architecture",
       ),
     });
-    return this.sendMessageInternal(proposal.originalRequest ?? proposal.intent.goal, [], {
-      displayText: this.t("session.revisionDisplay", {
-        title: proposal.intent.title,
-        feedback: requested,
-      }),
-      extraHistory: context,
-      replanOf: proposal,
-      replanNote: requested,
-      replanKind: "changes",
-    });
+    const state = await this.sendMessageInternal(
+      proposal.originalRequest ?? proposal.intent.goal,
+      [],
+      {
+        displayText: this.t("session.revisionDisplay", {
+          title: proposal.intent.title,
+          feedback: requested,
+        }),
+        extraHistory: context,
+        replanOf: proposal,
+        replanNote: requested,
+        replanKind: "changes",
+      },
+    );
+    // The user's correction landed as a revised proposal: also distill it
+    // into a pending constraint proposal so the same correction does not
+    // have to be repeated next time. Only when a revision actually
+    // replaced the original — a failed/chat-degraded revision is not a
+    // correction the plan accepted.
+    if (state.proposal && state.proposal.id !== proposal.id) {
+      this.autoProposeConstraint(requested, "review-feedback");
+      return this.getState();
+    }
+    return state;
   }
 
   async scan(options: { amendmentOf?: string; within?: OperationHandle } = {}): Promise<AppState> {
@@ -2559,6 +2622,9 @@ export class ProjectSession {
     // overwrite this.proposal under the workers. `within` is only for
     // internal follow-ups (undo's rescan) sharing the owner's operation.
     const operation = this.acquireOperation("scan", options.within);
+    const scanTokensAtStart = this.usageTokensTotal();
+    let scanOutcome: "complete" | "partial" | "failed" | "cancelled" = "complete";
+    let scanPending = 0;
     this.scanStatus = {
       ...this.scanStatus,
       phase: "scanning",
@@ -2600,6 +2666,11 @@ export class ProjectSession {
         // A finished design commits its single version below; clear the
         // checkpoint so the next scan does not re-resume stale nodes.
         const hasUnrefined = !design.complete;
+        if (hasUnrefined) {
+          scanOutcome = "partial";
+          scanPending =
+            (design.pending?.l1Files.length ?? 0) + (design.pending?.facetEntities.length ?? 0);
+        }
         this.pendingSemanticUnrefined = hasUnrefined
           ? {
               files: scan.files,
@@ -2675,6 +2746,7 @@ export class ProjectSession {
         };
         this.scanResult = scan;
         if (!isProviderConfigured(provider)) {
+          scanOutcome = "partial";
           this.scanStatus = {
             ...this.scanStatus,
             ...stats,
@@ -2871,6 +2943,7 @@ export class ProjectSession {
       this.emitState();
       return this.getState();
     } catch (error) {
+      scanOutcome = operation.signal.aborted ? "cancelled" : "failed";
       if (operation.signal.aborted) {
         // User pressed Stop: not a scan failure, and no error row. The
         // running operation (this scan) is the one that was cancelled —
@@ -2899,6 +2972,12 @@ export class ProjectSession {
       this.emitState();
       return this.getState();
     } finally {
+      this.recordTaskMetric({
+        kind: "scan",
+        outcome: operation.signal.aborted ? "cancelled" : scanOutcome,
+        pending: scanPending,
+        tokens: Math.max(0, this.usageTokensTotal() - scanTokensAtStart),
+      });
       operation.release();
     }
   }
@@ -3177,6 +3256,10 @@ export class ProjectSession {
       }
     }
     const operation = this.acquireOperation("retry-semantic");
+    const scanTokensAtStart = this.usageTokensTotal();
+    let scanOutcome: "complete" | "partial" | "failed" | "cancelled" = "complete";
+    let scanPending = 0;
+    let scanRan = false;
     try {
       const pending = this.pendingSemanticUnrefined;
       if (!pending) {
@@ -3205,8 +3288,14 @@ export class ProjectSession {
           settings,
           operation.signal,
         );
+        scanRan = true;
         const scan = design.scan;
         const hasUnrefined = !design.complete;
+        if (hasUnrefined) {
+          scanOutcome = "partial";
+          scanPending =
+            (design.pending?.l1Files.length ?? 0) + (design.pending?.facetEntities.length ?? 0);
+        }
         this.pendingSemanticUnrefined = hasUnrefined
           ? {
               files: scan.files,
@@ -3385,6 +3474,8 @@ export class ProjectSession {
         this.emitState();
         return this.getState();
       } catch (error) {
+        scanRan = true;
+        scanOutcome = operation.signal.aborted ? "cancelled" : "failed";
         if (operation.signal.aborted) {
           // User pressed Stop: not a scan failure, and no error row. The
           // running operation (this scan) is the one that was cancelled —
@@ -3416,6 +3507,16 @@ export class ProjectSession {
         operation.release();
       }
     } finally {
+      // Only count retries that actually ran a design pass; a no-pending
+      // no-op is not a scan. (Delegation to scan() records there instead.)
+      if (scanRan || scanOutcome === "failed" || scanOutcome === "cancelled") {
+        this.recordTaskMetric({
+          kind: "scan",
+          outcome: scanOutcome,
+          pending: scanPending,
+          tokens: Math.max(0, this.usageTokensTotal() - scanTokensAtStart),
+        });
+      }
       operation.release();
     }
   }
@@ -3608,7 +3709,7 @@ export class ProjectSession {
               proposal.targetSnapshot,
               proposal.baseSnapshot,
             ).size === 0,
-          acceptanceEmpty: acceptanceCriteria(proposal.intent).length === 0,
+          acceptanceEmpty: !hasAcceptance(proposal.intent),
         },
         this.deps.settings.get().language,
       );
@@ -3745,6 +3846,22 @@ export class ProjectSession {
     const global = this.deps.globalRules?.() ?? "";
     if (global.trim()) {
       sections.push(`GLOBAL RULES (user-level AGENTS.md):\n${global.trim()}`);
+    }
+    // Enabled standing constraints are deterministic checks on every
+    // implementation; planning (and implementing) against them up front
+    // beats discovering them in the repair loop.
+    try {
+      const enabled = loadConstraints(this.root).file.rules.filter((rule) => rule.enabled);
+      if (enabled.length > 0) {
+        sections.push(
+          `STANDING CONSTRAINTS (deterministic checks, enforced by code):\n${enabled
+            .map((rule) => `- ${rule.name}: ${describeConstraintRule(rule)}`)
+            .join("\n")}`,
+        );
+      }
+    } catch {
+      // A broken constraints file is surfaced in state; prompt building
+      // must not fail because of it.
     }
     return sections.join("\n\n");
   }
@@ -3956,6 +4073,29 @@ export class ProjectSession {
     let attemptSummary = retained?.summary ?? "";
     let attemptNotes: string[] = retained?.notes ?? [];
     let attemptWarnings: string[] = [];
+    // Delivery-metric tracking for this attempt (recorded exactly once, on
+    // success or failure, in the success path / catch block below).
+    const metricTokensAtStart = this.usageTokensTotal();
+    let metricRepairRounds = 0;
+    let metricAcceptance: "pass" | "fail" | "none" = "none";
+    let metricRecorded = false;
+    const recordImplementationMetric = (
+      outcome: "pass" | "fail" | "cancelled",
+      checks: readonly ImplementationCheck[],
+    ): void => {
+      if (metricRecorded) return;
+      metricRecorded = true;
+      this.recordTaskMetric({
+        kind: "implementation",
+        versionId: proposal.id,
+        outcome,
+        repairRounds: metricRepairRounds,
+        checksPassed: checks.filter((check) => check.status === "pass").length,
+        checksFailed: checks.filter((check) => check.status === "fail").length,
+        acceptance: metricAcceptance,
+        tokens: Math.max(0, this.usageTokensTotal() - metricTokensAtStart),
+      });
+    };
     try {
       // Best-effort Git checkpoint before any edit reaches the project. The
       // chat exposes it so the user can undo the whole turn afterwards.
@@ -4046,7 +4186,7 @@ Rules:
       if (allowedPaths.size === 0) {
         throw new Error(this.t("error.planNoScopeImplement"));
       }
-      if (acceptanceCriteria(proposal.intent).length === 0) {
+      if (!hasAcceptance(proposal.intent)) {
         throw new Error(this.t("error.planNoAcceptanceImplement"));
       }
       // 0 = auto: Jin splits only when tasks are genuinely independent (up to
@@ -4200,6 +4340,7 @@ Rules:
                   mcpTools: this.mcp.agentTools(signal),
                   images: this.lastUserImages,
                   rtk: settings.agent.rtkCompression,
+                  sandbox: settings.agent.sandbox === true,
                   webSearch: { endpoint: provider.searchEndpoint, apiKey: provider.searchApiKey },
                   onTodos: (todoSummary, list) => {
                     if (signal.aborted) return;
@@ -4548,20 +4689,69 @@ Rules:
             // Cancellation kills the check scripts and rejects, so a
             // stopped verifying run never proceeds to acceptance/commit
             // and never writes a WAL implementation record.
-            const checks = await runProjectChecks(workspace, signal, (current, total, name) => {
-              if (signal.aborted) return;
-              this.setAgentWait(
-                "project-checks",
-                this.t("wait.projectChecks", { current, total, name }),
-                { current, total, detail: name },
+            const sandboxOn = settings.agent.sandbox === true;
+            const checks = await runProjectChecks(
+              workspace,
+              signal,
+              (current, total, name) => {
+                if (signal.aborted) return;
+                this.setAgentWait(
+                  "project-checks",
+                  this.t("wait.projectChecks", { current, total, name }),
+                  { current, total, detail: name },
+                );
+                this.emitState();
+                this.emitStream();
+              },
+              { sandbox: sandboxOn },
+            );
+            // Deterministic stage: plan assertions + enabled standing
+            // constraints, evaluated by code against the materialized
+            // workspace. They join the project checks so a failure enters
+            // the repair loop, is retained as evidence, and can never be
+            // released by the model acceptance review (which only judges
+            // the semantic criteria). Rules load from the real project
+            // root — the isolated workspace deliberately has no .jin/.
+            const assertions = intentAssertions(proposal.intent);
+            const loaded = loadConstraints(this.root);
+            const enabledRules = loaded.file.rules.filter((rule) => rule.enabled);
+            if (loaded.error) {
+              checks.push({
+                name: "constraint: store",
+                status: "fail",
+                detail: loaded.error,
+              });
+            }
+            if (assertions.length > 0 || enabledRules.length > 0) {
+              const needsScan =
+                assertions.some((assertion) => assertion.kind === "grep") ||
+                enabledRules.some((rule) => rule.kind !== "command");
+              const scan = needsScan ? scanWorkspaceFiles(workspace) : undefined;
+              checks.push(
+                ...(await evaluateAssertions(workspace, assertions, {
+                  signal,
+                  scan,
+                  sandbox: sandboxOn,
+                })),
+                ...(await evaluateConstraints(workspace, enabledRules, {
+                  signal,
+                  scan,
+                  sandbox: sandboxOn,
+                })),
               );
-              this.emitState();
-              this.emitStream();
-            });
+            }
+            // Startup smoke check (opt-in, default off): briefly launch the
+            // start/dev script in the isolated workspace. It joins the
+            // deterministic stage, so a boot crash enters the repair loop
+            // like a failing test. No script = explicit skip.
+            if (settings.agent.smokeTest === "auto") {
+              checks.push(await runSmokeCheck(workspace, { signal, sandbox: sandboxOn }));
+            }
             latestProjectChecks = checks;
             return checks;
           },
           repair: async (failing, round) => {
+            metricRepairRounds = round;
             this.setAgentWait("repair", this.t("wait.repair", { current: round, total: 2 }), {
               current: round,
               total: 2,
@@ -4610,6 +4800,7 @@ Rules:
               mcpTools: this.mcp.agentTools(signal),
               images: this.lastUserImages,
               rtk: settings.agent.rtkCompression,
+              sandbox: settings.agent.sandbox === true,
               onActivity: (entry) => {
                 if (signal.aborted) return;
                 this.pushActivity(entry.tool, entry.detail, entry.isError);
@@ -4688,6 +4879,7 @@ Rules:
               onUsage: (usage) => this.recordUsage("implement", provider.model, usage),
             });
             latestAcceptanceDetail = check.detail;
+            metricAcceptance = check.status === "pass" ? "pass" : "fail";
             return check;
           },
           commit: async (edits) => {
@@ -4719,6 +4911,7 @@ Rules:
         },
       );
       const changedFinal = pipeline.staged;
+      metricRepairRounds = pipeline.repairRounds;
       latestChanged = changedFinal;
       // The pipeline committed the files. A Stop that arrived during/after
       // commit is not a clean cancel: bail to the catch block, which
@@ -4795,6 +4988,15 @@ Rules:
       );
       appendRecord(walPath(this.root), record);
       walRecorded = true;
+      // The attempt has landed and is recorded in the WAL: count it by its
+      // check outcome even if a Stop arrives during the final report.
+      recordImplementationMetric(
+        implementation.checks.some((check) => check.status === "fail") ||
+          verification.results.some((result) => result.status === "fail")
+          ? "fail"
+          : "pass",
+        projectChecks,
+      );
       this.localWrites.add(record.id);
       this.refreshFromWal();
       if (signal.aborted) throw abortError(this.t("error.implementationCancelled"));
@@ -4861,6 +5063,16 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       const cancelled = signal.aborted || (error instanceof Error && /cancel/i.test(error.message));
       const pipelineError = error instanceof ImplementationPipelineError ? error : null;
       const stage: ImplementationFailureStage = pipelineError?.stage ?? failureStage;
+      if (pipelineError) {
+        metricRepairRounds = pipelineError.repairRounds;
+        if (pipelineError.acceptanceCheck) {
+          metricAcceptance = pipelineError.acceptanceCheck.status === "pass" ? "pass" : "fail";
+        }
+      }
+      recordImplementationMetric(
+        cancelled ? "cancelled" : "fail",
+        pipelineError?.projectChecks ?? latestProjectChecks,
+      );
       const toolsUnsupported =
         !cancelled &&
         ((error instanceof ProviderError && error.code === "tools-unsupported") ||
@@ -4895,6 +5107,16 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
           retainedAt: nowIso(),
         };
         this.retainedImplementations.set(proposal.id, retainedNow);
+        if (stage === "acceptance") {
+          // A retained acceptance failure is correction-shaped evidence:
+          // distill a pending constraint proposal from it (best effort,
+          // non-blocking) so the same miss can become a deterministic
+          // check instead of a repeated model judgement.
+          this.autoProposeConstraint(
+            `Acceptance failed for "${proposal.intent.title}": ${retainedNow.acceptanceDetail ?? rawMessage}`,
+            "acceptance-failure",
+          );
+        }
       }
       const committedCount = latestChanged.length;
       const committedLine =
@@ -5024,6 +5246,10 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       }
       this.checkpoints.delete(targetVersion as string);
       if (this.lastCheckpointVersionId === targetVersion) this.lastCheckpointVersionId = null;
+      this.recordTaskMetric({
+        kind: "undo",
+        ...(targetVersion ? { versionId: targetVersion } : {}),
+      });
       this.addMessage(
         "system",
         "text",
@@ -5197,6 +5423,283 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
     return this.getState();
   }
 
+  /**
+   * Standing constraints: corrections distilled into deterministic rules.
+   * A draft is only a proposal in `.jin/constraints.json` until the user
+   * approves it; enabled rules run in the deterministic check stage of
+   * every implementation. Every change is audited as a WAL `constraint`
+   * record (fold-skipped, not a version).
+   */
+  private appendConstraintAudit(
+    action: ConstraintAudit["action"],
+    rule: ConstraintRule,
+    detail: string,
+    proposalId?: string,
+  ): void {
+    try {
+      const record = makeConstraintRecord(this.recordBase(ulid(), walHeads(this.records)), {
+        id: ulid(),
+        action,
+        ruleId: rule.id,
+        ...(proposalId ? { proposalId } : {}),
+        name: rule.name,
+        detail,
+        createdAt: nowIso(),
+      });
+      appendRecord(walPath(this.root), record);
+      this.localWrites.add(record.id);
+      this.refreshFromWal();
+    } catch (error) {
+      // The store mutation already landed; a failed audit must be visible,
+      // not silently swallowed, but it must not pretend the rule change
+      // did not happen either.
+      this.addMessage(
+        "assistant",
+        "error",
+        `Constraint ${action} was saved to .jin/constraints.json but could not be recorded in the WAL: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  /** Store a drafted rule as a pending proposal (deduped). Returns it, or null when already known. */
+  private storeConstraintProposal(
+    rule: ConstraintRule,
+    correctionText: string,
+    source: string,
+    fileDraft?: ConstraintFileDraft,
+  ): ConstraintProposal | null {
+    const invalid = validateRuleForProject(this.root, rule);
+    if (invalid) throw new Error(invalid);
+    let stored: ConstraintProposal | null = null;
+    mutateConstraints(this.root, (file) => {
+      if (constraintAlreadyKnown(file, rule)) return;
+      stored = {
+        id: ulid(),
+        rule: { ...rule, enabled: false },
+        correctionText: correctionText.trim().slice(0, 2_000),
+        source,
+        createdAt: nowIso(),
+        ...(fileDraft ? { fileDraft } : {}),
+      };
+      file.proposals.push(stored);
+    });
+    if (stored) {
+      this.appendConstraintAudit(
+        "proposed",
+        rule,
+        `${describeConstraintRule(rule)}${fileDraft ? ` (file draft: ${fileDraft.path}, written only on approval)` : ""} (from: ${correctionText.trim().slice(0, 300)})`,
+        (stored as ConstraintProposal).id,
+      );
+      this.addMessage(
+        "assistant",
+        "text",
+        fileDraft
+          ? this.t("session.invariantProposed", {
+              name: rule.name,
+              detail: describeConstraintRule(rule),
+              path: fileDraft.path,
+            })
+          : this.t("session.constraintProposed", {
+              name: rule.name,
+              detail: describeConstraintRule(rule),
+            }),
+      );
+    }
+    return stored;
+  }
+
+  /**
+   * Manual entry: distill a correction into a pending proposal using the
+   * configured provider model, falling back to the heuristic. Drafting
+   * failure is an explicit error — never an invented rule, and never an
+   * already-enabled one.
+   */
+  async proposeConstraint(correctionText: string, source = "manual"): Promise<AppState> {
+    const text = correctionText.trim();
+    if (!text) throw new Error(this.t("error.constraintTextRequired"));
+    const provider = this.deps.settings.providerConfig();
+    let rule: ConstraintRule;
+    try {
+      const draft = await draftConstraintRule({
+        root: this.root,
+        correctionText: text,
+        source,
+        provider: isProviderConfigured(provider) ? (provider as ProviderConfig) : null,
+        onUsage: (usage) => this.recordUsage("implement", provider.model, usage),
+      });
+      rule = draft.rule;
+    } catch (error) {
+      throw new Error(
+        this.t("error.constraintDraftFailed", {
+          message: error instanceof Error ? error.message : String(error),
+        }),
+      );
+    }
+    const stored = this.storeConstraintProposal(rule, text, source);
+    if (!stored) {
+      this.addMessage(
+        "assistant",
+        "text",
+        this.t("session.constraintAlreadyKnown", { name: rule.name }),
+      );
+    }
+    this.emitState();
+    return this.getState();
+  }
+
+  /**
+   * Draft a property-test template for an invariant description as a
+   * pending constraint proposal (command rule + file draft). Deterministic
+   * template generation — no model call — and nothing is written to the
+   * project until the user approves the proposal in the Constraints panel;
+   * approval writes the template and enables the rule that runs it.
+   */
+  async proposeInvariantTest(invariantText: string): Promise<AppState> {
+    const text = invariantText.trim();
+    if (!text) throw new Error(this.t("error.invariantTextRequired"));
+    const draft = draftInvariantTest(this.root, text);
+    const stored = this.storeConstraintProposal(draft.rule, text, "invariant", draft.fileDraft);
+    if (!stored) {
+      this.addMessage(
+        "assistant",
+        "text",
+        this.t("session.constraintAlreadyKnown", { name: draft.rule.name }),
+      );
+    }
+    this.emitState();
+    return this.getState();
+  }
+
+  /**
+   * Automatic distillation after a correction-like event (review feedback
+   * that produced a revised proposal, a retained acceptance failure).
+   * Heuristic first, synchronously, so the proposal is visible in the same
+   * state push; otherwise a best-effort model draft in the background.
+   * Failure is silent — no proposal, no claim of one — and never blocks or
+   * fails the main flow.
+   */
+  private autoProposeConstraint(correctionText: string, source: string): void {
+    try {
+      const heuristic = heuristicConstraintDraft(correctionText, source);
+      if (heuristic) {
+        if (this.storeConstraintProposal(heuristic, correctionText, source)) {
+          this.emitState();
+        }
+        return;
+      }
+      const provider = this.deps.settings.providerConfig();
+      if (!isProviderConfigured(provider)) return;
+      void draftConstraintRule({
+        root: this.root,
+        correctionText,
+        source,
+        provider: provider as ProviderConfig,
+        onUsage: (usage) => this.recordUsage("implement", provider.model, usage),
+      })
+        .then((draft) => {
+          if (this.closed) return;
+          if (this.storeConstraintProposal(draft.rule, correctionText, source)) {
+            this.emitState();
+          }
+        })
+        .catch(() => {
+          // Silent by design: the main flow already reported its outcome.
+        });
+    } catch {
+      // A corrupt constraints file etc. must not break revision/retention;
+      // the load error is already visible in the Constraints panel.
+    }
+  }
+
+  async approveConstraintProposal(id: string): Promise<AppState> {
+    // A proposal may carry a file draft (invariant property template). It
+    // lands only now, on approval — and never overwrites a differing
+    // existing file: that refusal keeps the proposal pending so the user
+    // can resolve the collision instead of losing the draft.
+    const pending = loadConstraints(this.root).file.proposals.find(
+      (proposal) => proposal.id === id,
+    );
+    if (pending?.fileDraft) {
+      const target = this.safeWritePath(pending.fileDraft.path, this.root);
+      if (existsSync(target.absolute)) {
+        const existing = readFileSync(target.absolute, "utf8");
+        if (existing !== pending.fileDraft.content) {
+          throw new Error(this.t("error.invariantFileExists", { path: pending.fileDraft.path }));
+        }
+      } else {
+        this.writeFileAtomic(target.absolute, pending.fileDraft.content);
+      }
+    }
+    let approved: ConstraintRule | null = null;
+    mutateConstraints(this.root, (file) => {
+      const index = file.proposals.findIndex((proposal) => proposal.id === id);
+      if (index < 0) throw new Error(this.t("error.constraintProposalUnknown"));
+      const [proposal] = file.proposals.splice(index, 1);
+      approved = { ...(proposal as ConstraintProposal).rule, enabled: true };
+      const invalid = validateRuleForProject(this.root, approved);
+      if (invalid) throw new Error(invalid);
+      file.rules.push(approved);
+    });
+    const rule = approved as unknown as ConstraintRule;
+    this.appendConstraintAudit("approved", rule, describeConstraintRule(rule), id);
+    this.addMessage(
+      "assistant",
+      "text",
+      this.t("session.constraintApproved", {
+        name: rule.name,
+        detail: describeConstraintRule(rule),
+      }),
+    );
+    this.emitState();
+    return this.getState();
+  }
+
+  async rejectConstraintProposal(id: string): Promise<AppState> {
+    let rejected: ConstraintRule | null = null;
+    mutateConstraints(this.root, (file) => {
+      const index = file.proposals.findIndex((proposal) => proposal.id === id);
+      if (index < 0) throw new Error(this.t("error.constraintProposalUnknown"));
+      const [proposal] = file.proposals.splice(index, 1);
+      rejected = (proposal as ConstraintProposal).rule;
+    });
+    const rule = rejected as unknown as ConstraintRule;
+    this.appendConstraintAudit("rejected", rule, describeConstraintRule(rule), id);
+    this.emitState();
+    return this.getState();
+  }
+
+  async toggleConstraint(id: string, enabled: boolean): Promise<AppState> {
+    let toggled: ConstraintRule | null = null;
+    mutateConstraints(this.root, (file) => {
+      const rule = file.rules.find((candidate) => candidate.id === id);
+      if (!rule) throw new Error(this.t("error.constraintUnknown"));
+      rule.enabled = enabled;
+      toggled = rule;
+    });
+    const rule = toggled as unknown as ConstraintRule;
+    this.appendConstraintAudit(
+      "toggled",
+      rule,
+      `${enabled ? "enabled" : "disabled"}: ${describeConstraintRule(rule)}`,
+    );
+    this.emitState();
+    return this.getState();
+  }
+
+  async deleteConstraint(id: string): Promise<AppState> {
+    let deleted: ConstraintRule | null = null;
+    mutateConstraints(this.root, (file) => {
+      const index = file.rules.findIndex((candidate) => candidate.id === id);
+      if (index < 0) throw new Error(this.t("error.constraintUnknown"));
+      const [rule] = file.rules.splice(index, 1);
+      deleted = rule as ConstraintRule;
+    });
+    const rule = deleted as unknown as ConstraintRule;
+    this.appendConstraintAudit("deleted", rule, describeConstraintRule(rule));
+    this.emitState();
+    return this.getState();
+  }
+
   /** Reconstruct a historical version from WAL ancestry without mutating the live fold. */
   replayVersion(versionId: string): VersionReplay {
     if (!this.snapshot.versions[versionId]) {
@@ -5326,7 +5829,11 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       lsp: this.lsp,
       tools: this.tools,
       wal,
-      metrics: computeProjectMetrics(this.snapshot, this.usage.totals()),
+      metrics: computeProjectMetrics(
+        this.snapshot,
+        this.usage.totals(),
+        this.taskMetrics ? this.taskMetrics.summary() : EMPTY_DELIVERY_METRICS,
+      ),
       context: this.contextUsage(),
       agent: {
         ...this.agentStatus,
@@ -5342,6 +5849,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       },
       fold: { conflicts: this.openConflicts(), warnings: this.warnings },
       chatTruncatedCount: this.chatTruncatedCount,
+      constraints: constraintState(this.root),
     };
   }
 

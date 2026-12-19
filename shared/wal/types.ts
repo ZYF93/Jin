@@ -7,6 +7,7 @@ import type {
   Intent,
   Touch,
 } from "../arch/types";
+import type { ConstraintAudit } from "../constraints";
 
 /**
  * WAL record types.
@@ -49,12 +50,26 @@ export interface ImplementationWalRecord extends WalRecordBase {
   payload: ImplementationRecord;
 }
 
+/**
+ * Audit record for a standing constraint rule change (proposed / approved /
+ * rejected / toggled / deleted). It is not a version: `versionId` is a fresh
+ * ULID minted for the record, the fold skips it, and the rule itself lives in
+ * `.jin/constraints.json`. The WAL entry exists so rule changes are part of
+ * the same content-addressed, mergeable history as everything else instead
+ * of an unrecorded side file edit.
+ */
+export interface ConstraintWalRecord extends WalRecordBase {
+  t: "constraint";
+  payload: ConstraintAudit;
+}
+
 export type WalRecord =
   | IntentWalRecord
   | OpWalRecord
   | TouchWalRecord
   | DecisionWalRecord
-  | ImplementationWalRecord;
+  | ImplementationWalRecord
+  | ConstraintWalRecord;
 
 export type WalRecordType = WalRecord["t"];
 
@@ -63,7 +78,8 @@ export type WalRecordDraft =
   | Omit<OpWalRecord, "hash">
   | Omit<TouchWalRecord, "hash">
   | Omit<DecisionWalRecord, "hash">
-  | Omit<ImplementationWalRecord, "hash">;
+  | Omit<ImplementationWalRecord, "hash">
+  | Omit<ConstraintWalRecord, "hash">;
 
 export interface WalParseError {
   line: number;

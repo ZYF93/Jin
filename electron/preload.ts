@@ -54,6 +54,18 @@ const bridge: JinBridge = {
     ipcRenderer.invoke(IPC_CHANNELS.replanStaleProposal, id, note) as Promise<AppState>,
   requestProposalChanges: (id: string, feedback: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.requestProposalChanges, id, feedback) as Promise<AppState>,
+  proposeConstraint: (correctionText: string, source?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.proposeConstraint, correctionText, source) as Promise<AppState>,
+  proposeInvariantTest: (invariantText: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.proposeInvariantTest, invariantText) as Promise<AppState>,
+  approveConstraintProposal: (id: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.approveConstraintProposal, id) as Promise<AppState>,
+  rejectConstraintProposal: (id: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.rejectConstraintProposal, id) as Promise<AppState>,
+  toggleConstraint: (id: string, enabled: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.toggleConstraint, id, enabled) as Promise<AppState>,
+  deleteConstraint: (id: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.deleteConstraint, id) as Promise<AppState>,
   retryImplementation: (versionId?: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.retryImplementation, versionId) as Promise<AppState>,
   reacceptImplementation: (versionId?: string) =>

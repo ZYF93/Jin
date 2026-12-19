@@ -515,7 +515,7 @@ function DeliveryMetrics() {
   const t = useT();
   const app = useJin((state) => state.app);
   if (!app) return null;
-  const { approval, drift, reuse, usage } = app.metrics;
+  const { approval, drift, reuse, usage, delivery } = app.metrics;
   return (
     <div className="inner-panel p-2.5">
       <div className="flex items-center gap-2">
@@ -577,6 +577,58 @@ function DeliveryMetrics() {
                   count: usage.calls,
                 })
               : t("intent.noProviderCalls")}
+          </div>
+        </div>
+        <div className="bg-[var(--panel)] px-2.5 py-2">
+          <div className="text-[11px] text-[var(--faint)]">{t("intent.firstPass")}</div>
+          <div className="font-mono-ui mt-0.5 text-[13px] font-semibold">
+            {formatRate(delivery.firstPassRate)}
+          </div>
+          <div className="mt-0.5 text-[11px] text-[var(--faint)]">
+            {delivery.tasks > 0
+              ? t("intent.firstPassDetail", {
+                  passed: delivery.passed,
+                  tasks: delivery.passed + delivery.failed,
+                  repair: delivery.averageRepairRounds ?? 0,
+                })
+              : t("intent.noDeliveryYet")}
+          </div>
+        </div>
+        <div className="bg-[var(--panel)] px-2.5 py-2">
+          <div className="text-[11px] text-[var(--faint)]">{t("intent.avgTokensPerTask")}</div>
+          <div className="font-mono-ui mt-0.5 text-[13px] font-semibold">
+            {delivery.averageTokensPerTask === null
+              ? formatRate(null)
+              : formatCount(delivery.averageTokensPerTask)}
+          </div>
+          <div className="mt-0.5 text-[11px] text-[var(--faint)]">
+            {t("intent.deliveryCounts", {
+              changes: delivery.requestChanges,
+              undos: delivery.undos,
+            })}
+          </div>
+        </div>
+        <div className="bg-[var(--panel)] px-2.5 py-2">
+          <div className="text-[11px] text-[var(--faint)]">{t("intent.scans")}</div>
+          <div className="font-mono-ui mt-0.5 text-[13px] font-semibold">
+            {formatCount(delivery.scans)}
+          </div>
+          <div className="mt-0.5 text-[11px] text-[var(--faint)]">
+            {t("intent.scansDetail", {
+              partial: delivery.scansPartial,
+              tokens:
+                delivery.averageScanTokens === null
+                  ? formatRate(null)
+                  : formatCount(delivery.averageScanTokens),
+            })}
+          </div>
+        </div>
+        <div className="bg-[var(--panel)] px-2.5 py-2">
+          <div className="text-[11px] text-[var(--faint)]">{t("intent.deliveryMetrics")}</div>
+          <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--faint)]">
+            {delivery.since
+              ? t("intent.deliverySince", { date: delivery.since.slice(0, 10) })
+              : t("intent.noDeliveryYet")}
           </div>
         </div>
       </div>

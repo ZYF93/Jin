@@ -47,3 +47,32 @@ describe("runProjectChecks cancellation", () => {
     }
   });
 });
+
+describe("runProjectChecks sandbox mode", () => {
+  it("strips secret env vars from check scripts when sandbox is on", async () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-verify-sandbox-"));
+    writeFileSync(
+      join(root, "package.json"),
+      JSON.stringify({
+        name: "fixture",
+        private: true,
+        scripts: {
+          test: `node -e "console.log(process.env.JIN_TEST_API_KEY ?? 'absent')"`,
+        },
+      }),
+      "utf8",
+    );
+    process.env.JIN_TEST_API_KEY = "sk-should-not-leak";
+    try {
+      const sandboxed = await runProjectChecks(root, undefined, undefined, { sandbox: true });
+      expect(sandboxed[0]?.status).toBe("pass");
+      expect(sandboxed[0]?.detail).toContain("absent");
+      expect(sandboxed[0]?.detail).not.toContain("sk-should-not-leak");
+      const plain = await runProjectChecks(root);
+      expect(plain[0]?.detail).toContain("sk-should-not-leak");
+    } finally {
+      delete process.env.JIN_TEST_API_KEY;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
