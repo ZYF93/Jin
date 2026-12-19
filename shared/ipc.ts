@@ -340,6 +340,8 @@ export interface ScanStatus {
    * (non-LLM) description, so the user can retry just those units.
    */
   semanticRetryPending: boolean;
+  /** True when the user explicitly proceeded with an incomplete architecture. */
+  architectureIncomplete?: boolean;
   /**
    * True once the initial architecture has been fully described by the model
    * and established. While false the project is still in its first scan and
@@ -554,6 +556,7 @@ export interface ChatMessage {
   /** An inline affordance rendered inside the bubble (e.g. a scan retry action). */
   action?:
     | "retry-scan"
+    | "use-partial-scan"
     | "retry-implementation"
     | "continue-implementation"
     | "reaccept-implementation";
@@ -759,6 +762,7 @@ export const IPC_CHANNELS = {
   refresh: "jin:refresh",
   scan: "jin:scan",
   retrySemantic: "jin:retry-semantic",
+  acceptPartialScan: "jin:accept-partial-scan",
   amendArchitecture: "jin:amend-architecture",
   mergeIntent: "jin:merge-intent",
   sendMessage: "jin:send-message",
@@ -828,6 +832,8 @@ export interface JinBridge {
   scan(): Promise<AppState>;
   /** Re-run the LLM description over units the last semantic pass could not refine. */
   retrySemantic(): Promise<AppState>;
+  /** Explicitly proceed with an incomplete architecture (still marked incomplete). */
+  acceptPartialScan(): Promise<AppState>;
   /** Draft an architecture and code repair for a version whose implementation drifted. */
   amendArchitecture(versionId: string): Promise<AppState>;
   /** Draft a merge intent for versions the fold skipped after a Git merge. */

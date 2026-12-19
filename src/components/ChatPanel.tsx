@@ -102,9 +102,11 @@ const ChatBubble = memo(function ChatBubble({
   const setComposerSeed = useJin((state) => state.setComposerSeed);
   const sendMessage = useJin((state) => state.sendMessage);
   const retrySemantic = useJin((state) => state.retrySemantic);
+  const acceptPartialScan = useJin((state) => state.acceptPartialScan);
   const retryImplementation = useJin((state) => state.retryImplementation);
   const reacceptImplementation = useJin((state) => state.reacceptImplementation);
   const scanPhase = useJin((state) => state.app?.scan.phase);
+  const firstScanComplete = useJin((state) => state.app?.scan.firstScanComplete);
   // Every retry affordance shares one gate: nothing retries while another
   // operation is busy, the agent is generating, or a scan is running.
   const retryDisabled = isRetryDisabled({ busy, phase: agentPhase, scanPhase });
@@ -304,6 +306,15 @@ const ChatBubble = memo(function ChatBubble({
             >
               {retryDisabled ? <Spinner size={12} /> : <RefreshCw size={12} />}
               {retryDisabled ? t("chat.firstScanRetrying") : t("chat.firstScanRetry")}
+            </button>
+          ) : null}
+          {message.action === "retry-scan" && !firstScanComplete ? (
+            <button
+              className="btn mt-2 h-8 w-full text-[11.5px]"
+              disabled={retryDisabled}
+              onClick={() => void acceptPartialScan()}
+            >
+              {t("chat.usePartialScan")}
             </button>
           ) : null}
           {message.action === "retry-implementation" && message.proposalId ? (

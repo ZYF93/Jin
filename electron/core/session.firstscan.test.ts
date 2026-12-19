@@ -57,6 +57,8 @@ function makeDesigner(
         warnings: ["design failed"],
         applied: false,
         complete: false,
+        pending: { l1Files: ["src/index.ts"], facetEntities: [] },
+        attempted: { l1Files: {}, facetEntities: {} },
         summary: "failed",
       } as unknown as ArchitectureDesignResult;
     }
@@ -190,5 +192,51 @@ describe("first scan via architecture design agent", () => {
     await expect(session.sendMessage("hello")).rejects.toThrow(/first scan/i);
     // Crucially: NO approval proposal is offered while the first scan is pending.
     expect(state.proposal ?? null).toBe(null);
+  });
+
+  it("explicit partial acceptance unlocks chat but stays marked incomplete", async () => {
+    const session = makeSession(makeDesigner(false));
+    await session.scan();
+    await session.acceptPartialScan();
+    const state = session.getState() as {
+      scan: {
+        firstScanComplete: boolean;
+        semanticRetryPending: boolean;
+        architectureIncomplete?: boolean;
+      };
+    };
+    // Unlocked for use, but never presented as a complete scan.
+    expect(state.scan.firstScanComplete).toBe(true);
+    expect(state.scan.architectureIncomplete).toBe(true);
+    expect(state.scan.semanticRetryPending).toBe(true);
+  });
+
+  it("retry entry survives restart via checkpoint pending (accepted partial)", async () => {
+    const session = makeSession(makeDesigner(false));
+    await session.scan();
+    await session.acceptPartialScan();
+
+    // Simulate an app restart / project switch-back: a fresh session has
+    // no in-memory pending set, but the checkpoint pending queue persists.
+    let designerCalls = 0;
+    const counting = makeDesigner(true);
+    const session2 = makeSession(async (input) => {
+      designerCalls += 1;
+      return counting(input);
+    });
+    const state2 = session2 as unknown as {
+      scanStatus: { firstScanComplete: boolean; semanticRetryPending: boolean };
+      pendingSemanticUnrefined: unknown;
+    };
+    state2.scanStatus.firstScanComplete = true;
+    expect(state2.pendingSemanticUnrefined ?? null).toBe(null);
+    await session2.retrySemantic();
+    // The retry revived from the checkpoint and actually ran the designer
+    // instead of no-oping with the pending work stranded.
+    expect(designerCalls).toBe(1);
+    expect(
+      (session2.getState() as { scan: { semanticRetryPending: boolean } }).scan
+        .semanticRetryPending,
+    ).toBe(false);
   });
 });

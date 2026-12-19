@@ -3,6 +3,8 @@ import type { LspFacts } from "../lsp/client";
 import type { CompletionOptions, ProviderConfig, ProviderTokenUsage } from "../agent/provider";
 import { cappedRetryAfterMs, completeJson } from "../agent/provider";
 import { sleepWithSignal } from "../agent/operation";
+import { readFileSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
 import type { ScanResult } from "./scanner";
 import { stableIds } from "../ids/stable";
 
@@ -19,19 +21,33 @@ import { stableIds } from "../ids/stable";
  * to several nodes and several files may form one node — the model decides.
  */
 
-const MAX_DESIGN_NODES = 400;
+/**
+ * Per-round parse guard only (one structured call cannot legitimately emit
+ * more nodes than its output-token budget allows). This is NOT a global
+ * architecture-size cap: total L0/L1/facet counts scale with the project and
+ * are bounded by the token budget + pending queue, never by discarding
+ * already-generated nodes.
+ */
+const MAX_NODES_PER_ROUND = 1000;
 const MAX_RESPONSIBILITY = 280;
 const MAX_DOMAIN = 48;
 const MAX_SYMBOLS_PER_FILE = 24;
-const MAX_CONTEXT_FILES = 200;
 const MAX_MEMBERS_PER_FILE = 12;
 /** Max files bundled into a single L1 authoring call (keeps prompts bounded). */
 const L1_BATCH_FILES = 40;
 /** Max L1 entities bundled into a single facets authoring call. */
 const FACET_BATCH_ENTITIES = 12;
-/** Cap on how many batched L1 / facet rounds to run (keeps cost bounded). */
-const MAX_L1_ROUNDS = 24;
-const MAX_FACET_ROUNDS = 40;
+/**
+ * There is deliberately no fixed round cap: round count scales with project
+ * size (files / batch size). Cost is bounded by the token budget instead —
+ * when it runs out, remaining batches go to the pending queue for resume
+ * rather than being silently truncated.
+ */
+/** Default total token budget for one design pass (prompt + completion). */
+export const DEFAULT_SCAN_TOKEN_BUDGET = 200_000;
+/** Read-only snippet supplementation: sparse-fact files per batch / bytes each. */
+const MAX_SNIPPET_FILES_PER_BATCH = 8;
+const MAX_SNIPPET_BYTES = 2_000;
 /** A round is retried this many times before its layer is left partial. */
 const ROUND_ATTEMPTS = 3;
 
@@ -50,7 +66,26 @@ export interface ArchitectureDesignInput {
    * are skipped, so a rescan resumes rather than starting over from L0.
    */
   existingNodes?: ArchNodeDraft[];
+  /**
+   * Batches a model round already answered in an earlier pass, keyed by file
+   * path / entity name with a content signature. Matching entries are never
+   * re-offered to the model, even when the earlier answer claimed no entity
+   * for that file — a successful batch is done, not pending forever.
+   */
+  attempted?: ArchDesignAttempted;
   signal: AbortSignal;
+  /**
+   * Total token budget (prompt + completion) for this pass. When exhausted
+   * the pass stops, keeps everything designed so far, and reports the
+   * remaining work as pending — it never masquerades as complete.
+   */
+  tokenBudget?: number;
+  /**
+   * Read-only snippet reader for files whose structural/LSP facts are too
+   * sparse to describe. Must stay inside the project root; defaults to a
+   * bounded fs read. Scan/design stages never get write or CLI tools.
+   */
+  readSnippet?: (relativePath: string) => string | null;
   onUsage?: (usage: ProviderTokenUsage) => void;
   onProgress?: (progress: ArchDesignProgress) => void;
   /** Provider Retry-After wait (capped) so the UI can announce it. */
@@ -68,6 +103,8 @@ export interface ArchitectureDesignInput {
     designed: ArchNodeDraft[];
     summary: string;
     complete: boolean;
+    pending: ArchDesignPending;
+    attempted: ArchDesignAttempted;
   }) => void | Promise<void>;
   /** Override the completion primitive (tests). Defaults to completeJson. */
   complete?: (
@@ -78,6 +115,7 @@ export interface ArchitectureDesignInput {
       maxTokens?: number;
       signal?: AbortSignal;
       onUsage?: (u: ProviderTokenUsage) => void;
+      onJsonRepair?: () => void;
     },
   ) => Promise<Record<string, unknown>>;
 }
@@ -88,6 +126,46 @@ export interface ArchDesignProgress {
   current: number;
   total: number;
   detail?: string;
+  tokensUsed?: number;
+  tokenBudget?: number;
+}
+
+/** Work left for a later resume pass (budget exhausted or rounds failed). */
+export interface ArchDesignPending {
+  /** Files whose L1 description is still missing. */
+  l1Files: string[];
+  /** L1 entity names whose facets are still missing. */
+  facetEntities: string[];
+}
+
+/** Answered batches, keyed by file/entity with a content signature. */
+export interface ArchDesignAttempted {
+  l1Files: Record<string, string>;
+  facetEntities: Record<string, string>;
+}
+
+export interface ArchDesignEstimate {
+  files: number;
+  l1Rounds: number;
+  facetRounds: number;
+  estimatedTokens: number;
+}
+
+/**
+ * Rough pre-scan cost estimate so the user hears the scale before tokens
+ * burn: L0 once, L1 in file batches, facets in entity batches (entities
+ * approximated as files/2). Per-round prompt+output is estimated from batch
+ * size; the hard stop is the token budget, this is only the heads-up.
+ */
+export function estimateArchitectureDesign(scan: ScanResult): ArchDesignEstimate {
+  const files = scan.files.length;
+  const l1Rounds = Math.max(1, Math.ceil(files / L1_BATCH_FILES));
+  const facetRounds = Math.ceil(files / 2 / FACET_BATCH_ENTITIES);
+  const estimatedTokens =
+    8_000 +
+    l1Rounds * (L1_BATCH_FILES * 160 + 4_000) +
+    facetRounds * (FACET_BATCH_ENTITIES * 220 + 3_000);
+  return { files, l1Rounds, facetRounds, estimatedTokens };
 }
 
 export interface ArchitectureDesignResult {
@@ -106,8 +184,16 @@ export interface ArchitectureDesignResult {
   complete: boolean;
   /** Labels of rounds that failed after retries (empty when complete). */
   failedRounds: string[];
-  /** True when a cap (rounds/files/entities) cut work that remains. */
+  /** True when work remains pending (budget exhausted or rounds failed). */
   truncated: boolean;
+  /** Remaining work for resume; empty only when truly complete. */
+  pending: ArchDesignPending;
+  /** Answered batches (input merged with this pass) for checkpointing. */
+  attempted: ArchDesignAttempted;
+  /** True when the token budget stopped the pass. */
+  budgetExhausted: boolean;
+  tokensUsed: number;
+  tokenBudget: number;
   summary: string;
 }
 
@@ -242,7 +328,7 @@ function parseDesignNodes(
             : {}),
         },
       });
-      if (nodes.length >= MAX_DESIGN_NODES) break;
+      if (nodes.length >= MAX_NODES_PER_ROUND) break;
     }
     return nodes;
   }
@@ -297,7 +383,7 @@ function parseDesignNodes(
             : {}),
         },
       });
-      if (nodes.length >= MAX_DESIGN_NODES) break;
+      if (nodes.length >= MAX_NODES_PER_ROUND) break;
     }
     return nodes;
   }
@@ -345,7 +431,7 @@ function parseDesignNodes(
         parent,
       },
     });
-    if (nodes.length >= MAX_DESIGN_NODES) break;
+    if (nodes.length >= MAX_NODES_PER_ROUND) break;
   }
   return nodes;
 }
@@ -608,13 +694,18 @@ function indexLspSymbols(lspFacts: LspFacts | undefined): Map<string, string[]> 
   return symbolsByPath;
 }
 
-function buildLayoutContext(scan: ScanResult, lspFacts: LspFacts | undefined): string {
+function buildLayoutContext(
+  scan: ScanResult,
+  lspFacts: LspFacts | undefined,
+  onlyPaths?: ReadonlySet<string>,
+): string {
   const symbolsByPath = indexLspSymbols(lspFacts);
   const byDir = new Map<
     string,
     { files: string[]; exports: Set<string>; imports: Set<string>; lsp: Set<string> }
   >();
   for (const file of scan.files) {
+    if (onlyPaths && !onlyPaths.has(file.path)) continue;
     const dir = file.path.slice(0, file.path.lastIndexOf("/")) || ".";
     const base = file.path.split("/").filter(Boolean).pop() ?? file.path;
     const entry = byDir.get(dir) ?? {
@@ -663,21 +754,49 @@ function formatFileFacts(files: ScanResult["files"], symbolsByPath: Map<string, 
     .join("\n");
 }
 
-function buildFilesContext(scan: ScanResult, lspFacts: LspFacts | undefined): string {
-  const symbolsByPath = indexLspSymbols(lspFacts);
-  return formatFileFacts(scan.files.slice(0, MAX_CONTEXT_FILES), symbolsByPath);
-}
-
 export async function runArchitectureDesignAgent(
   input: ArchitectureDesignInput,
 ): Promise<ArchitectureDesignResult> {
   const warnings: string[] = [];
   const failedRounds: string[] = [];
-  let truncated = false;
-  const markTruncated = (what: string): void => {
-    truncated = true;
-    warnings.push(`${what} was truncated by a design cap; the remainder needs another pass.`);
+  const pending: ArchDesignPending = { l1Files: [], facetEntities: [] };
+  const attempted: ArchDesignAttempted = {
+    l1Files: { ...input.attempted?.l1Files },
+    facetEntities: { ...input.attempted?.facetEntities },
   };
+  // Content signature from the scan manifest: an attempted record only
+  // suppresses re-authoring while the file is unchanged.
+  const fileSignature = (path: string): string => {
+    const entry = input.scan.manifest?.[path];
+    return entry ? `${entry.mtimeMs}:${entry.size}` : "";
+  };
+  const l1Attempted = (path: string): boolean =>
+    attempted.l1Files[path] !== undefined && attempted.l1Files[path] === fileSignature(path);
+  const facetSignature = (files: string[]): string =>
+    files.map((file) => `${file}@${fileSignature(file)}`).join("|");
+  const tokenBudget = input.tokenBudget ?? DEFAULT_SCAN_TOKEN_BUDGET;
+  let tokensUsed = 0;
+  let budgetExhausted = false;
+  const trackUsage = (usage: ProviderTokenUsage): void => {
+    tokensUsed += usage.promptTokens + usage.completionTokens;
+    input.onUsage?.(usage);
+  };
+  const emitProgress = (progress: ArchDesignProgress): void =>
+    input.onProgress?.({ ...progress, tokensUsed, tokenBudget });
+  // Read-only snippet supplementation (scan/design never writes or execs):
+  // bounded head-of-file reads, project-root contained, for sparse facts.
+  const readSnippet =
+    input.readSnippet ??
+    ((relativePath: string): string | null => {
+      try {
+        const root = resolve(input.root);
+        const target = resolve(join(root, relativePath));
+        if (target !== root && !target.startsWith(root + sep)) return null;
+        return readFileSync(target, "utf8").slice(0, MAX_SNIPPET_BYTES);
+      } catch {
+        return null;
+      }
+    });
   const fileSet = new Set(input.scan.files.map((file) => file.path));
   const dirSet = new Set<string>();
   for (const file of input.scan.files) {
@@ -701,7 +820,8 @@ export async function runArchitectureDesignAgent(
         signal: options?.signal ?? input.signal,
         json: true,
         phase: "scan",
-        onUsage: options?.onUsage ?? input.onUsage,
+        onUsage: options?.onUsage ?? trackUsage,
+        onJsonRepair: options?.onJsonRepair,
         onRetryWait: input.onRetryWait,
       }));
 
@@ -722,30 +842,46 @@ export async function runArchitectureDesignAgent(
     label: string,
     system: string,
     user: string,
+    options: { recordFailure?: boolean } = {},
   ): Promise<Record<string, unknown> | null> => {
-    for (let attempt = 0; attempt < ROUND_ATTEMPTS; attempt += 1) {
+    let lastError = "";
+    // Attempts are a budget of model calls: a JSON-repair call inside
+    // completeJson consumes one too, so 3 attempts can never become 6 calls.
+    let callsUsed = 0;
+    while (callsUsed < ROUND_ATTEMPTS) {
       if (input.signal.aborted) return null;
+      if (tokensUsed >= tokenBudget) {
+        budgetExhausted = true;
+        return null;
+      }
+      callsUsed += 1;
+      const attemptUser =
+        callsUsed > 1 && lastError
+          ? `${user}\n\nPrevious attempt failed: ${lastError.slice(0, 500)}\nDo not repeat that failure. Return exactly one strict JSON object matching the schema, using only paths/names present in the input.`
+          : user;
       try {
-        return await complete(system, user, { signal: input.signal, onUsage: input.onUsage });
+        return await complete(system, attemptUser, {
+          signal: input.signal,
+          onUsage: trackUsage,
+          onJsonRepair: () => {
+            callsUsed += 1;
+          },
+        });
       } catch (error) {
         if (input.signal.aborted) return null;
-        if (attempt === ROUND_ATTEMPTS - 1) {
-          failedRounds.push(label);
-          warnings.push(
-            `${label} round failed after ${attempt + 1} attempt(s): ${error instanceof Error ? error.message : String(error)}`,
-          );
+        lastError = error instanceof Error ? error.message : String(error);
+        if (callsUsed >= ROUND_ATTEMPTS) {
+          if (options.recordFailure !== false) {
+            failedRounds.push(label);
+            warnings.push(`${label} round failed after ${callsUsed} model call(s): ${lastError}`);
+          }
           return null;
         }
-        // Back off before the next attempt. Honor the provider's retry hint on
-        // 429 / circuit-open errors so a burst of per-module calls does not
-        // keep hammering a rate-limited endpoint and trip the circuit. The
-        // wait is capped and cancellable: Stop must wake it immediately
-        // instead of after the full backoff.
         const providerError = error as { retryAfterSeconds?: number };
         const waitMs =
           typeof providerError.retryAfterSeconds === "number"
             ? cappedRetryAfterMs(providerError.retryAfterSeconds)
-            : (2 + attempt * 2) * 1000;
+            : (2 + callsUsed * 2) * 1000;
         if (typeof providerError.retryAfterSeconds === "number" && waitMs > 0) {
           input.onRetryWait?.({
             waitMs,
@@ -809,17 +945,42 @@ export async function runArchitectureDesignAgent(
     );
 
   // Round 1 — L0 logical modules/layers/domains (each may span one or more directories).
-  input.onProgress?.({ stage: "l0", current: 0, total: 1 });
+  // Resume: a committed L0 layer is never re-authored wholesale. When it
+  // covers every file the round is skipped entirely; when only some
+  // directories are uncovered (new code, or a partial earlier answer) the
+  // round sees ONLY the uncovered layout plus the existing module names.
+  const l0UncoveredFiles = input.scan.files.filter(
+    (file) =>
+      ![...committedL0PathsEarly].some(
+        (prefix) => file.path === prefix || file.path.startsWith(`${prefix}/`),
+      ),
+  );
+  const l0Resume = existingL0.length > 0 && l0UncoveredFiles.length > 0;
+  emitProgress({ stage: "l0", current: 0, total: 1 });
   const l0Raw = l0CoversAllFiles
     ? null
     : await runRound(
         "L0",
         systemPrompt(
-          `You design the L0 module layer of a project's architecture. Using the directory layout, exports, imports, and LSP symbols, group the code into logical L0 modules, layers, or domains. A logical L0 module or layer does NOT need to be a single directory — it may span multiple related directories (list all of them in "paths"). Output strict JSON: {"modules":[{"name":"billing","kind":"module|layer|domain","paths":["src/billing","electron/billing"],"responsibility":"one concrete sentence on what this module or layer does for the system","domain":"optional"}]}. Every path in "paths" must be a real directory from the layout. Do not restate the name.`,
+          `You design the L0 module layer of a project's architecture. Using the directory layout, exports, imports, and LSP symbols, group the code into logical L0 modules, layers, or domains. A logical L0 module or layer does NOT need to be a single directory — it may span multiple related directories (list all of them in "paths"). Output strict JSON: {"modules":[{"name":"billing","kind":"module|layer|domain","paths":["src/billing","electron/billing"],"responsibility":"one concrete sentence on what this module or layer does for the system","domain":"optional"}]}. Every path in "paths" must be a real directory from the layout. Do not restate the name.${
+            l0Resume
+              ? ` Existing modules already cover the rest of the project: ${existingL0.map((node) => node.name).join(", ")}. The layout below contains ONLY directories no existing module covers — author modules for those only, do not repeat existing modules.`
+              : ""
+          }`,
         ),
-        JSON.stringify({ layout: buildLayoutContext(input.scan, input.lspFacts) }, null, 2),
+        JSON.stringify(
+          {
+            layout: buildLayoutContext(
+              input.scan,
+              input.lspFacts,
+              l0Resume ? new Set(l0UncoveredFiles.map((file) => file.path)) : undefined,
+            ),
+          },
+          null,
+          2,
+        ),
       );
-  input.onProgress?.({ stage: "l0", current: 1, total: 1 });
+  emitProgress({ stage: "l0", current: 1, total: 1 });
   let l0Nodes = parseDesignNodes(asArray(l0Raw?.modules), "L0", fileSet, dirSet, structuralByPath);
   if (
     !l0CoversAllFiles &&
@@ -877,14 +1038,26 @@ export async function runArchitectureDesignAgent(
       designed: repaired,
       summary: `Architecture designed: ${repaired.length} nodes (${l0Count} L0, ${l1Count} L1, ${facetCount} facets).`,
       complete,
+      pending: {
+        l1Files: [...new Set(pending.l1Files)],
+        facetEntities: [...new Set(pending.facetEntities)],
+      },
+      attempted: {
+        l1Files: { ...attempted.l1Files },
+        facetEntities: { ...attempted.facetEntities },
+      },
     });
   };
-  // Commit the L0 layer as soon as it is done, even before L1/facets.
-  await commitProgress(l0Nodes, false);
+  // Commit as soon as L0 is done, even before L1/facets — including any
+  // resumed L1/facet nodes, so this checkpoint never wipes earlier progress.
+  await commitProgress([...l0Nodes, ...l1Nodes, ...facetNodes], false);
 
-  // Round 2 — L1 entities, batched across L0 modules using real LSP + file facts.
-  // Small/medium projects complete in a single call; large repos batch by ~40 files.
-  input.onProgress?.({ stage: "l1", current: 0, total: 0 });
+  // Round 2 — L1 entities, batched BY FILES (≤40 per call) across L0
+  // modules using real LSP + file facts. A module larger than one batch is
+  // split into several batches — never truncated. Round count scales with
+  // project size; the token budget is the only stop, and whatever it leaves
+  // behind lands in the pending queue for resume.
+  emitProgress({ stage: "l1", current: 0, total: 0 });
   const symbolsByPath = indexLspSymbols(input.lspFacts);
   const filesForModule = (module: ArchNodeDraft): string[] => {
     const prefixes = modulePaths(module);
@@ -897,7 +1070,7 @@ export async function runArchitectureDesignAgent(
   const ingestL1 = (
     raw: Record<string, unknown> | null,
     fallbackModule: ArchNodeDraft | null,
-  ): void => {
+  ): number => {
     const parsed = parseDesignNodes(
       asArray(raw?.entities),
       "L1",
@@ -905,144 +1078,159 @@ export async function runArchitectureDesignAgent(
       dirSet,
       structuralByPath,
     );
+    let added = 0;
     for (const node of parsed) {
-      // Re-running a half-finished module must not duplicate committed L1.
       if (l1Names.has(node.name)) continue;
       if (!node.metadata.module && fallbackModule) node.metadata.module = fallbackModule.name;
       l1Nodes.push(node);
       l1Names.add(node.name);
+      added += 1;
     }
+    return added;
   };
   const uncoveredFilesForModule = (module: ArchNodeDraft): string[] =>
-    filesForModule(module).filter((path) => !committedL1Files.has(path));
-  const pendingModules = l0Nodes.filter((module) => uncoveredFilesForModule(module).length > 0);
-  const l1Batches: ArchNodeDraft[][] = [];
-  let currentBatch: ArchNodeDraft[] = [];
-  let currentFileCount = 0;
-  let batchedModules = 0;
-  for (const module of pendingModules) {
-    const count = uncoveredFilesForModule(module).length;
-    if (currentBatch.length > 0 && currentFileCount + count > L1_BATCH_FILES) {
-      l1Batches.push(currentBatch);
-      currentBatch = [];
-      currentFileCount = 0;
+    filesForModule(module).filter((path) => !committedL1Files.has(path) && !l1Attempted(path));
+
+  interface L1Batch {
+    modules: ArchNodeDraft[];
+    files: string[];
+    label: string;
+  }
+  const l1Batches: L1Batch[] = [];
+  for (const module of l0Nodes) {
+    const uncovered = uncoveredFilesForModule(module);
+    for (let i = 0; i < uncovered.length; i += L1_BATCH_FILES) {
+      l1Batches.push({
+        modules: [module],
+        files: uncovered.slice(i, i + L1_BATCH_FILES),
+        label: module.name,
+      });
     }
-    if (l1Batches.length >= MAX_L1_ROUNDS) break;
-    currentBatch.push(module);
-    currentFileCount += count;
-    batchedModules += 1;
   }
-  if (currentBatch.length > 0 && l1Batches.length < MAX_L1_ROUNDS) {
-    l1Batches.push(currentBatch);
-  }
-  if (batchedModules < pendingModules.length) {
-    markTruncated(
-      `L1 design (${pendingModules.length - batchedModules} module(s) beyond the ${MAX_L1_ROUNDS}-round cap)`,
-    );
-  }
-  input.onProgress?.({ stage: "l1", current: 0, total: l1Batches.length });
-  for (const [batchIndex, batch] of l1Batches.entries()) {
-    if (input.signal.aborted) break;
-    input.onProgress?.({
-      stage: "l1",
-      current: batchIndex,
-      total: l1Batches.length,
-      detail: batch.map((module) => module.name).join(", "),
+  // Ungrouped files: real files not under any authored L0, chunked the same way.
+  const coveredPrefixes = new Set<string>();
+  for (const module of l0Nodes)
+    for (const prefix of modulePaths(module)) coveredPrefixes.add(prefix);
+  const ungroupedFiles = input.scan.files
+    .filter(
+      (file) =>
+        !committedL1Files.has(file.path) &&
+        !l1Attempted(file.path) &&
+        ![...coveredPrefixes].some(
+          (prefix) => file.path === prefix || file.path.startsWith(`${prefix}/`),
+        ),
+    )
+    .map((file) => file.path);
+  for (let i = 0; i < ungroupedFiles.length; i += L1_BATCH_FILES) {
+    l1Batches.push({
+      modules: [],
+      files: ungroupedFiles.slice(i, i + L1_BATCH_FILES),
+      label: "ungrouped",
     });
-    const batchFilePaths = new Set<string>();
-    for (const module of batch) {
-      for (const path of uncoveredFilesForModule(module)) batchFilePaths.add(path);
+  }
+  // Merge consecutive small batches (distinct modules) up to the file cap so
+  // small projects still finish L1 in one call.
+  const mergedBatches: L1Batch[] = [];
+  for (const batch of l1Batches) {
+    const last = mergedBatches[mergedBatches.length - 1];
+    if (
+      last &&
+      last.files.length + batch.files.length <= L1_BATCH_FILES &&
+      batch.modules.every((m) => !last.modules.includes(m))
+    ) {
+      last.modules.push(...batch.modules);
+      last.files.push(...batch.files);
+      last.label = [...new Set([...last.label.split(","), batch.label])].join(",");
+    } else {
+      mergedBatches.push({ ...batch, modules: [...batch.modules], files: [...batch.files] });
     }
-    if (batchFilePaths.size > L1_BATCH_FILES) {
-      markTruncated(
-        `L1 batch ${batch.map((module) => module.name).join(",")} (${batchFilePaths.size - L1_BATCH_FILES} file(s) beyond the batch cap)`,
-      );
+  }
+
+  const l1Prompt = systemPrompt(
+    `You design the L1 entity layer for the provided L0 modules. Using the files, exports, imports, LSP symbols, and any read-only file snippets, identify the semantic L1 units (classes, services, components, hooks, repositories, routes, stores, types, tables) under each L0 module. Each entity is one logical unit (which may map to one or multiple files), NOT a raw 1:1 file mirror. For each, choose its kind (component/hook/entity/service/repository/route/store/type/module/function/table/schema/config), write one concrete sentence on what it does, list its real file(s), and set "module" to the owning L0 module's "name". Output strict JSON: {"entities":[{"name":"…","kind":"service","responsibility":"…","module":"…","files":["…"]}]}. Use only file paths present in the input.`,
+  );
+  const runL1Batch = async (batch: L1Batch): Promise<void> => {
+    const fileSetBatch = new Set(batch.files);
+    const batchFiles = input.scan.files.filter((file) => fileSetBatch.has(file.path));
+    // Read-only supplementation: files with no exports/members/LSP facts get
+    // a bounded head snippet so the model is not guessing from a filename.
+    const snippets: Record<string, string> = {};
+    for (const file of batchFiles) {
+      if (Object.keys(snippets).length >= MAX_SNIPPET_FILES_PER_BATCH) break;
+      const sparse =
+        file.exports.length === 0 &&
+        file.members.length === 0 &&
+        (symbolsByPath.get(file.path) ?? []).length === 0;
+      if (!sparse) continue;
+      const snippet = readSnippet(file.path);
+      if (snippet) snippets[file.path] = snippet;
     }
-    const batchFiles = input.scan.files
-      .filter((file) => batchFilePaths.has(file.path))
-      .slice(0, L1_BATCH_FILES);
-    const moduleSpecs = batch.map((module) => ({
-      name: module.name,
-      kind: module.kind,
-      paths: modulePaths(module),
-      responsibility: module.responsibility,
-    }));
-    const l1Prompt = systemPrompt(
-      `You design the L1 entity layer for the provided L0 modules. Using the files, exports, imports, and LSP symbols, identify the semantic L1 units (classes, services, components, hooks, repositories, routes, stores, types, tables) under each L0 module. Each entity is one logical unit (which may map to one or multiple files), NOT a raw 1:1 file mirror. For each, choose its kind (component/hook/entity/service/repository/route/store/type/module/function/table/schema/config), write one concrete sentence on what it does, list its real file(s), and set "module" to the owning L0 module's "name". Output strict JSON: {"entities":[{"name":"…","kind":"service","responsibility":"…","module":"…","files":["…"]}]}. Use only file paths present in the input.`,
-    );
     const raw = await runRound(
-      `L1/${batch.map((m) => m.name).join(",")}`,
+      `L1/${batch.label}`,
       l1Prompt,
       JSON.stringify(
         {
-          modules: moduleSpecs,
+          modules: batch.modules.map((module) => ({
+            name: module.name,
+            kind: module.kind,
+            paths: modulePaths(module),
+            responsibility: module.responsibility,
+          })),
           files: formatFileFacts(batchFiles, symbolsByPath),
+          ...(Object.keys(snippets).length ? { snippets } : {}),
         },
         null,
         2,
       ),
+      { recordFailure: batch.files.length <= 10 },
     );
-    ingestL1(raw, batch.length === 1 ? batch[0] : null);
-    input.onProgress?.({
+    if (raw) {
+      ingestL1(raw, batch.modules.length === 1 ? batch.modules[0] : null);
+      // The batch was answered: every file in it is done, even ones the
+      // model claimed no entity for. Recorded so no later pass re-offers them.
+      for (const path of batch.files) attempted.l1Files[path] = fileSignature(path);
+      return;
+    }
+    if (input.signal.aborted || budgetExhausted) {
+      pending.l1Files.push(...batch.files);
+      return;
+    }
+    // Failure: split the batch and retry smaller (with failure context in
+    // each sub-round) instead of re-sending the identical prompt.
+    if (batch.files.length > 10) {
+      const mid = Math.ceil(batch.files.length / 2);
+      await runL1Batch({ ...batch, files: batch.files.slice(0, mid) });
+      await runL1Batch({ ...batch, files: batch.files.slice(mid) });
+      return;
+    }
+    pending.l1Files.push(...batch.files);
+  };
+  emitProgress({ stage: "l1", current: 0, total: mergedBatches.length });
+  for (const [batchIndex, batch] of mergedBatches.entries()) {
+    if (input.signal.aborted || budgetExhausted) {
+      pending.l1Files.push(...batch.files);
+      continue;
+    }
+    emitProgress({
+      stage: "l1",
+      current: batchIndex,
+      total: mergedBatches.length,
+      detail: batch.label,
+    });
+    await runL1Batch(batch);
+    emitProgress({
       stage: "l1",
       current: batchIndex + 1,
-      total: l1Batches.length,
-      detail: batch.map((module) => module.name).join(", "),
+      total: mergedBatches.length,
+      detail: batch.label,
     });
     await commitProgress([...l0Nodes, ...l1Nodes, ...facetNodes], false);
   }
-  // Ungrouped files: real files not under any authored L0.
-  const covered = new Set<string>();
-  for (const module of l0Nodes) {
-    for (const p of modulePaths(module)) covered.add(p);
-  }
-  const ungroupedFiles = input.scan.files.filter(
-    (file) =>
-      !committedL1Files.has(file.path) &&
-      ![...covered].some((prefix) => file.path === prefix || file.path.startsWith(`${prefix}/`)),
-  );
-  if (ungroupedFiles.length > L1_BATCH_FILES) {
-    markTruncated(
-      `L1 ungrouped design (${ungroupedFiles.length - L1_BATCH_FILES} file(s) beyond the batch cap)`,
-    );
-  }
-  if (
-    !input.signal.aborted &&
-    ungroupedFiles.length > 0 &&
-    l1Nodes.length < MAX_DESIGN_NODES - 12
-  ) {
-    const ungroupedPresent = new Set(
-      ungroupedFiles.map((file) => file.path).slice(0, L1_BATCH_FILES),
-    );
-    const ungroupedContext = buildFilesContext(input.scan, input.lspFacts)
-      .split("\n")
-      .filter((line) => {
-        const idx = line.indexOf(" [");
-        const path = idx > 0 ? line.slice(0, idx) : "";
-        return ungroupedPresent.has(path);
-      })
-      .join("\n");
-    const raw = await runRound(
-      "L1/ungrouped",
-      systemPrompt(
-        `You design the L1 entity layer for top-level files not under a named L0 module. Each entity is one logical unit (not a raw file mirror). Output strict JSON: {"entities":[{"name":"…","kind":"service","responsibility":"…","files":["…"]}]}. Use only file paths present in the input.`,
-      ),
-      JSON.stringify(
-        {
-          module: ".",
-          moduleName: "ungrouped",
-          files: ungroupedContext,
-        },
-        null,
-        2,
-      ),
-    );
-    ingestL1(raw, null);
-    await commitProgress([...l0Nodes, ...l1Nodes, ...facetNodes], false);
-  }
 
-  // Round 3 — facets, batched across L1 entities using LSP symbols & AST members.
-  input.onProgress?.({ stage: "facets", current: 0, total: 0 });
+  // Round 3 — facets, batched across L1 entities using LSP symbols & AST
+  // members. No entity/node cap discards generated facets: batches the
+  // budget cannot reach stay pending by entity name for resume.
+  emitProgress({ stage: "facets", current: 0, total: 0 });
   interface FacetEntitySpec {
     name: string;
     kind: string;
@@ -1050,7 +1238,6 @@ export async function runArchitectureDesignAgent(
     members: string;
   }
   const facetSpecs: FacetEntitySpec[] = [];
-  // Entities that already have committed facets are not re-authored.
   const entitiesWithFacets = new Set(
     existingFacet
       .map((node) =>
@@ -1060,6 +1247,14 @@ export async function runArchitectureDesignAgent(
   );
   for (const entity of l1Nodes) {
     if (entitiesWithFacets.has(entity.name.toLowerCase())) continue;
+    const attemptedSig = attempted.facetEntities[entity.name];
+    const entityFiles = [
+      ...new Set([
+        ...(Array.isArray(entity.metadata.files) ? (entity.metadata.files as string[]) : []),
+        ...(entity.file ? [entity.file] : []),
+      ]),
+    ];
+    if (attemptedSig !== undefined && attemptedSig === facetSignature(entityFiles)) continue;
     const metaFiles = Array.isArray(entity.metadata.files)
       ? (entity.metadata.files as string[])
       : [];
@@ -1079,74 +1274,87 @@ export async function runArchitectureDesignAgent(
     if (!members) continue;
     facetSpecs.push({ name: entity.name, kind: entity.kind, files, members });
   }
-  const facetBatchTotal = Math.ceil(facetSpecs.length / FACET_BATCH_ENTITIES);
-  if (facetBatchTotal > MAX_FACET_ROUNDS) {
-    markTruncated(
-      `facet design (${facetBatchTotal - MAX_FACET_ROUNDS} batch(es) beyond the ${MAX_FACET_ROUNDS}-round cap)`,
-    );
-  }
-  const facetJobs: Array<() => Promise<Record<string, unknown> | null>> = [];
-  let facetBatchesDone = 0;
-  input.onProgress?.({
-    stage: "facets",
-    current: 0,
-    total: Math.min(facetBatchTotal, MAX_FACET_ROUNDS),
-  });
+  const facetBatches: FacetEntitySpec[][] = [];
   for (let i = 0; i < facetSpecs.length; i += FACET_BATCH_ENTITIES) {
-    if (facetJobs.length >= MAX_FACET_ROUNDS) break;
-    const batch = facetSpecs.slice(i, i + FACET_BATCH_ENTITIES);
-    const facetPrompt = systemPrompt(
-      `You design facets: the key exported members (methods/fields/properties) for each L1 entity listed. For each member present in the entity's LSP/AST members, write one concrete sentence on what it does and set "parent" to the exact L1 entity "name". Output strict JSON: {"facets":[{"parent":"…","name":"…","kind":"method|field|property","file":"…","responsibility":"…"}]}. Only use members present in the input.`,
-    );
-    facetJobs.push(() =>
-      runRound(
+    facetBatches.push(facetSpecs.slice(i, i + FACET_BATCH_ENTITIES));
+  }
+  let facetBatchesDone = 0;
+  emitProgress({ stage: "facets", current: 0, total: facetBatches.length });
+  const facetJobs = facetBatches.map(
+    (batch) => async (): Promise<Record<string, unknown> | null> => {
+      if (input.signal.aborted || budgetExhausted) {
+        pending.facetEntities.push(...batch.map((item) => item.name));
+        return null;
+      }
+      const facetPrompt = systemPrompt(
+        `You design facets: the key exported members (methods/fields/properties) for each L1 entity listed. For each member present in the entity's LSP/AST members, write one concrete sentence on what it does and set "parent" to the exact L1 entity "name". Output strict JSON: {"facets":[{"parent":"…","name":"…","kind":"method|field|property","file":"…","responsibility":"…"}]}. Only use members present in the input.`,
+      );
+      const raw = await runRound(
         `facets/${batch.map((item) => item.name).join(",")}`,
         facetPrompt,
         JSON.stringify({ entities: batch }, null, 2),
-      ).then((raw) => {
-        const known = new Set(
-          facetNodes.map(
-            (node) =>
-              `${typeof node.metadata?.parent === "string" ? node.metadata.parent.toLowerCase() : ""}|${node.name.toLowerCase()}`,
-          ),
-        );
-        for (const node of parseDesignNodes(
-          asArray(raw?.facets),
-          "facet",
-          fileSet,
-          dirSet,
-          structuralByPath,
-          l1Names,
-        )) {
-          const key = `${typeof node.metadata?.parent === "string" ? node.metadata.parent.toLowerCase() : ""}|${node.name.toLowerCase()}`;
-          if (known.has(key)) continue;
-          known.add(key);
-          facetNodes.push(node);
-        }
-        facetBatchesDone += 1;
-        input.onProgress?.({
-          stage: "facets",
-          current: facetBatchesDone,
-          total: Math.min(facetBatchTotal, MAX_FACET_ROUNDS),
-          detail: batch.map((item) => item.name).join(", "),
-        });
-        return raw;
-      }),
-    );
-  }
+      );
+      if (!raw) {
+        pending.facetEntities.push(...batch.map((item) => item.name));
+        return null;
+      }
+      const known = new Set(
+        facetNodes.map(
+          (node) =>
+            `${typeof node.metadata?.parent === "string" ? node.metadata.parent.toLowerCase() : ""}|${node.name.toLowerCase()}`,
+        ),
+      );
+      for (const node of parseDesignNodes(
+        asArray(raw.facets),
+        "facet",
+        fileSet,
+        dirSet,
+        structuralByPath,
+        l1Names,
+      )) {
+        const key = `${typeof node.metadata?.parent === "string" ? node.metadata.parent.toLowerCase() : ""}|${node.name.toLowerCase()}`;
+        if (known.has(key)) continue;
+        known.add(key);
+        facetNodes.push(node);
+      }
+      for (const item of batch) attempted.facetEntities[item.name] = facetSignature(item.files);
+      facetBatchesDone += 1;
+      // Checkpoint after each facet batch: a crash/close mid-facets must
+      // not lose the facet progress already paid for.
+      await commitProgress([...l0Nodes, ...l1Nodes, ...facetNodes], false);
+      emitProgress({
+        stage: "facets",
+        current: facetBatchesDone,
+        total: facetBatches.length,
+        detail: batch.map((item) => item.name).join(", "),
+      });
+      return raw;
+    },
+  );
   await runParallel(facetJobs);
-  if (facetNodes.length > MAX_DESIGN_NODES) {
-    markTruncated(
-      `facet design (${facetNodes.length - MAX_DESIGN_NODES} facet(s) beyond the node cap)`,
-    );
-  }
-  facetNodes.length = Math.min(facetNodes.length, MAX_DESIGN_NODES);
 
   // Complete means: not cancelled, an L0 layer exists, every round that ran
   // succeeded, and no cap cut remaining work. Anything else is partial and
   // keeps a retry entry instead of masquerading as finished.
+  pending.l1Files = [...new Set(pending.l1Files)];
+  pending.facetEntities = [...new Set(pending.facetEntities)];
+  if (budgetExhausted) {
+    warnings.push(
+      `Scan token budget exhausted (${tokensUsed}/${tokenBudget} tokens used). ` +
+        `Remaining: ${pending.l1Files.length} file(s) without L1 description, ` +
+        `${pending.facetEntities.length} entit(ies) without facets. ` +
+        `Progress is checkpointed; retry resumes from here with a fresh budget.`,
+    );
+  }
   const designComplete =
-    !input.signal.aborted && l0Nodes.length > 0 && failedRounds.length === 0 && !truncated;
+    !input.signal.aborted &&
+    l0Nodes.length > 0 &&
+    failedRounds.length === 0 &&
+    pending.l1Files.length === 0 &&
+    pending.facetEntities.length === 0 &&
+    !budgetExhausted;
+  const truncated =
+    !designComplete && (pending.l1Files.length > 0 || pending.facetEntities.length > 0);
 
   const designed = [...l0Nodes, ...l1Nodes, ...facetNodes];
   if (designed.length === 0) {
@@ -1159,6 +1367,11 @@ export async function runArchitectureDesignAgent(
       complete: false,
       failedRounds,
       truncated,
+      pending,
+      attempted,
+      budgetExhausted,
+      tokensUsed,
+      tokenBudget,
       summary: "Architecture design produced no usable design.",
     };
   }
@@ -1167,7 +1380,7 @@ export async function runArchitectureDesignAgent(
   const systemId = systemNode?.id ?? stableIds.system("project");
   const repaired = repairParents(designed, systemId);
   const scan = buildArchitectureScan(input.scan, repaired);
-  input.onProgress?.({ stage: "done", current: repaired.length, total: repaired.length });
+  emitProgress({ stage: "done", current: repaired.length, total: repaired.length });
   // Final commit; `complete` follows the round-failure/truncation verdict.
   await commitProgress(repaired, designComplete);
   return {
@@ -1178,6 +1391,11 @@ export async function runArchitectureDesignAgent(
     complete: designComplete,
     failedRounds,
     truncated,
+    pending,
+    attempted,
+    budgetExhausted,
+    tokensUsed,
+    tokenBudget,
     summary: `Architecture designed: ${repaired.length} nodes (${l0Nodes.length} L0, ${l1Nodes.length} L1, ${facetNodes.length} facets).`,
   };
 }

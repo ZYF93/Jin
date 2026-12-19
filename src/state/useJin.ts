@@ -134,6 +134,7 @@ interface JinStore {
   scan: () => Promise<void>;
   /** Retry the LLM description over units the last semantic pass left structural. */
   retrySemantic: () => Promise<void>;
+  acceptPartialScan: () => Promise<void>;
   amendArchitecture: (versionId: string) => Promise<void>;
   mergeIntent: () => Promise<void>;
   /** True when the turn was sent or queued; false keeps composer text. */
@@ -565,6 +566,10 @@ export const useJin = create<JinStore>((set, get) => {
 
     retrySemantic: async () => {
       await execute(t("busy.scanning"), () => window.jin.retrySemantic());
+    },
+
+    acceptPartialScan: async () => {
+      await execute(t("busy.scanning"), () => window.jin.acceptPartialScan());
     },
 
     amendArchitecture: async (versionId) => {

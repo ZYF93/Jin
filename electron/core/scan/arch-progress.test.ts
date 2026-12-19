@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clearArchProgress, readArchProgress, writeArchProgress } from "./arch-progress";
+import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { join as joinPath } from "node:path";
 
 function dir(): string {
   return mkdtempSync(join(tmpdir(), "jin-arch-progress-"));
@@ -44,13 +46,27 @@ const l0Node = {
 };
 
 describe("arch progress checkpoint", () => {
+  it("writes atomically (no tmp file left behind)", () => {
+    const d = dir();
+    writeArchProgress(d, "/proj", [l0Node]);
+    expect(existsSync(joinPath(d, "arch-progress.json"))).toBe(true);
+    expect(readdirSync(d).filter((name) => name.includes(".tmp-"))).toEqual([]);
+    rmSync(d, { recursive: true, force: true });
+  });
+
   it("round-trips nodes and filters by root", () => {
     const d = dir();
-    writeArchProgress(d, "/proj", [l0Node, l1Node]);
+    writeArchProgress(d, "/proj", [l0Node, l1Node], {
+      pending: { l1Files: ["src/router.ts"], facetEntities: ["Router"] },
+      attempted: { l1Files: { "src/billing/charge.ts": "1:2" }, facetEntities: {} },
+    });
     const back = readArchProgress(d, "/proj");
-    expect(back.map((n) => n.name).sort()).toEqual(["BillingService", "billing"]);
+    expect(back.nodes.map((n) => n.name).sort()).toEqual(["BillingService", "billing"]);
+    // Pending queue + attempted record survive the round trip (restart resume).
+    expect(back.pending).toEqual({ l1Files: ["src/router.ts"], facetEntities: ["Router"] });
+    expect(back.attempted.l1Files).toEqual({ "src/billing/charge.ts": "1:2" });
     // Different root yields nothing (avoid resuming another project's design).
-    expect(readArchProgress(d, "/other")).toEqual([]);
+    expect(readArchProgress(d, "/other").nodes).toEqual([]);
     rmSync(d, { recursive: true, force: true });
   });
 
@@ -58,13 +74,15 @@ describe("arch progress checkpoint", () => {
     const d = dir();
     writeArchProgress(d, "/proj", [l0Node]);
     clearArchProgress(d);
-    expect(readArchProgress(d, "/proj")).toEqual([]);
+    expect(readArchProgress(d, "/proj").nodes).toEqual([]);
     rmSync(d, { recursive: true, force: true });
   });
 
   it("tolerates missing/corrupt files", () => {
     const d = dir();
-    expect(readArchProgress(d, "/proj")).toEqual([]);
+    expect(readArchProgress(d, "/proj").nodes).toEqual([]);
+    writeFileSync(joinPath(d, "arch-progress.json"), "{not json", "utf8");
+    expect(readArchProgress(d, "/proj").nodes).toEqual([]);
     rmSync(d, { recursive: true, force: true });
   });
 });

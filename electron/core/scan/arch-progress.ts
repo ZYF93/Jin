@@ -1,10 +1,34 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ArchNodeDraft } from "../../../shared/arch/types";
 
 const FILE_NAME = "arch-progress.json";
 
-interface ArchProgress {
+/** Work a resume pass still owes (budget exhausted or rounds failed). */
+export interface ArchProgressPending {
+  l1Files: string[];
+  facetEntities: string[];
+}
+
+/**
+ * Batches a model round already answered successfully, keyed by file path /
+ * entity name with a content signature (manifest mtime:size). A successful
+ * batch is done even when the model claimed no entity for some file in it —
+ * without this record every rescan would re-offer those files forever. The
+ * signature makes the record self-invalidating when a file changes.
+ */
+export interface ArchProgressAttempted {
+  l1Files: Record<string, string>;
+  facetEntities: Record<string, string>;
+}
+
+export interface ArchProgressState {
+  nodes: ArchNodeDraft[];
+  pending: ArchProgressPending;
+  attempted: ArchProgressAttempted;
+}
+
+interface ArchProgressFile {
   root: string;
   updatedAt: string;
   /** Committed L0 module paths. */
@@ -13,19 +37,49 @@ interface ArchProgress {
   l1: Record<string, string[]>;
   /** Designed nodes so far (used to resume after a crash without re-authoring). */
   nodes: ArchNodeDraft[];
+  pending?: ArchProgressPending;
+  attempted?: ArchProgressAttempted;
 }
+
+const EMPTY_STATE: ArchProgressState = {
+  nodes: [],
+  pending: { l1Files: [], facetEntities: [] },
+  attempted: { l1Files: {}, facetEntities: {} },
+};
 
 function progressPath(cacheDir: string): string {
   return join(cacheDir, FILE_NAME);
 }
 
+function stringRecord(value: unknown): Record<string, string> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof entry === "string") out[key] = entry;
+  }
+  return out;
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
+}
+
 /**
- * Persist an architecture-design checkpoint so an interrupted scan (rate limit,
- * crash, or app close) can resume from the last finished L0/L1 module instead
- * of restarting from L0. This is a cache-local file, NOT a WAL version — it
- * never pollutes the version history.
+ * Persist an architecture-design checkpoint so an interrupted scan (rate
+ * limit, budget exhaustion, crash, or app close) resumes from the last
+ * finished batch instead of restarting from L0. Stores the designed nodes,
+ * the pending queue (work still owed), and the attempted record (batches
+ * already answered). Cache-local file, NOT a WAL version — it never
+ * pollutes the version history. Written atomically (tmp + rename) so a
+ * crash mid-write cannot corrupt the previous checkpoint into a silent
+ * full restart.
  */
-export function writeArchProgress(cacheDir: string, root: string, nodes: ArchNodeDraft[]): void {
+export function writeArchProgress(
+  cacheDir: string,
+  root: string,
+  nodes: ArchNodeDraft[],
+  extra: { pending?: ArchProgressPending; attempted?: ArchProgressAttempted } = {},
+): void {
   const l0 = new Set<string>();
   const l1: Record<string, string[]> = {};
   for (const node of nodes) {
@@ -38,31 +92,46 @@ export function writeArchProgress(cacheDir: string, root: string, nodes: ArchNod
       l1[module] = list;
     }
   }
-  const payload: ArchProgress = {
+  const payload: ArchProgressFile = {
     root,
     updatedAt: new Date().toISOString(),
     l0: [...l0],
     l1,
     nodes,
+    pending: extra.pending ?? { l1Files: [], facetEntities: [] },
+    attempted: extra.attempted ?? { l1Files: {}, facetEntities: {} },
   };
   mkdirSync(cacheDir, { recursive: true });
-  writeFileSync(progressPath(cacheDir), JSON.stringify(payload, null, 2), "utf8");
+  const target = progressPath(cacheDir);
+  const tmp = `${target}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
+  renameSync(tmp, target);
 }
 
-/** Read a prior checkpoint for this root, or null when there is none. */
-export function readArchProgress(cacheDir: string, root: string): ArchNodeDraft[] {
+/** Read a prior checkpoint for this root, or an empty state when there is none. */
+export function readArchProgress(cacheDir: string, root: string): ArchProgressState {
   const path = progressPath(cacheDir);
-  if (!existsSync(path)) return [];
+  if (!existsSync(path)) return structuredClone(EMPTY_STATE);
   try {
-    const raw = JSON.parse(readFileSync(path, "utf8")) as ArchProgress;
-    if (raw.root !== root || !Array.isArray(raw.nodes)) return [];
-    return raw.nodes;
+    const raw = JSON.parse(readFileSync(path, "utf8")) as ArchProgressFile;
+    if (raw.root !== root || !Array.isArray(raw.nodes)) return structuredClone(EMPTY_STATE);
+    return {
+      nodes: raw.nodes,
+      pending: {
+        l1Files: stringList(raw.pending?.l1Files),
+        facetEntities: stringList(raw.pending?.facetEntities),
+      },
+      attempted: {
+        l1Files: stringRecord(raw.attempted?.l1Files),
+        facetEntities: stringRecord(raw.attempted?.facetEntities),
+      },
+    };
   } catch {
-    return [];
+    return structuredClone(EMPTY_STATE);
   }
 }
 
-/** Clear the checkpoint (call after a fully-committed scan). */
+/** Clear the checkpoint. */
 export function clearArchProgress(cacheDir: string): void {
   const path = progressPath(cacheDir);
   if (existsSync(path)) rmSync(path, { force: true });

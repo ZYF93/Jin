@@ -39,6 +39,8 @@ export interface CompletionOptions {
   phase?: string;
   /** Best-effort token telemetry from the provider response. */
   onUsage?: (usage: ProviderTokenUsage) => void;
+  /** Fired when completeJson spends an extra model call repairing JSON. */
+  onJsonRepair?: () => void;
   /** Reasoning ("thinking") deltas for providers that stream them separately. */
   onReasoning?: (delta: string) => void;
   /**
@@ -1852,6 +1854,7 @@ export async function completeJson(
     // channel/turn labels. Give the same model one chance to repair the exact
     // response. Do not stream the repair into an already-rendered first pass.
     const invalidResponse = text.slice(0, 12_000);
+    options.onJsonRepair?.();
     try {
       const repaired = await request(
         config,

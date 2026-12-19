@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
-import { runArchitectureDesignAgent, type ArchitectureDesignInput } from "./arch-agent";
+import {
+  estimateArchitectureDesign,
+  runArchitectureDesignAgent,
+  type ArchitectureDesignInput,
+} from "./arch-agent";
 import type { ScanResult } from "./scanner";
 
 /** A minimal structural scan: one directory, two files, an import edge. */
@@ -694,8 +698,10 @@ describe("runArchitectureDesignAgent completeness verdict (issue 10)", () => {
     expect(result.complete).toBe(true);
   });
 
-  it("round-cap truncation is incomplete, not complete", async () => {
-    // 25 modules x 40 files each exceeds the 24-round L1 cap.
+  it("large projects are batched by files, not truncated by a round cap", async () => {
+    // 25 modules x 40 files used to exceed the 24-round L1 cap and stay
+    // incomplete forever. Now every module gets its batch; round count
+    // scales with size and only the token budget can stop the pass.
     const scan = scanFixture();
     const files = [];
     const modules = [];
@@ -715,7 +721,7 @@ describe("runArchitectureDesignAgent completeness verdict (issue 10)", () => {
           symbolLocations: {},
           bytes: 10,
           imports: [] as string[],
-          exports: [] as string[],
+          exports: [`x${f}`],
           members: [] as Array<{ name: string; kind: "method" }>,
           kind: "function" as const,
           title: `f${f}`,
@@ -727,8 +733,251 @@ describe("runArchitectureDesignAgent completeness verdict (issue 10)", () => {
     const input = baseInput(completeStub({ modules, entities: [] }));
     input.scan = scan;
     const result = await runArchitectureDesignAgent(input);
-    expect(result.truncated).toBe(true);
+    expect(result.pending.l1Files).toEqual([]);
+    expect(result.truncated).toBe(false);
+    expect(result.complete).toBe(true);
+  });
+
+  it("token budget stops the pass, keeps progress, and queues the rest as pending", async () => {
+    const scan = scanFixture();
+    scan.files = Array.from({ length: 120 }, (_, i) => ({
+      path: `src/f${i}.ts`,
+      absolute: `/tmp/p/src/f${i}.ts`,
+      language: "typescript",
+      lines: 1,
+      symbolLocations: {},
+      bytes: 10,
+      imports: [] as string[],
+      exports: ["x"],
+      members: [] as Array<{ name: string; kind: "method" }>,
+      kind: "function" as const,
+      title: `f${i}`,
+      responsibility: "",
+    })) as typeof scan.files;
+    const complete = async (
+      system: string,
+      _user: string,
+      options?: { onUsage?: (u: { promptTokens: number; completionTokens: number }) => void },
+    ): Promise<Record<string, unknown>> => {
+      options?.onUsage?.({ promptTokens: 4000, completionTokens: 1000 });
+      if (/L0 module layer/i.test(system)) {
+        return {
+          modules: [{ path: "src", name: "src", kind: "module", responsibility: "All." }],
+        };
+      }
+      return { entities: [] };
+    };
+    const input = baseInput(complete as never);
+    input.scan = scan;
+    input.tokenBudget = 12_000;
+    const result = await runArchitectureDesignAgent(input);
+    expect(result.budgetExhausted).toBe(true);
     expect(result.complete).toBe(false);
-    expect(result.warnings.join("\n")).toMatch(/truncated/);
+    expect(result.tokensUsed).toBeGreaterThanOrEqual(12_000);
+    expect(result.pending.l1Files.length).toBeGreaterThan(0);
+    expect(result.warnings.join("\n")).toMatch(/budget exhausted/);
+    // Honest completeness: partial is never labelled complete.
+    expect(result.truncated).toBe(true);
+  });
+
+  it("failed L1 batch splits smaller and retries carry failure context", async () => {
+    const scan = scanFixture();
+    scan.files = Array.from({ length: 40 }, (_, i) => ({
+      path: `src/f${i}.ts`,
+      absolute: `/tmp/p/src/f${i}.ts`,
+      language: "typescript",
+      lines: 1,
+      symbolLocations: {},
+      bytes: 10,
+      imports: [] as string[],
+      exports: ["x"],
+      members: [] as Array<{ name: string; kind: "method" }>,
+      kind: "function" as const,
+      title: `f${i}`,
+      responsibility: "",
+    })) as typeof scan.files;
+    const users: string[] = [];
+    let l1Calls = 0;
+    const complete = async (system: string, user: string): Promise<Record<string, unknown>> => {
+      if (/L0 module layer/i.test(system)) {
+        return {
+          modules: [{ path: "src", name: "src", kind: "module", responsibility: "All." }],
+        };
+      }
+      if (/L1 entity layer/i.test(system)) {
+        l1Calls += 1;
+        users.push(user);
+        // The full 40-file batch always fails; split halves succeed.
+        if (user.includes("src/f39.ts") && user.includes("src/f0.ts")) {
+          const error = new Error("Provider 503 batch too large") as Error & {
+            retryAfterSeconds: number;
+          };
+          error.retryAfterSeconds = 0.001;
+          throw error;
+        }
+        return { entities: [] };
+      }
+      return {};
+    };
+    const input = baseInput(complete);
+    input.scan = scan;
+    const result = await runArchitectureDesignAgent(input);
+    expect(result.pending.l1Files).toEqual([]);
+    expect(result.complete).toBe(true);
+    expect(l1Calls).toBeGreaterThan(3);
+    // Retry prompts carry the previous failure instead of resending blindly.
+    expect(users.some((user) => user.includes("Previous attempt failed"))).toBe(true);
+  });
+
+  it("sparse-fact files get a bounded read-only snippet in the L1 prompt", async () => {
+    const users: string[] = [];
+    const complete = async (system: string, user: string): Promise<Record<string, unknown>> => {
+      users.push(user);
+      if (/L0 module layer/i.test(system)) {
+        return {
+          modules: [{ path: "src", name: "src", kind: "module", responsibility: "All." }],
+        };
+      }
+      return { entities: [] };
+    };
+    const scan = scanFixture();
+    scan.files = scan.files.map((file) => ({ ...file, exports: [], members: [] }));
+    const input = baseInput(complete);
+    input.scan = scan;
+    const readPaths: string[] = [];
+    input.readSnippet = (path) => {
+      readPaths.push(path);
+      return `// snippet of ${path}`;
+    };
+    await runArchitectureDesignAgent(input);
+    expect(readPaths).toContain("src/billing.ts");
+    expect(users.join("\n")).toContain("// snippet of src/billing.ts");
+  });
+
+  it("estimate scales with project size", () => {
+    const small = estimateArchitectureDesign(scanFixture());
+    const scan = scanFixture();
+    scan.files = Array.from({ length: 1000 }, (_, i) => ({
+      ...scan.files[0],
+      path: `src/f${i}.ts`,
+    })) as typeof scan.files;
+    const large = estimateArchitectureDesign(scan);
+    expect(large.l1Rounds).toBe(25);
+    expect(large.estimatedTokens).toBeGreaterThan(small.estimatedTokens * 5);
+  });
+
+  it("resume after budget exhaustion only calls the model for pending work", async () => {
+    // 120 files = 3 L1 batches. Pass 1 budget covers L0 + first L1 batch,
+    // then exhausts: batches 2-3 and facets stay pending. Pass 2 (the
+    // retry) must make ZERO model calls for finished work: no L0 round,
+    // no L1 prompt containing batch-1 files, facets only for entities
+    // that still lack them.
+    const scan = scanFixture();
+    scan.files = Array.from({ length: 120 }, (_, i) => ({
+      path: `src/f${i}.ts`,
+      absolute: `/tmp/p/src/f${i}.ts`,
+      language: "typescript",
+      lines: 1,
+      symbolLocations: {},
+      bytes: 10,
+      imports: [] as string[],
+      exports: ["x"],
+      members: [{ name: "run", kind: "method" as const }],
+      kind: "function" as const,
+      title: `f${i}`,
+      responsibility: "",
+    })) as typeof scan.files;
+    const makeComplete =
+      (log: Array<{ system: string; user: string }>) =>
+      async (
+        system: string,
+        user: string,
+        options?: { onUsage?: (u: { promptTokens: number; completionTokens: number }) => void },
+      ): Promise<Record<string, unknown>> => {
+        log.push({ system, user });
+        options?.onUsage?.({ promptTokens: 4000, completionTokens: 1000 });
+        if (/L0 module layer/i.test(system)) {
+          return {
+            modules: [{ path: "src", name: "src", kind: "module", responsibility: "All." }],
+          };
+        }
+        if (/L1 entity layer/i.test(system)) {
+          const files = [...new Set(user.match(/src\/f\d+\.ts/g) ?? [])];
+          const first = files[0] ?? "src/f0.ts";
+          return {
+            entities: [
+              {
+                name: `Entity-${first}`,
+                kind: "service",
+                responsibility: "Does things.",
+                module: "src",
+                files,
+              },
+            ],
+          };
+        }
+        if (/design facets/i.test(system)) {
+          const names = [...new Set(user.match(/Entity-src\/f\d+\.ts/g) ?? [])];
+          return {
+            facets: names.map((name) => ({
+              parent: name,
+              name: "run",
+              kind: "method",
+              responsibility: "Runs.",
+            })),
+          };
+        }
+        return {};
+      };
+
+    const pass1Log: Array<{ system: string; user: string }> = [];
+    const input1 = baseInput(makeComplete(pass1Log) as never);
+    input1.scan = scan;
+    input1.tokenBudget = 9_000;
+    const commits: Array<{ designed: unknown[]; attempted: unknown; pending: unknown }> = [];
+    input1.onCommit = (progress) => {
+      commits.push({
+        designed: progress.designed,
+        attempted: progress.attempted,
+        pending: progress.pending,
+      });
+    };
+    const pass1 = await runArchitectureDesignAgent(input1);
+    expect(pass1.budgetExhausted).toBe(true);
+    expect(pass1.complete).toBe(false);
+    expect(pass1.pending.l1Files.length).toBe(80);
+    expect(pass1.pending.facetEntities.length).toBe(1);
+    // Incremental commits carried the attempted record for checkpointing.
+    expect(commits.length).toBeGreaterThan(0);
+
+    const pass2Log: Array<{ system: string; user: string }> = [];
+    const input2 = baseInput(makeComplete(pass2Log) as never);
+    input2.scan = scan;
+    input2.existingNodes = pass1.designed;
+    input2.attempted = pass1.attempted;
+    const pass2 = await runArchitectureDesignAgent(input2);
+    expect(pass2.complete).toBe(true);
+    expect(pass2.pending).toEqual({ l1Files: [], facetEntities: [] });
+    // Zero calls for finished work: L0 never re-authored, batch-1 files
+    // never re-offered in an L1 prompt.
+    expect(pass2Log.some((call) => /L0 module layer/i.test(call.system))).toBe(false);
+    const l1Users = pass2Log
+      .filter((call) => /L1 entity layer/i.test(call.system))
+      .map((call) => call.user);
+    expect(l1Users.length).toBe(2);
+    expect(l1Users.join("\n")).not.toContain("src/f0.ts");
+    expect(l1Users.join("\n")).toContain("src/f119.ts");
+
+    // Pass 3 (manual rescan of a finished design): nothing left to author,
+    // so the model is not called at all — attempted batches stay done even
+    // though pass 2's entities claimed every file.
+    const pass3Log: Array<{ system: string; user: string }> = [];
+    const input3 = baseInput(makeComplete(pass3Log) as never);
+    input3.scan = scan;
+    input3.existingNodes = pass2.designed;
+    input3.attempted = pass2.attempted;
+    const pass3 = await runArchitectureDesignAgent(input3);
+    expect(pass3.complete).toBe(true);
+    expect(pass3Log).toEqual([]);
   });
 });

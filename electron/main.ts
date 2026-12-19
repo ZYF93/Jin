@@ -713,6 +713,8 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(IPC_CHANNELS.retrySemantic, async () => requireSession().retrySemantic());
 
+  ipcMain.handle(IPC_CHANNELS.acceptPartialScan, async () => requireSession().acceptPartialScan());
+
   ipcMain.handle(IPC_CHANNELS.amendArchitecture, async (_event, versionId: unknown) => {
     if (typeof versionId !== "string" || !versionId) {
       throw new Error(t("error.versionIdRequired"));

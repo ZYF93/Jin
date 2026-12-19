@@ -92,7 +92,7 @@ import {
   consumeToolsUnsupportedHint,
 } from "./agent/provider";
 import { readConfig, walPath, cachePath, type JinConfig } from "./project/config";
-import { clearArchProgress, readArchProgress, writeArchProgress } from "./scan/arch-progress";
+import { readArchProgress, writeArchProgress } from "./scan/arch-progress";
 import { loadWal, appendRecord, appendRecords } from "./wal/io";
 import { foldWal } from "./wal/fold";
 import { replayVersion as replayWalVersion } from "./wal/replay";
@@ -146,7 +146,7 @@ import { McpManager } from "./mcp/manager";
 import { diffScanToOps, scanNodeIntents } from "./scan/import";
 import { scanProject, listSourceFiles, type ScanResult } from "./scan/scanner";
 import { readScanManifest, writeScanManifest } from "./scan/manifest";
-import { runArchitectureDesignAgent } from "./scan/arch-agent";
+import { estimateArchitectureDesign, runArchitectureDesignAgent } from "./scan/arch-agent";
 import { gitState, runProjectChecks, verifyArchitecture } from "./verify/verify";
 import { installMergeDriver, mergeInstructions } from "./git/merge-driver";
 import type { SettingsStore } from "./settings/app-settings";
@@ -774,7 +774,30 @@ export class ProjectSession {
         firstScanComplete: established || this.scanStatus.firstScanComplete,
       };
       void this.refreshFacts()
-        .then(() => this.resumePendingImplementation())
+        .then(() => {
+          // Restart / switch-back: an incomplete design's pending queue is
+          // persisted in the checkpoint — restore the retry entry instead
+          // of silently dropping it (the in-memory pending set is gone).
+          const checkpoint = readArchProgress(cachePath(this.root), this.root);
+          if (
+            checkpoint.pending.l1Files.length > 0 ||
+            checkpoint.pending.facetEntities.length > 0
+          ) {
+            this.pendingSemanticUnrefined = {
+              files: this.scanResult?.files ?? [],
+              modules: (this.scanResult?.nodes ?? []).filter(
+                (node) => node.level === "L0" && node.kind !== "system" && node.kind !== "external",
+              ),
+            };
+            this.scanStatus = {
+              ...this.scanStatus,
+              semanticRetryPending: true,
+              architectureIncomplete: true,
+            };
+            this.emitState();
+          }
+          return this.resumePendingImplementation();
+        })
         .catch((error: unknown) => {
           this.scanStatus = {
             ...this.scanStatus,
@@ -1662,6 +1685,7 @@ export class ProjectSession {
       updatedAt: scan.scannedAt,
       semanticRetryPending: this.scanStatus.semanticRetryPending,
       firstScanComplete: this.scanStatus.firstScanComplete,
+      architectureIncomplete: this.scanStatus.architectureIncomplete,
     };
     this.emitState();
     return scan;
@@ -2575,7 +2599,6 @@ export class ProjectSession {
         // the next scan resumes from the last checkpoint rather than from L0.
         // A finished design commits its single version below; clear the
         // checkpoint so the next scan does not re-resume stale nodes.
-        if (design.complete) clearArchProgress(cachePath(this.root));
         const hasUnrefined = !design.complete;
         this.pendingSemanticUnrefined = hasUnrefined
           ? {
@@ -2923,12 +2946,18 @@ export class ProjectSession {
     warnings: string[];
     failedRounds: string[];
     truncated: boolean;
+    pending?: { l1Files: string[]; facetEntities: string[] };
+    budgetExhausted?: boolean;
+    tokensUsed?: number;
+    tokenBudget?: number;
   }> {
     const onProgress = (progress: {
       stage: "l0" | "l1" | "facets" | "done";
       current: number;
       total: number;
       detail?: string;
+      tokensUsed?: number;
+      tokenBudget?: number;
     }): void => {
       const label =
         progress.stage === "l0"
@@ -2941,6 +2970,10 @@ export class ProjectSession {
                   total: progress.total,
                 })
               : this.t("wait.designDone", { count: progress.current });
+      const tokenNote =
+        progress.tokensUsed !== undefined && progress.tokenBudget
+          ? ` · ${Math.round(progress.tokensUsed / 1000)}k/${Math.round(progress.tokenBudget / 1000)}k tokens`
+          : "";
       this.setScanWait(
         progress.stage === "l0"
           ? "scan-design-l0"
@@ -2949,7 +2982,7 @@ export class ProjectSession {
             : progress.stage === "facets"
               ? "scan-design-facets"
               : "working",
-        label,
+        `${label}${tokenNote}`,
         {
           current: progress.current,
           total: progress.total,
@@ -2966,14 +2999,26 @@ export class ProjectSession {
     // restarting from L0 every time. Source: semantic nodes already in the
     // committed WAL snapshot, PLUS a checkpoint from a scan that crashed before
     // its single version commit (L0/partial L1 designed but not yet committed).
-    const checkpointNodes = readArchProgress(cachePath(this.root), this.root);
+    const checkpoint = readArchProgress(cachePath(this.root), this.root);
     const seenIds = new Set<string>();
     const existingNodes: ArchNodeDraft[] = [];
-    for (const node of [...Object.values(this.snapshot.nodes), ...checkpointNodes]) {
+    for (const node of [...Object.values(this.snapshot.nodes), ...checkpoint.nodes]) {
       if (node.metadata?.semantic !== true) continue;
       if (seenIds.has(node.id)) continue;
       seenIds.add(node.id);
       existingNodes.push(node);
+    }
+    const estimate = estimateArchitectureDesign(base);
+    if (estimate.estimatedTokens > 100_000) {
+      this.addMessage(
+        "assistant",
+        "scan",
+        this.t("session.scanEstimate", {
+          files: estimate.files,
+          rounds: estimate.l1Rounds + estimate.facetRounds + 1,
+          tokens: Math.round(estimate.estimatedTokens / 1000),
+        }),
+      );
     }
     const result = await runner({
       root: this.root,
@@ -2992,7 +3037,17 @@ export class ProjectSession {
       },
       onProgress,
       existingNodes,
+      attempted: checkpoint.attempted,
       onCommit: (progress) => this.commitArchitectureIncrement(progress),
+    });
+    // Persist the exact resume state: pending work + answered batches. On
+    // completion the designed nodes live in the WAL, so the checkpoint keeps
+    // only the attempted record (answered batches must not be re-offered on
+    // the next rescan); incomplete keeps the designed nodes too, so a
+    // restart resumes instead of restarting.
+    writeArchProgress(cachePath(this.root), this.root, result.complete ? [] : result.designed, {
+      pending: result.pending ?? { l1Files: [], facetEntities: [] },
+      attempted: result.attempted ?? checkpoint.attempted,
     });
     // The LLM-authored design is authoritative. `applied` = at least L0 done;
     // `complete` = the whole design finished (all L1 modules + facets).
@@ -3004,6 +3059,10 @@ export class ProjectSession {
       warnings: result.warnings ?? [],
       failedRounds: result.failedRounds ?? [],
       truncated: result.truncated ?? false,
+      pending: result.pending,
+      budgetExhausted: result.budgetExhausted,
+      tokensUsed: result.tokensUsed,
+      tokenBudget: result.tokenBudget,
     };
   }
 
@@ -3017,9 +3076,19 @@ export class ProjectSession {
     scan: ScanResult;
     designed: ArchNodeDraft[];
     complete: boolean;
+    pending?: { l1Files: string[]; facetEntities: string[] };
+    attempted?: {
+      l1Files: Record<string, string>;
+      facetEntities: Record<string, string>;
+    };
   }): Promise<void> {
-    if (progress.complete) return; // final commit is a single WAL version (handled by caller)
-    writeArchProgress(cachePath(this.root), this.root, progress.designed);
+    // Final WAL version is committed by the caller; the checkpoint keeps
+    // only the attempted record then. Mid-design it keeps designed nodes +
+    // pending + attempted so any interruption resumes from this batch.
+    writeArchProgress(cachePath(this.root), this.root, progress.complete ? [] : progress.designed, {
+      pending: progress.pending ?? { l1Files: [], facetEntities: [] },
+      attempted: progress.attempted ?? { l1Files: {}, facetEntities: {} },
+    });
   }
 
   /**
@@ -3027,21 +3096,90 @@ export class ProjectSession {
    * / L1 files / facets the model did not refine). A no-op when there is
    * nothing pending, so the button can be shown and disabled cheaply.
    */
+  /**
+   * Explicit user choice: proceed with the incomplete architecture. The
+   * partial design is committed so chat unlocks, but it stays marked
+   * incomplete (architectureIncomplete + semanticRetryPending) — never
+   * presented as a finished scan — and retry resumes the pending queue.
+   */
+  async acceptPartialScan(): Promise<AppState> {
+    this.assertOperationIdle("scan");
+    const scan = this.scanResult;
+    if (!scan || this.scanStatus.firstScanComplete || !this.pendingSemanticUnrefined) {
+      return this.getState();
+    }
+    const importResult = diffScanToOps(this.snapshot, scan);
+    const intent: Intent = {
+      id: ulid(),
+      versionId: ulid(),
+      title: this.t("session.syncTitle.import"),
+      goal: this.t("session.syncGoal.import", { files: scan.stats.files }),
+      tasks: [
+        {
+          id: ulid(),
+          title: this.t("session.syncTask.import"),
+          status: "pending",
+          dependsOn: [],
+          acceptance: [
+            this.t("session.syncAcceptance.import.1"),
+            this.t("session.syncAcceptance.import.2"),
+            this.t("session.syncAcceptance.import.3"),
+          ],
+        },
+      ],
+      nodeIntents: scanNodeIntents(scan.nodes),
+      author: this.currentActor(),
+      createdAt: nowIso(),
+      mode: "architecture",
+    };
+    const proposal = this.makeProposal(intent, importResult.ops, [], null);
+    proposal.architectureOnly = true;
+    this.appendBundle(proposal, "approved", "");
+    proposal.status = "approved";
+    this.setProposal(null);
+    this.scanStatus = {
+      ...this.scanStatus,
+      phase: "ready",
+      firstScanComplete: true,
+      architectureIncomplete: true,
+      semanticRetryPending: true,
+    };
+    this.emitState();
+    this.addMessage(
+      "assistant",
+      "scan",
+      this.t("session.partialScanAccepted", {
+        files: this.pendingSemanticUnrefined.files.length,
+        modules: this.pendingSemanticUnrefined.modules.length,
+      }),
+      { action: "retry-scan" },
+    );
+    return this.getState();
+  }
+
   async retrySemantic(): Promise<AppState> {
     // After a restart the in-memory pending set is gone, but an incomplete
     // first scan still needs its retry entry: delegate to a full scan,
     // which resumes from the checkpoint instead of no-oping.
-    if (
-      !this.pendingSemanticUnrefined &&
-      !this.scanStatus.firstScanComplete &&
-      !this.operations.busy
-    ) {
-      return this.scan();
+    if (!this.pendingSemanticUnrefined && !this.operations.busy) {
+      const checkpoint = readArchProgress(cachePath(this.root), this.root);
+      if (checkpoint.pending.l1Files.length > 0 || checkpoint.pending.facetEntities.length > 0) {
+        // Pending survived in the checkpoint (restart / switch-back /
+        // accepted partial): revive the entry and resume only that work.
+        this.pendingSemanticUnrefined = {
+          files: this.scanResult?.files ?? [],
+          modules: (this.scanResult?.nodes ?? []).filter(
+            (node) => node.level === "L0" && node.kind !== "system" && node.kind !== "external",
+          ),
+        };
+      } else if (!this.scanStatus.firstScanComplete) {
+        return this.scan();
+      }
     }
     const operation = this.acquireOperation("retry-semantic");
     try {
       const pending = this.pendingSemanticUnrefined;
-      if (!pending || (pending.files.length === 0 && pending.modules.length === 0)) {
+      if (!pending) {
         return this.getState();
       }
       this.assertNoPendingProposal("error.rescanBlocked");
@@ -3069,7 +3207,6 @@ export class ProjectSession {
         );
         const scan = design.scan;
         const hasUnrefined = !design.complete;
-        if (design.complete) clearArchProgress(cachePath(this.root));
         this.pendingSemanticUnrefined = hasUnrefined
           ? {
               files: scan.files,
@@ -3123,6 +3260,7 @@ export class ProjectSession {
             message: this.scanStatusSummary(scan),
             updatedAt: scan.scannedAt,
             semanticRetryPending: false,
+            architectureIncomplete: false,
             firstScanComplete: true,
           };
           this.emitState();
