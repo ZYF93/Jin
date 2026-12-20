@@ -3087,7 +3087,12 @@ export class ProjectSession {
       seenIds.add(node.id);
       existingNodes.push(node);
     }
-    const estimate = estimateArchitectureDesign(base);
+    const estimate = estimateArchitectureDesign(base, {
+      contextWindow: provider.contextWindow,
+      model: provider.model,
+      lspFacts: this.lastLspFacts ?? undefined,
+      root: this.root,
+    });
     if (estimate.estimatedTokens > 100_000) {
       this.addMessage(
         "assistant",
@@ -3096,6 +3101,10 @@ export class ProjectSession {
           files: estimate.files,
           rounds: estimate.l1Rounds + estimate.facetRounds + 1,
           tokens: Math.round(estimate.estimatedTokens / 1000),
+          l0Level: estimate.l0Level,
+          l0Tokens: Math.round(estimate.l0EstimatedTokens / 1000),
+          context: Math.round(estimate.l0ContextWindow / 1000),
+          slices: estimate.l0Slices,
         }),
       );
     }

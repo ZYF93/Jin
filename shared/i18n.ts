@@ -1230,7 +1230,7 @@ const en = {
     "The model described most of the architecture, but {files} file(s) and {modules} module(s) were not described. They keep their structural text. Use “Retry description” to run the model over just those.",
   "session.semanticComplete": "The model described the full architecture.",
   "session.scanEstimate":
-    "Architecture scan estimate: {files} file(s), about {rounds} model round(s), roughly {tokens}k tokens. A per-pass token budget caps the spend; progress is checkpointed and resumable.",
+    "Architecture scan estimate: {files} file(s), about {rounds} model round(s), roughly {tokens}k tokens. L0 input level {l0Level} (~{l0Tokens}k tokens, context {context}k, {slices} message(s); full facts first, degraded only past 60% of context). A per-pass token budget caps the spend; progress is checkpointed and resumable.",
   "session.partialScanAccepted":
     "Using the incomplete architecture for now: {files} file(s) and {modules} module(s) are still undescribed. This is NOT a complete scan — use “Retry description” any time to finish it.",
   "chat.usePartialScan": "Use incomplete architecture for now",
@@ -2722,7 +2722,7 @@ const zh: Record<MessageKey, string> = {
     "模型已描述大部分架构，但有 {files} 个文件和 {modules} 个模块未被描述，它们保留结构文本。可点击“重试描述”仅对这些部分重跑模型。",
   "session.semanticComplete": "模型已描述完整架构。",
   "session.scanEstimate":
-    "架构扫描预估：{files} 个文件，约 {rounds} 轮模型调用，约 {tokens}k token。单轮有 token 预算上限，进度会落盘可续跑。",
+    "架构扫描预估：{files} 个文件，约 {rounds} 轮模型调用，约 {tokens}k token。L0 输入等级 {l0Level}（约 {l0Tokens}k token，上下文 {context}k，{slices} 条消息；全量优先，超上下文 60% 才逐级降级）。单轮有 token 预算上限，进度会落盘可续跑。",
   "session.partialScanAccepted":
     "先使用未完成的架构：仍有 {files} 个文件、{modules} 个模块未被描述。这不是完整扫描——随时可点“重试描述”补齐。",
   "chat.usePartialScan": "先使用未完成的架构",

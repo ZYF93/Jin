@@ -1834,16 +1834,27 @@ async function streamWithEmptyRetry(
   throw new ProviderError("Provider stream returned no text");
 }
 
-export async function completeJson(
+/**
+ * Multi-turn chat completion. The chat APIs are stateless: the caller owns
+ * the history and every turn re-sends it in full, so token cost grows with
+ * the accumulated history (prompt caching, when a provider offers it, is a
+ * billing detail — the history still travels). Used to feed large fact sets
+ * (e.g. LSP symbols) to the model in slices before a final question.
+ */
+export async function completeChat(
   config: ProviderConfig,
-  system: string,
-  user: string,
+  messages: LlmMessage[],
+  options: CompletionOptions = {},
+): Promise<string> {
+  return request(config, messages, { ...options, json: false }, false);
+}
+
+/** Multi-turn variant of completeJson: final answer must be one JSON object. */
+export async function completeChatJson(
+  config: ProviderConfig,
+  messages: LlmMessage[],
   options: CompletionOptions = {},
 ): Promise<Record<string, unknown>> {
-  const messages = [
-    { role: "system" as const, content: system },
-    { role: "user" as const, content: user },
-  ];
   const text = await request(config, messages, { ...options, json: true }, true);
   try {
     return parseJsonObject(text);
@@ -1885,6 +1896,22 @@ export async function completeJson(
   }
 }
 
+export async function completeJson(
+  config: ProviderConfig,
+  system: string,
+  user: string,
+  options: CompletionOptions = {},
+): Promise<Record<string, unknown>> {
+  return completeChatJson(
+    config,
+    [
+      { role: "system", content: system },
+      { role: "user", content: user },
+    ],
+    options,
+  );
+}
+
 export async function completeText(
   config: ProviderConfig,
   system: string,
@@ -1909,6 +1936,23 @@ export async function completeText(
 
 export function parseJsonObject(text: string): Record<string, unknown> {
   const trimmed = text.trim();
+  // Shape drift: some models return a bare top-level array ([{...},{...}])
+  // instead of the requested object wrapper. Wrap it as {items:[...]} so
+  // callers can recover the list instead of silently taking the first
+  // element object as if it were the whole answer.
+  const arraySources = [trimmed];
+  for (const match of trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    if (match[1]) arraySources.push(match[1].trim());
+  }
+  for (const source of arraySources) {
+    if (!source.startsWith("[")) continue;
+    try {
+      const parsed = JSON.parse(source) as unknown;
+      if (Array.isArray(parsed)) return { items: parsed };
+    } catch {
+      // Truncated/invalid array: fall through to object extraction + repair.
+    }
+  }
   const fenced: string[] = [];
   for (const match of trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
     if (match[1]) fenced.push(match[1].trim());

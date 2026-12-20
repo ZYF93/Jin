@@ -13,6 +13,7 @@ import {
   isToolCallRejection,
   requestHasTools,
   resilientProviderFetch,
+  parseJsonObject,
   parseRetryAfterSeconds,
   type ProviderConfig,
   type ProviderTokenUsage,
@@ -1167,5 +1168,20 @@ describe("idle timeout and Retry-After cap (mid-change 17)", () => {
       method: "POST",
     });
     await expect(response.text()).resolves.toBe("chunk-0 chunk-1 chunk-2 chunk-3 ");
+  });
+});
+
+describe("parseJsonObject shape drift", () => {
+  it("wraps a bare top-level array as {items} instead of taking element one", () => {
+    expect(parseJsonObject('[{"name":"a"},{"name":"b"}]')).toEqual({
+      items: [{ name: "a" }, { name: "b" }],
+    });
+    expect(parseJsonObject('```json\n[{"name":"a"}]\n```')).toEqual({
+      items: [{ name: "a" }],
+    });
+  });
+
+  it("still parses a normal object", () => {
+    expect(parseJsonObject('{"modules":[]}')).toEqual({ modules: [] });
   });
 });

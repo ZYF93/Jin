@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  buildL0InputText,
+  buildLspFactSlices,
   estimateArchitectureDesign,
+  estimateLspFeedTokens,
+  estimateTextTokens,
+  planL0Input,
   runArchitectureDesignAgent,
   type ArchitectureDesignInput,
 } from "./arch-agent";
@@ -260,12 +265,16 @@ describe("runArchitectureDesignAgent (layered L0/L1/facets)", () => {
       ],
     });
     const result = await runArchitectureDesignAgent(baseInput(complete));
-    expect(result.applied).toBe(false);
+    // L0 was empty too: no directory fallback, honest block; the invented
+    // L1 entity is still dropped (zero downstream calls).
+    expect(result.designed.some((node) => node.level === "L0")).toBe(false);
+    expect(result.complete).toBe(false);
     expect(result.scan.nodes.some((node) => node.name === "Ghost")).toBe(false);
   });
 
   it("drops facets whose parent L1 was not authored", async () => {
     const complete = completeStub({
+      modules: [{ path: "src", name: "src", kind: "module", responsibility: "Core." }],
       entities: [
         { name: "Router", kind: "route", responsibility: "Routes.", files: ["src/router.ts"] },
       ],
@@ -300,7 +309,7 @@ describe("runArchitectureDesignAgent (layered L0/L1/facets)", () => {
     );
   });
 
-  it("keeps the structural scan when every round yields nothing", async () => {
+  it("blocks honestly with no directory fallback when L0 yields nothing", async () => {
     const scan = scanFixture();
     const result = await runArchitectureDesignAgent({
       root: "/tmp/p",
@@ -315,11 +324,16 @@ describe("runArchitectureDesignAgent (layered L0/L1/facets)", () => {
       complete: completeStub({}),
     });
     expect(result.applied).toBe(false);
-    expect(result.scan).toBe(scan);
+    expect(result.complete).toBe(false);
+    expect(result.designed).toEqual([]);
+    expect(result.pending.l1Files).toEqual(
+      expect.arrayContaining(["src/billing.ts", "src/router.ts"]),
+    );
   });
 
   it("still applies a partial design when only L1 entities succeed", async () => {
     const complete = completeStub({
+      modules: [{ path: "src", name: "src", kind: "module", responsibility: "Core." }],
       entities: [
         {
           name: "Router",
@@ -342,6 +356,7 @@ describe("runArchitectureDesignAgent (layered L0/L1/facets)", () => {
     // `files` array. The parser must still keep the entity rather than drop
     // the whole L1 layer when `files` is absent.
     const complete = completeStub({
+      modules: [{ path: "src", name: "src", kind: "module", responsibility: "Core." }],
       entities: [
         {
           name: "BillingService",
@@ -363,6 +378,7 @@ describe("runArchitectureDesignAgent (layered L0/L1/facets)", () => {
     // The rules text fixing a Chinese answer language must be honored for the
     // structured responsibility fields, not just chat replies.
     const complete = completeStub({
+      modules: [{ path: "src", name: "src", kind: "module", responsibility: "Core." }],
       entities: [
         {
           name: "BillingService",
@@ -979,5 +995,498 @@ describe("runArchitectureDesignAgent completeness verdict (issue 10)", () => {
     const pass3 = await runArchitectureDesignAgent(input3);
     expect(pass3.complete).toBe(true);
     expect(pass3Log).toEqual([]);
+  });
+});
+
+describe("L0 tolerance, retry, LSP feeding and honest block (no fallback)", () => {
+  it("accepts shape drift: trailing slash, directories/description aliases, map form", async () => {
+    const complete = async (system: string) => {
+      if (/L0 module layer/i.test(system)) {
+        return {
+          modules: {
+            core: { directories: ["src/"], description: "Billing and routing." },
+          },
+        } as never;
+      }
+      if (/L1 entity layer/i.test(system)) return { entities: [] };
+      return { facets: [] };
+    };
+    const result = await runArchitectureDesignAgent(baseInput(complete as never));
+    const l0 = result.designed.find((node) => node.level === "L0");
+    expect(l0?.name).toBe("core");
+    expect(l0?.path).toBe("src");
+    expect(l0?.responsibility).toBe("Billing and routing.");
+    expect(result.l0LspSlices).toBe(1);
+  });
+
+  it("retries with compact layout when first L0 answer has empty modules", async () => {
+    let l0Calls = 0;
+    const l0Users: string[] = [];
+    const complete = async (system: string, user: string) => {
+      if (/L0 module layer/i.test(system)) {
+        l0Calls += 1;
+        l0Users.push(user);
+        if (l0Calls === 1) return { modules: [] };
+        return {
+          modules: [{ name: "src", kind: "module", paths: ["src"], responsibility: "Core." }],
+        };
+      }
+      if (/L1 entity layer/i.test(system)) return { entities: [] };
+      return { facets: [] };
+    };
+    const result = await runArchitectureDesignAgent(baseInput(complete as never));
+    expect(l0Calls).toBe(2);
+    // Retry prompt carries the drop diagnostics.
+    expect(l0Users[1]).toContain("src/ (2 files)");
+    expect(result.designed.some((node) => node.level === "L0" && node.name === "src")).toBe(true);
+    expect(result.l0LspSlices).toBe(1);
+    expect(result.warnings.join("\n")).toMatch(/缩小布局.*重试后成功/);
+  });
+
+  it("blocks with zero modules and zero downstream calls when L0 never yields usable modules", async () => {
+    let l0Calls = 0;
+    const systems: string[] = [];
+    const complete = async (system: string) => {
+      systems.push(system);
+      if (/L0 module layer/i.test(system)) {
+        l0Calls += 1;
+        // Invented paths only: every module is filtered out.
+        return {
+          modules: [
+            { name: "nope", kind: "module", paths: ["does/not/exist"], responsibility: "X." },
+          ],
+        };
+      }
+      if (/L1 entity layer/i.test(system)) {
+        return {
+          entities: [
+            {
+              name: "BillingService",
+              kind: "service",
+              responsibility: "Charges.",
+              files: ["src/billing.ts"],
+            },
+          ],
+        };
+      }
+      return { facets: [] };
+    };
+    const result = await runArchitectureDesignAgent(baseInput(complete as never));
+    expect(l0Calls).toBe(3);
+    expect(result.complete).toBe(false);
+    expect(result.failedRounds).toContain("L0");
+    // No directory fallback: zero L0 modules are invented.
+    expect(result.designed.some((node) => node.level === "L0")).toBe(false);
+    expect(result.warnings.join("\n")).toMatch(/不生成目录兜底/);
+    // Hard gate: no usable model L0 => zero L1/facet work, files pending.
+    expect(result.designed.some((node) => node.level === "L1")).toBe(false);
+    expect(result.pending.l1Files).toEqual(
+      expect.arrayContaining(["src/billing.ts", "src/router.ts"]),
+    );
+    expect(result.modelCalls).toBe(3);
+    expect(systems.every((system) => /L0 module layer/i.test(system))).toBe(true);
+    expect(result.l0AttemptLog?.join("\n")).toMatch(/paths-filtered/);
+    const warning = result.warnings.join("\n");
+    expect(warning).toMatch(/L0 模型轮次未产出可用模块（尝试 3 次/);
+    expect(warning).toMatch(/路径不在项目目录被过滤 1 个/);
+    expect(warning).toMatch(/scan blocked at L0/);
+    expect(warning).toMatch(/L1\/facet 调用 0 次/);
+  });
+
+  it("keeps a module with missing responsibility as degraded, not dropped", async () => {
+    const complete = async (system: string) => {
+      if (/L0 module layer/i.test(system)) {
+        return { modules: [{ name: "src", kind: "module", paths: ["src"] }] };
+      }
+      if (/L1 entity layer/i.test(system)) return { entities: [] };
+      return { facets: [] };
+    };
+    const result = await runArchitectureDesignAgent(baseInput(complete as never));
+    const l0 = result.designed.find((node) => node.level === "L0");
+    expect(l0).toBeDefined();
+    expect(l0?.metadata.responsibilityMissing).toBe(true);
+    expect(l0?.metadata.semantic).toBe(false);
+    expect(result.complete).toBe(false);
+    expect(result.warnings.join("\n")).toMatch(/缺少职责说明/);
+  });
+
+  it("handles root-level files via the '.' module", async () => {
+    const input = baseInput((async (system: string) => {
+      if (/L0 module layer/i.test(system)) {
+        return {
+          modules: [{ name: "root", kind: "module", paths: ["."], responsibility: "Root files." }],
+        };
+      }
+      if (/L1 entity layer/i.test(system)) return { entities: [] };
+      return { facets: [] };
+    }) as never);
+    input.scan = {
+      ...scanFixture(),
+      files: scanFixture().files.map((file) => ({
+        ...file,
+        path: file.path.replace("src/", ""),
+      })),
+    };
+    const result = await runArchitectureDesignAgent(input);
+    const l0 = result.designed.find((node) => node.level === "L0");
+    expect(l0?.path).toBe(".");
+    expect(result.l0LspSlices).toBe(1);
+  });
+
+  const bigScan = (dirs: number) => {
+    const base = scanFixture();
+    const files = [];
+    for (let d = 0; d < dirs; d += 1) {
+      for (let f = 0; f < 2; f += 1) {
+        files.push({
+          ...base.files[0],
+          path: `pkg${d}/file${f}.ts`,
+          exports: Array.from(
+            { length: 6 },
+            (_, i) => `exportSymbol${d}_${f}_${i}WithLongPaddingName`,
+          ),
+          imports: [`../pkg${(d + 1) % dirs}/file0`],
+          members: [{ name: `member${d}_${f}`, kind: "method" as const }],
+        });
+      }
+    }
+    return { ...base, files };
+  };
+
+  it("slices LSP facts by directory in order, complete and bounded", () => {
+    const scan = bigScan(30);
+    const slices = buildLspFactSlices(scan as never, undefined, undefined, 2_000);
+    expect(slices.length).toBeGreaterThan(1);
+    for (const slice of slices) expect(slice.length).toBeLessThanOrEqual(2_000);
+    const joined = slices.join("\n");
+    for (let d = 0; d < 30; d += 1) expect(joined).toContain(`pkg${d}/file0.ts`);
+    // Order preserved: pkg0 appears before pkg29.
+    expect(joined.indexOf("pkg0/")).toBeLessThan(joined.indexOf("pkg29/"));
+    // Multi-turn estimate exceeds the single-message fact cost (history resend).
+    const factChars = slices.reduce((n, x) => n + x.length, 0);
+    expect(estimateLspFeedTokens(slices, 1_000)).toBeGreaterThan(Math.ceil(factChars / 3));
+    // Small project: one slice, no slicing for its own sake.
+    expect(buildLspFactSlices(scanFixture(), undefined)).toHaveLength(1);
+  });
+
+  it("feeds LSP slices over multiple messages, ack-only middle turns, L0 in final", async () => {
+    const scan = bigScan(100);
+    const histories: Array<Array<{ role: string; content: string }>> = [];
+    const maxTokensSeen: Array<number | undefined> = [];
+    const completeChat = async (
+      messages: Array<{ role: string; content: string }>,
+      options?: { maxTokens?: number; json?: boolean },
+    ): Promise<string> => {
+      histories.push(messages.map((m) => ({ role: m.role, content: String(m.content) })));
+      maxTokensSeen.push(options?.maxTokens);
+      if (!options?.json) return `ACK ${histories.length}`;
+      return JSON.stringify({
+        modules: [
+          {
+            name: "all",
+            kind: "module",
+            paths: Array.from({ length: 100 }, (_, d) => `pkg${d}`),
+            responsibility: "Everything.",
+          },
+        ],
+      });
+    };
+    const result = await runArchitectureDesignAgent({
+      ...baseInput(completeStub({ entities: [], facets: [] })),
+      provider: {
+        kind: "openai-compatible",
+        baseUrl: "https://x/v1",
+        model: "m",
+        apiKey: "k",
+        contextWindow: 1_500,
+      } as never,
+      scan: scan as never,
+      completeChat: completeChat as never,
+    });
+    // Tiny context: even the coarsest level overflows 60%, so it slices.
+    expect(result.l0InputLevel).toBe(4);
+    expect(result.l0LspSlices).toBeGreaterThanOrEqual(2);
+    expect(histories.length).toBe(result.l0LspSlices);
+    // Middle turns are ack-only with tiny output budget.
+    expect(maxTokensSeen.slice(0, -1).every((n) => n === 200)).toBe(true);
+    // History accumulates: second call still carries the first slice + ack.
+    expect(histories[1].some((m) => m.content.includes("pkg0/"))).toBe(true);
+    expect(histories[1].some((m) => m.role === "assistant" && m.content.startsWith("ACK"))).toBe(
+      true,
+    );
+    // Final message carries the last slice and asks for L0 from ALL slices.
+    const finalUser =
+      histories[histories.length - 1][histories[histories.length - 1].length - 1]?.content ?? "";
+    expect(finalUser).toContain("pkg99/");
+    expect(finalUser).toContain("ALL LSP slices");
+    expect(result.designed.some((node) => node.level === "L0" && node.name === "all")).toBe(true);
+    expect(result.l0AttemptLog?.join("\n")).toMatch(/分 \d+ 片喂入/);
+  });
+
+  it("stops before feeding when the multi-turn estimate exceeds the budget", async () => {
+    const scan = bigScan(100);
+    let chatCalls = 0;
+    const result = await runArchitectureDesignAgent({
+      ...baseInput(completeStub({})),
+      provider: {
+        kind: "openai-compatible",
+        baseUrl: "https://x/v1",
+        model: "m",
+        apiKey: "k",
+        contextWindow: 1_500,
+      } as never,
+      scan: scan as never,
+      tokenBudget: 1_000,
+      completeChat: (async () => {
+        chatCalls += 1;
+        return "ACK";
+      }) as never,
+    });
+    expect(chatCalls).toBe(0);
+    expect(result.modelCalls).toBe(0);
+    expect(result.complete).toBe(false);
+    expect(result.budgetExhausted).toBe(true);
+    expect(result.designed.some((node) => node.level === "L0")).toBe(false);
+    expect(result.pending.l1Files.length).toBe(200);
+    expect(result.warnings.join("\n")).toMatch(/budget-exhausted|预算/);
+  });
+});
+
+describe("L0 input levels: full first, gradual degradation, single message first", () => {
+  const scanOf = (dirs: number, perDir = 2) => {
+    const base = scanFixture();
+    const files = [];
+    for (let d = 0; d < dirs; d += 1) {
+      for (let f = 0; f < perDir; f += 1) {
+        files.push({
+          ...base.files[0],
+          path: `pkg${d}/file${f}.ts`,
+          exports: Array.from(
+            { length: 6 },
+            (_, i) => `exportSymbol${d}_${f}_${i}WithLongPaddingName`,
+          ),
+          imports: [`../pkg${(d + 1) % dirs}/file0`],
+          members: [{ name: `member${d}_${f}`, kind: "method" as const }],
+        });
+      }
+      files.push({ ...base.files[0], path: `pkg${d}/file0.test.ts`, exports: ["testOnlySymbol"] });
+    }
+    return { ...base, files } as never;
+  };
+
+  it("prefers full facts in a single message when they fit the threshold", () => {
+    const plan = planL0Input(scanOf(100), undefined, {
+      contextWindow: 200_000,
+      intent: "README: intent here",
+    });
+    expect(plan.level).toBe(0);
+    expect(plan.slices).toHaveLength(1);
+    expect(plan.text).toContain("members:");
+    expect(plan.text).toContain("README: intent here");
+    // Test files excluded from facts, counted in the header only.
+    expect(plan.text).not.toContain("testOnlySymbol");
+    expect(plan.text).toContain("1 test files omitted");
+    expect(plan.contextWindowAssumed).toBe(false);
+  });
+
+  it("degrades one level at a time, choosing the first level that fits", () => {
+    const scan = scanOf(100);
+    const est = ([0, 1, 2, 3, 4] as const).map(
+      (l) => estimateTextTokens(buildL0InputText(scan, undefined, l)) + Math.ceil(2_000 / 3),
+    );
+    expect(est[1]).toBeLessThan(est[0]);
+    expect(est[4]).toBeLessThan(est[3]);
+    // Context sized so level 1 exactly fits but level 0 does not.
+    const ctx1 = Math.ceil(est[1] / 0.6);
+    const plan1 = planL0Input(scan, undefined, { contextWindow: ctx1 });
+    expect(plan1.level).toBe(1);
+    expect(plan1.slices).toHaveLength(1);
+    expect(plan1.text).not.toContain("members:");
+    expect(plan1.text).toContain("imports:");
+    // Context sized for level 3 (many files per directory, where aggregation
+    // actually shrinks): directory aggregation, still single message.
+    const wide = scanOf(10, 20);
+    const estWide3 =
+      estimateTextTokens(buildL0InputText(wide, undefined, 3, undefined, "README: keep me")) +
+      Math.ceil(2_000 / 3);
+    const ctx3 = Math.ceil(estWide3 / 0.6);
+    const plan3 = planL0Input(wide, undefined, { contextWindow: ctx3, intent: "README: keep me" });
+    expect(plan3.level).toBe(3);
+    expect(plan3.slices).toHaveLength(1);
+    expect(plan3.text).toContain("representative:");
+    expect(plan3.text).toContain("depends-on:");
+    expect(plan3.text).toContain("README: keep me");
+  });
+
+  it("slices only when even the coarsest level overflows, sized by threshold", () => {
+    const plan = planL0Input(scanOf(100), undefined, { contextWindow: 1_500 });
+    expect(plan.level).toBe(4);
+    expect(plan.slices.length).toBeGreaterThan(1);
+    expect(plan.thresholdTokens).toBe(900);
+  });
+
+  it("uses preset context when known and a flagged conservative default otherwise", () => {
+    const preset = planL0Input(scanFixture(), undefined, { model: "gpt-5" });
+    expect(preset.contextWindow).toBe(400_000);
+    expect(preset.contextWindowAssumed).toBe(false);
+    const assumed = planL0Input(scanFixture(), undefined, { model: "unknown-model-xyz" });
+    expect(assumed.contextWindow).toBe(32_768);
+    expect(assumed.contextWindowAssumed).toBe(true);
+  });
+
+  it("estimate reports the chosen L0 level and context", () => {
+    const est = estimateArchitectureDesign(scanOf(100), { contextWindow: 200_000 });
+    expect(est.l0Level).toBe(0);
+    expect(est.l0Slices).toBe(1);
+    expect(est.l0ContextWindow).toBe(200_000);
+    expect(est.l0EstimatedTokens).toBeGreaterThan(0);
+  });
+
+  it("retries one level down after a truncated/invalid L0 answer", async () => {
+    let jsonCalls = 0;
+    const completeChat = async (
+      _messages: Array<{ role: string; content: string }>,
+      options?: { json?: boolean },
+    ): Promise<string> => {
+      if (!options?.json) return "ACK";
+      jsonCalls += 1;
+      if (jsonCalls === 1) return "not json at all";
+      return JSON.stringify({
+        modules: [{ name: "src", kind: "module", paths: ["src"], responsibility: "Core." }],
+      });
+    };
+    const result = await runArchitectureDesignAgent({
+      ...baseInput(completeStub({ entities: [], facets: [] })),
+      provider: {
+        kind: "openai-compatible",
+        baseUrl: "https://x/v1",
+        model: "m",
+        apiKey: "k",
+        contextWindow: 200_000,
+      } as never,
+      completeChat: completeChat as never,
+    });
+    expect(jsonCalls).toBe(2);
+    expect(result.l0InputLevel).toBe(1);
+    expect(result.designed.some((node) => node.level === "L0" && node.name === "src")).toBe(true);
+    expect(result.l0AttemptLog?.join("\n")).toMatch(/L0 输入等级 1/);
+  });
+});
+
+describe("L1 revises L0 automatically; normal scan runs to completion", () => {
+  it("applies a split revision without approval and audits it", async () => {
+    const complete = async (system: string) => {
+      if (/L0 module layer/i.test(system))
+        return {
+          modules: [{ name: "src", kind: "module", paths: ["src"], responsibility: "All." }],
+        };
+      if (/L1 entity layer/i.test(system))
+        return {
+          entities: [
+            {
+              name: "Billing",
+              kind: "service",
+              responsibility: "Charges.",
+              module: "src",
+              files: ["src/billing.ts"],
+            },
+          ],
+          l0Revisions: [
+            {
+              replaces: ["src"],
+              modules: [
+                {
+                  name: "billing-core",
+                  kind: "module",
+                  paths: ["src"],
+                  responsibility: "Billing and routing core.",
+                },
+              ],
+              reason: "src is really the billing core, not a generic bucket",
+              evidence: "src/billing.ts exports charge",
+            },
+          ],
+        };
+      return {
+        facets: [
+          {
+            parent: "Billing",
+            name: "charge",
+            kind: "method",
+            file: "src/billing.ts",
+            responsibility: "Charges.",
+          },
+        ],
+      };
+    };
+    const result = await runArchitectureDesignAgent(baseInput(complete as never));
+    expect(result.complete).toBe(true);
+    const l0 = result.designed.filter((n) => n.level === "L0");
+    expect(l0.map((n) => n.name)).toEqual(["billing-core"]);
+    expect(l0[0].metadata.l0Revision).toMatchObject({ replaces: ["src"], batch: "src" });
+    expect(result.l0Revisions?.join("\n")).toMatch(/src → billing-core/);
+    expect(result.warnings.join("\n")).toMatch(/模型自动应用，无需审批/);
+    // L1 entity remapped to the revised module.
+    expect(result.designed.find((n) => n.name === "Billing")?.metadata.module).toBe("billing-core");
+  });
+
+  it("keeps original L0 when a revision would drop coverage or is invalid", async () => {
+    const complete = async (system: string) => {
+      if (/L0 module layer/i.test(system))
+        return {
+          modules: [{ name: "src", kind: "module", paths: ["src"], responsibility: "All." }],
+        };
+      if (/L1 entity layer/i.test(system))
+        return {
+          entities: [],
+          l0Revisions: [
+            {
+              replaces: ["src"],
+              modules: [
+                { name: "nope", kind: "module", paths: ["does/not/exist"], responsibility: "X." },
+              ],
+              reason: "bad paths",
+              evidence: "none",
+            },
+          ],
+        };
+      return { facets: [] };
+    };
+    const result = await runArchitectureDesignAgent(baseInput(complete as never));
+    expect(result.designed.filter((n) => n.level === "L0").map((n) => n.name)).toEqual(["src"]);
+    expect(result.l0Revisions).toEqual([]);
+    expect(result.warnings.join("\n")).toMatch(/回修 L0 提议未应用.*保留原 L0/);
+  });
+
+  it("normal scan completes L0→L1→facets with no blocking state", async () => {
+    const result = await runArchitectureDesignAgent(
+      baseInput(
+        completeStub({
+          modules: [{ name: "src", kind: "module", paths: ["src"], responsibility: "Core." }],
+          entities: [
+            {
+              name: "Billing",
+              kind: "service",
+              responsibility: "Charges.",
+              module: "src",
+              files: ["src/billing.ts"],
+            },
+          ],
+          facets: [
+            {
+              parent: "Billing",
+              name: "charge",
+              kind: "method",
+              file: "src/billing.ts",
+              responsibility: "Charges.",
+            },
+          ],
+        }),
+      ),
+    );
+    expect(result.complete).toBe(true);
+    expect(result.pending).toEqual({ l1Files: [], facetEntities: [] });
+    expect(result.budgetExhausted).toBe(false);
+    expect(result.failedRounds).toEqual([]);
   });
 });

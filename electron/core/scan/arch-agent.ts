@@ -1,12 +1,24 @@
 import type { ArchEdgeDraft, ArchNodeDraft, L1Kind, NodeKind } from "../../../shared/arch/types";
 import type { LspFacts } from "../lsp/client";
-import type { CompletionOptions, ProviderConfig, ProviderTokenUsage } from "../agent/provider";
-import { cappedRetryAfterMs, completeJson } from "../agent/provider";
+import type {
+  CompletionOptions,
+  LlmMessage,
+  ProviderConfig,
+  ProviderTokenUsage,
+} from "../agent/provider";
+import {
+  cappedRetryAfterMs,
+  completeChat,
+  completeChatJson,
+  completeJson,
+  parseJsonObject,
+} from "../agent/provider";
 import { sleepWithSignal } from "../agent/operation";
 import { readFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import type { ScanResult } from "./scanner";
 import { stableIds } from "../ids/stable";
+import { presetFor } from "../../../shared/model-presets";
 
 /**
  * The architecture scan is an LLM-authored design, produced in three focused
@@ -50,6 +62,25 @@ const MAX_SNIPPET_FILES_PER_BATCH = 8;
 const MAX_SNIPPET_BYTES = 2_000;
 /** A round is retried this many times before its layer is left partial. */
 const ROUND_ATTEMPTS = 3;
+/**
+ * L0 input strategy (user decision): full LSP facts first, single message
+ * first. Only when the full facts would exceed the input threshold do we
+ * degrade — gradually, one detail layer at a time — and only when even the
+ * coarsest level exceeds the threshold do we slice into multiple messages
+ * (slice size derived from the threshold, not a fixed char count).
+ *
+ * Threshold = 60% of the model context window for the L0 input (system
+ * prompt included). The remaining 40% is headroom for reasoning, the L0
+ * JSON output and estimation error (chars/3 is rough); filling the window
+ * to the brim is exactly how answers get truncated.
+ */
+const L0_INPUT_CONTEXT_RATIO = 0.6;
+/** Conservative context assumption when neither settings nor presets know. */
+const L0_FALLBACK_CONTEXT_WINDOW = 32_768;
+/** Rough token estimate for code+Chinese text (conservative vs chars/3.5). */
+export function estimateTextTokens(text: string): number {
+  return Math.ceil(text.length / 3);
+}
 
 export interface ArchitectureDesignInput {
   root: string;
@@ -106,6 +137,22 @@ export interface ArchitectureDesignInput {
     pending: ArchDesignPending;
     attempted: ArchDesignAttempted;
   }) => void | Promise<void>;
+  /**
+   * Override the multi-turn chat primitive (tests): receives the full
+   * message history (system + fed LSP slices + acks) and returns raw text.
+   * Defaults to the provider's completeChat/completeChatJson.
+   */
+  completeChat?: (
+    messages: LlmMessage[],
+    options?: {
+      temperature?: number;
+      maxTokens?: number;
+      json?: boolean;
+      signal?: AbortSignal;
+      onUsage?: (u: ProviderTokenUsage) => void;
+      onJsonRepair?: () => void;
+    },
+  ) => Promise<string>;
   /** Override the completion primitive (tests). Defaults to completeJson. */
   complete?: (
     system: string,
@@ -146,6 +193,17 @@ export interface ArchDesignAttempted {
 
 export interface ArchDesignEstimate {
   files: number;
+  /** LSP fact slices L0 will be fed over (1 = single message). */
+  l0Slices: number;
+  /** L0 input degradation level chosen (0 = full facts). */
+  l0Level: L0InputLevel;
+  l0LevelLabel: string;
+  /** Estimated L0 input tokens at the chosen level. */
+  l0EstimatedTokens: number;
+  /** Context window the threshold was derived from. */
+  l0ContextWindow: number;
+  /** True when the context window is a conservative assumption, not known. */
+  l0ContextWindowAssumed: boolean;
   l1Rounds: number;
   facetRounds: number;
   estimatedTokens: number;
@@ -153,19 +211,45 @@ export interface ArchDesignEstimate {
 
 /**
  * Rough pre-scan cost estimate so the user hears the scale before tokens
- * burn: L0 once, L1 in file batches, facets in entity batches (entities
+ * burn: L0 LSP feeding (multi-message when facts overflow one slice,
+ * history re-send included), L1 in file batches, facets in entity batches (entities
  * approximated as files/2). Per-round prompt+output is estimated from batch
  * size; the hard stop is the token budget, this is only the heads-up.
  */
-export function estimateArchitectureDesign(scan: ScanResult): ArchDesignEstimate {
+export function estimateArchitectureDesign(
+  scan: ScanResult,
+  options: {
+    contextWindow?: number;
+    model?: string;
+    lspFacts?: LspFacts;
+    root?: string;
+  } = {},
+): ArchDesignEstimate {
   const files = scan.files.length;
   const l1Rounds = Math.max(1, Math.ceil(files / L1_BATCH_FILES));
   const facetRounds = Math.ceil(files / 2 / FACET_BATCH_ENTITIES);
+  const plan = planL0Input(scan, options.lspFacts, {
+    contextWindow: options.contextWindow,
+    model: options.model,
+    intent: options.root ? readProjectIntent(options.root) : undefined,
+    systemChars: 2_000,
+  });
   const estimatedTokens =
-    8_000 +
+    estimateLspFeedTokens(plan.slices, 2_000) +
     l1Rounds * (L1_BATCH_FILES * 160 + 4_000) +
     facetRounds * (FACET_BATCH_ENTITIES * 220 + 3_000);
-  return { files, l1Rounds, facetRounds, estimatedTokens };
+  return {
+    files,
+    l0Slices: plan.slices.length,
+    l0Level: plan.level,
+    l0LevelLabel: plan.levelLabel,
+    l0EstimatedTokens: plan.estimatedTokens,
+    l0ContextWindow: plan.contextWindow,
+    l0ContextWindowAssumed: plan.contextWindowAssumed,
+    l1Rounds,
+    facetRounds,
+    estimatedTokens,
+  };
 }
 
 export interface ArchitectureDesignResult {
@@ -192,6 +276,23 @@ export interface ArchitectureDesignResult {
   attempted: ArchDesignAttempted;
   /** True when the token budget stopped the pass. */
   budgetExhausted: boolean;
+  /** LSP fact slices fed to the model for L0 (1 = single message). */
+  l0LspSlices?: number;
+  /** L0 input degradation level used (0 = full facts). */
+  l0InputLevel?: L0InputLevel;
+  l0InputLevelLabel?: string;
+  /** Estimated L0 input tokens at the level used. */
+  l0InputEstimatedTokens?: number;
+  /** Context window the L0 threshold was derived from. */
+  l0ContextWindow?: number;
+  /** True when the context window was a conservative assumption. */
+  l0ContextWindowAssumed?: boolean;
+  /** Per-attempt L0 diagnosis log (category + detail), for the warning UI. */
+  l0AttemptLog?: string[];
+  /** Audit list of L1-driven L0 revisions applied (no user approval). */
+  l0Revisions?: string[];
+  /** Total model calls this pass (JSON repairs included). */
+  modelCalls?: number;
   tokensUsed: number;
   tokenBudget: number;
   summary: string;
@@ -228,13 +329,26 @@ function cleanText(value: unknown, max: number): string {
 /** Normalize a project-relative path; reject absolute/escaping paths. */
 function relPath(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const clean = value
-    .replace(/\\/g, "/")
-    .replace(/^\.\/+/, "")
+  // Tolerate common model drift: backticks/quotes around the path, Windows
+  // separators, a leading "./", duplicate slashes and a trailing slash
+  // ("src/" is how models most often write a directory).
+  let clean = value
+    .trim()
+    .replace(/^[`'"]+|[`'"]+$/g, "")
     .trim();
+  clean = clean.replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+  while (clean.startsWith("./")) clean = clean.slice(2);
+  clean = clean.replace(/\/+$/, "");
+  if (clean === ".") return ".";
   if (!clean || clean.startsWith("/") || /^[A-Za-z]:\//.test(clean)) return null;
-  if (clean.split("/").some((part) => part === "" || part === "..")) return null;
+  if (clean.split("/").some((part) => part === "" || part === "." || part === "..")) return null;
   return clean;
+}
+
+/** Does an L0 directory prefix cover a file? "." is the project root. */
+function coversPrefix(prefix: string, filePath: string): boolean {
+  if (prefix === ".") return !filePath.includes("/");
+  return filePath === prefix || filePath.startsWith(`${prefix}/`);
 }
 
 function validKindFor(level: unknown, rawKind: unknown, structuralKind?: L1Kind): NodeKind {
@@ -257,12 +371,6 @@ function asArray(value: unknown): Array<Record<string, unknown>> {
   return Array.isArray(value) ? value.filter(isRecord) : [];
 }
 
-/**
- * Parse one round's raw JSON list into validated ArchNodeDrafts. L0 is a
- * directory module/domain/layer; L1 is a *semantic* entity (a class/service/
- * component) that maps to one or more source files — not a 1:1 file node;
- * facets are exported members that belong to an L1 entity.
- */
 function modulePaths(node: ArchNodeDraft): string[] {
   const paths = new Set<string>();
   const metaPaths = node.metadata?.paths;
@@ -275,6 +383,158 @@ function modulePaths(node: ArchNodeDraft): string[] {
   return [...paths];
 }
 
+export interface L0ParseDiagnostics {
+  rawCount: number;
+  droppedNoRealPath: number;
+  droppedDuplicate: number;
+  missingResponsibility: number;
+  shape: string;
+}
+
+/**
+ * Extract the module list from an L0 round answer, tolerating shape drift:
+ * {"modules":[...]}, aliases (layers/domains/l0/items), a map keyed by module
+ * name, nested {architecture:{modules:[...]}}, or a single module object.
+ */
+function extractL0Records(raw: Record<string, unknown> | null): {
+  records: Array<Record<string, unknown>>;
+  shape: string;
+} {
+  if (!raw) return { records: [], shape: "no-response" };
+  const keys = ["modules", "layers", "domains", "l0", "items", "architecture", "result", "data"];
+  for (const key of keys) {
+    const value = raw[key];
+    if (Array.isArray(value)) return { records: value.filter(isRecord), shape: key };
+    if (isRecord(value)) {
+      const nested = extractL0Records(value);
+      if (nested.records.length > 0)
+        return { records: nested.records, shape: `${key}.${nested.shape}` };
+      const entries = Object.entries(value).filter(([, v]) => isRecord(v));
+      if (entries.length > 0) {
+        return {
+          records: entries.map(([name, v]) => ({ name, ...(v as Record<string, unknown>) })),
+          shape: `${key}-map`,
+        };
+      }
+    }
+  }
+  if (raw.paths !== undefined || raw.path !== undefined || raw.directories !== undefined) {
+    return { records: [raw], shape: "single-module" };
+  }
+  return { records: [], shape: `keys:${Object.keys(raw).slice(0, 8).join(",") || "empty"}` };
+}
+
+function firstText(raw: Record<string, unknown>, keys: string[], max: number): string {
+  for (const key of keys) {
+    const text = cleanText(raw[key], max);
+    if (text) return text;
+  }
+  return "";
+}
+
+/**
+ * Parse L0 module records with drop diagnostics, so an empty result can say
+ * WHY (no real directory path vs duplicates) instead of one opaque warning.
+ * Field aliases (directories/description/...) are accepted; a module with a
+ * real path but no responsibility is kept with an explicit placeholder and
+ * counted as degraded — it must not nuke the whole layer.
+ */
+function parseL0Nodes(
+  rawNodes: Array<Record<string, unknown>>,
+  dirSet: Set<string>,
+): { nodes: ArchNodeDraft[]; diagnostics: Omit<L0ParseDiagnostics, "shape"> } {
+  const nodes: ArchNodeDraft[] = [];
+  const seen = new Set<string>();
+  let droppedNoRealPath = 0;
+  let droppedDuplicate = 0;
+  let missingResponsibility = 0;
+  for (const raw of rawNodes) {
+    const rawPathValue =
+      raw.paths ??
+      raw.directories ??
+      raw.dirs ??
+      raw.folders ??
+      raw.path ??
+      raw.directory ??
+      raw.dir;
+    const rawPaths = Array.isArray(rawPathValue)
+      ? rawPathValue
+      : typeof rawPathValue === "string"
+        ? rawPathValue.split(",")
+        : [rawPathValue];
+    const paths = [
+      ...new Set(
+        rawPaths
+          .map((value) => relPath(value))
+          .filter((value): value is string => value !== null && dirSet.has(value)),
+      ),
+    ];
+    if (paths.length === 0) {
+      droppedNoRealPath += 1;
+      continue;
+    }
+    const name =
+      firstText(raw, ["name", "title", "label"], 64) ||
+      (paths[0] === "." ? "(root)" : (paths[0].split("/").filter(Boolean).pop() ?? paths[0]));
+    const dedupKey = name.toLowerCase();
+    if (seen.has(dedupKey)) {
+      droppedDuplicate += 1;
+      continue;
+    }
+    seen.add(dedupKey);
+    let responsibility = firstText(
+      raw,
+      ["responsibility", "description", "summary", "purpose", "role"],
+      MAX_RESPONSIBILITY,
+    );
+    const degraded = !responsibility;
+    if (degraded) {
+      missingResponsibility += 1;
+      responsibility = `目录模块 ${paths.join(", ")}（模型未给出职责说明，待重试补全 / model gave no responsibility; pending retry).`;
+    }
+    nodes.push({
+      id: stableIds.node("module", paths.length > 1 ? `group:${dedupKey}` : paths[0]),
+      level: "L0",
+      kind: validKindFor("L0", raw.kind),
+      parentId: null,
+      name,
+      path: paths[0],
+      file: "",
+      symbol: "",
+      responsibility,
+      intentId: null,
+      status: "active",
+      metadata: {
+        origin: "scan",
+        scanned: true,
+        // Degraded placeholders are not committed semantics: the next retry
+        // must re-author L0 instead of treating the placeholder as done.
+        semantic: !degraded,
+        paths,
+        ...(degraded ? { responsibilityMissing: true } : {}),
+        ...(typeof raw.domain === "string" && raw.domain.trim()
+          ? { domain: cleanText(raw.domain, MAX_DOMAIN).toLowerCase() }
+          : {}),
+      },
+    });
+    if (nodes.length >= MAX_NODES_PER_ROUND) break;
+  }
+  return {
+    nodes,
+    diagnostics: {
+      rawCount: rawNodes.length,
+      droppedNoRealPath,
+      droppedDuplicate,
+      missingResponsibility,
+    },
+  };
+}
+
+/**
+ * Parse one round's raw JSON list into validated ArchNodeDrafts. L0 is a
+ * directory module/domain/layer; L1 is a *semantic* entity that maps to one
+ * or more source files; facets are exported members of an L1 entity.
+ */
 function parseDesignNodes(
   rawNodes: Array<Record<string, unknown>>,
   level: "L0" | "L1" | "facet",
@@ -285,52 +545,7 @@ function parseDesignNodes(
 ): ArchNodeDraft[] {
   const nodes: ArchNodeDraft[] = [];
   if (level === "L0") {
-    const seen = new Set<string>();
-    for (const raw of rawNodes) {
-      const rawPaths = Array.isArray(raw.paths) ? raw.paths : [raw.path];
-      const paths = [
-        ...new Set(
-          rawPaths
-            .map((value) => relPath(value))
-            .filter((value): value is string => value !== null && dirSet.has(value)),
-        ),
-      ];
-      if (paths.length === 0) continue;
-      const responsibility = cleanText(raw.responsibility, MAX_RESPONSIBILITY);
-      if (!responsibility) continue;
-      const kind = validKindFor("L0", raw.kind);
-      const name =
-        typeof raw.name === "string" && raw.name.trim()
-          ? raw.name.trim()
-          : (paths[0].split("/").filter(Boolean).pop() ?? paths[0]);
-      const dedupKey = name.toLowerCase();
-      if (seen.has(dedupKey)) continue;
-      seen.add(dedupKey);
-      nodes.push({
-        id: stableIds.node("module", paths.length > 1 ? `group:${dedupKey}` : paths[0]),
-        level: "L0",
-        kind,
-        parentId: null,
-        name,
-        path: paths[0],
-        file: "",
-        symbol: "",
-        responsibility,
-        intentId: null,
-        status: "active",
-        metadata: {
-          origin: "scan",
-          scanned: true,
-          semantic: true,
-          paths,
-          ...(typeof raw.domain === "string" && raw.domain.trim()
-            ? { domain: cleanText(raw.domain, MAX_DOMAIN).toLowerCase() }
-            : {}),
-        },
-      });
-      if (nodes.length >= MAX_NODES_PER_ROUND) break;
-    }
-    return nodes;
+    return parseL0Nodes(rawNodes, dirSet).nodes;
   }
 
   if (level === "L1") {
@@ -471,7 +686,8 @@ function repairParents(nodes: ArchNodeDraft[], systemId: string): ArchNodeDraft[
     }
   }
   const dirL0 = (path: string): ArchNodeDraft | null => {
-    let dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+    if (!path.includes("/")) return l0ByPath.get(".") ?? null;
+    let dir = path.slice(0, path.lastIndexOf("/"));
     while (dir) {
       const match = l0ByPath.get(dir);
       if (match) return match;
@@ -620,7 +836,8 @@ function buildArchitectureScan(structural: ScanResult, designed: ArchNodeDraft[]
     const owners = fileOwners.get(path);
     if (owners && owners.length > 0) return owners[0];
     if (l1ByPath.has(path)) return l1ByPath.get(path)!;
-    let dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+    if (!path.includes("/")) return l0ByPath.get(".") ?? null;
+    let dir = path.slice(0, path.lastIndexOf("/"));
     while (dir) {
       const match = l0ByPath.get(dir);
       if (match) return match;
@@ -694,53 +911,111 @@ function indexLspSymbols(lspFacts: LspFacts | undefined): Map<string, string[]> 
   return symbolsByPath;
 }
 
-function buildLayoutContext(
+/**
+ * Compact layout for L0 retries / very large projects: directory paths with
+ * file counts only (depth <= 3), no per-file facts. A full layout prompt on a
+ * big repo can crowd out the answer or truncate it; this keeps L0 answerable.
+ */
+function buildCompactLayoutContext(
   scan: ScanResult,
-  lspFacts: LspFacts | undefined,
   onlyPaths?: ReadonlySet<string>,
+  lspFacts?: LspFacts,
 ): string {
   const symbolsByPath = indexLspSymbols(lspFacts);
-  const byDir = new Map<
-    string,
-    { files: string[]; exports: Set<string>; imports: Set<string>; lsp: Set<string> }
-  >();
+  const byDir = new Map<string, { count: number; lsp: Set<string>; exports: Set<string> }>();
   for (const file of scan.files) {
     if (onlyPaths && !onlyPaths.has(file.path)) continue;
-    const dir = file.path.slice(0, file.path.lastIndexOf("/")) || ".";
-    const base = file.path.split("/").filter(Boolean).pop() ?? file.path;
+    const parts = file.path.split("/");
+    const dir = parts.length === 1 ? "." : parts.slice(0, Math.min(3, parts.length - 1)).join("/");
     const entry = byDir.get(dir) ?? {
-      files: [],
-      exports: new Set<string>(),
-      imports: new Set<string>(),
+      count: 0,
       lsp: new Set<string>(),
+      exports: new Set<string>(),
     };
-    if (!entry.files.includes(base)) entry.files.push(base);
-    for (const exp of file.exports.slice(0, 4)) entry.exports.add(exp);
-    for (const imp of file.imports.slice(0, 4)) entry.imports.add(imp);
-    for (const sym of (symbolsByPath.get(file.path) ?? []).slice(0, 6)) entry.lsp.add(sym);
+    entry.count += 1;
+    // LSP facts must survive compaction: they are what the model summarizes
+    // L0 from. Sample per directory so a huge repo cannot crowd them out.
+    for (const sym of (symbolsByPath.get(file.path) ?? []).slice(0, 4)) entry.lsp.add(sym);
+    for (const exp of file.exports.slice(0, 3)) entry.exports.add(exp);
     byDir.set(dir, entry);
   }
   return [...byDir.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
     .map(([dir, info]) => {
-      const parts = [`${dir}/: ${info.files.slice(0, 30).join(", ")}`];
-      if (info.lsp.size > 0) parts.push(`lsp: ${[...info.lsp].slice(0, 14).join(", ")}`);
+      const parts = [`${dir}/ (${info.count} files)`];
+      if (info.lsp.size > 0) parts.push(`lsp: ${[...info.lsp].slice(0, 10).join(", ")}`);
       else if (info.exports.size > 0)
-        parts.push(`exports: ${[...info.exports].slice(0, 10).join(", ")}`);
-      if (info.imports.size > 0) parts.push(`imports: ${[...info.imports].slice(0, 8).join(", ")}`);
+        parts.push(`exports: ${[...info.exports].slice(0, 8).join(", ")}`);
       return parts.join(" | ");
     })
     .join("\n");
 }
 
-function formatFileFacts(files: ScanResult["files"], symbolsByPath: Map<string, string[]>): string {
+/** Test files are noise for L0 module design; excluded from L0 facts. */
+export function isTestFilePath(path: string): boolean {
+  return /(^|\/)(__tests__|tests?|specs?|fixtures?)(\/|$)|\.(test|spec)\.[^.]+$/i.test(path);
+}
+
+function dirOf(path: string): string {
+  return path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ".";
+}
+
+/**
+ * Project intent (README head + package name/description). The L0 experiment
+ * showed intent text is what lets the model see the trust/main line, so it
+ * is kept at every degradation level. Bounded, read-only, best-effort.
+ */
+export function readProjectIntent(root: string): string {
+  const parts: string[] = [];
+  for (const name of ["README.md", "README.zh-CN.md", "README.txt", "README"]) {
+    try {
+      const text = readFileSync(join(root, name), "utf8").trim();
+      if (text) {
+        parts.push(`README (${name}):\n${text.slice(0, 4_000)}`);
+        break;
+      }
+    } catch {
+      // absent is fine
+    }
+  }
+  try {
+    const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+      name?: unknown;
+      description?: unknown;
+    };
+    const name = typeof pkg.name === "string" ? pkg.name : "";
+    const desc = typeof pkg.description === "string" ? pkg.description : "";
+    if (name || desc) parts.push(`package.json: ${name}${desc ? ` — ${desc}` : ""}`);
+  } catch {
+    // absent is fine
+  }
+  return parts.join("\n\n");
+}
+
+function formatFileFacts(
+  files: ScanResult["files"],
+  symbolsByPath: Map<string, string[]>,
+  level: 0 | 1 | 2 = 0,
+): string {
   return files
     .map((file) => {
+      if (level === 2) {
+        // Export/symbol names only — no imports, no members, no details.
+        const names = [
+          ...new Set(
+            [...file.exports, ...(symbolsByPath.get(file.path) ?? [])].map((n) =>
+              n.replace(/\s*\(.*\)$/, ""),
+            ),
+          ),
+        ];
+        return `${file.path} | names: ${names.slice(0, 8).join(", ") || "none"}`;
+      }
       const parts = [
         `${file.path} [${file.language}]`,
         `exports: ${file.exports.slice(0, 6).join(", ") || "none"}`,
       ];
       if (file.imports.length > 0) parts.push(`imports: ${file.imports.slice(0, 4).join(", ")}`);
-      if (file.members.length > 0)
+      if (level === 0 && file.members.length > 0)
         parts.push(
           `members: ${file.members
             .slice(0, MAX_MEMBERS_PER_FILE)
@@ -752,6 +1027,244 @@ function formatFileFacts(files: ScanResult["files"], symbolsByPath: Map<string, 
       return parts.join(" | ");
     })
     .join("\n");
+}
+
+/** Resolve a relative import specifier to a target directory (approx). */
+function importTargetDir(fromPath: string, specifier: string): string | null {
+  if (!specifier.startsWith(".")) return null;
+  const parts = dirOf(fromPath) === "." ? [] : dirOf(fromPath).split("/");
+  for (const seg of specifier.split("/")) {
+    if (seg === "." || seg === "") continue;
+    if (seg === "..") parts.pop();
+    else parts.push(seg.replace(/\.(ts|tsx|js|jsx|mts|cts|mjs|cjs|json)$/, ""));
+  }
+  parts.pop(); // file basename -> its directory
+  return parts.length > 0 ? parts.join("/") : ".";
+}
+
+/**
+ * L0 input degradation levels. Full facts first; each level filters one
+ * more detail layer instead of jumping straight to the coarsest sketch:
+ *   0 full        per-file exports/imports/members/LSP symbols
+ *   1 no-members  per-file exports/imports/LSP symbols
+ *   2 names-only  per-file export+symbol names
+ *   3 dir-agg     per-directory aggregated names + dependency counts +
+ *                 representative files
+ *   4 dir-tree    directory tree + file counts (+ intent)
+ * Project intent (README/package) is kept at every level; test files are
+ * excluded from facts at every level (counted in headers only).
+ */
+export type L0InputLevel = 0 | 1 | 2 | 3 | 4;
+export const L0_LEVEL_LABELS: Record<L0InputLevel, string> = {
+  0: "全量（每文件 exports/imports/members/LSP 符号）",
+  1: "去 members（每文件 exports/imports/LSP 符号）",
+  2: "仅名字（每文件导出/符号名）",
+  3: "目录聚合（导出名+依赖计数+代表文件）",
+  4: "目录树（目录+文件计数）",
+};
+
+export function buildL0InputText(
+  scan: ScanResult,
+  lspFacts: LspFacts | undefined,
+  level: L0InputLevel,
+  onlyPaths?: ReadonlySet<string>,
+  intent?: string,
+): string {
+  const symbolsByPath = indexLspSymbols(lspFacts);
+  const byDir = new Map<string, ScanResult["files"]>();
+  const testCountByDir = new Map<string, number>();
+  for (const file of scan.files) {
+    if (onlyPaths && !onlyPaths.has(file.path)) continue;
+    const dir = dirOf(file.path);
+    if (isTestFilePath(file.path)) {
+      testCountByDir.set(dir, (testCountByDir.get(dir) ?? 0) + 1);
+      if (!byDir.has(dir)) byDir.set(dir, []);
+      continue;
+    }
+    const list = byDir.get(dir) ?? [];
+    list.push(file);
+    byDir.set(dir, list);
+  }
+  const dirs = [...byDir.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  const blocks: string[] = [];
+  if (intent?.trim()) blocks.push(`## Project intent\n${intent.trim()}`);
+  for (const [dir, files] of dirs) {
+    const tests = testCountByDir.get(dir) ?? 0;
+    const header = `## ${dir}/ (${files.length} files${tests ? `, ${tests} test files omitted` : ""})`;
+    if (level <= 2) {
+      blocks.push(
+        files.length
+          ? `${header}\n${formatFileFacts(files, symbolsByPath, level as 0 | 1 | 2)}`
+          : header,
+      );
+    } else if (level === 3) {
+      const names = new Set<string>();
+      const deps = new Map<string, number>();
+      for (const file of files) {
+        for (const n of file.exports) names.add(n);
+        for (const sym of symbolsByPath.get(file.path) ?? [])
+          names.add(sym.replace(/\s*\(.*\)$/, ""));
+        for (const imp of file.imports) {
+          const target = importTargetDir(file.path, imp);
+          if (target && target !== dir) deps.set(target, (deps.get(target) ?? 0) + 1);
+        }
+      }
+      const reps = [...files]
+        .sort((a, b) => {
+          const entry = (f: ScanResult["files"][number]) =>
+            /(^|\/)(index|main|app)\.[^.]+$/.test(f.path) ? 0 : 1;
+          return entry(a) - entry(b) || b.bytes - a.bytes;
+        })
+        .slice(0, 3)
+        .map((f) => f.path);
+      const parts = [header];
+      if (reps.length) parts.push(`representative: ${reps.join(", ")}`);
+      if (names.size) parts.push(`names: ${[...names].slice(0, 24).join(", ")}`);
+      if (deps.size)
+        parts.push(
+          `depends-on: ${[...deps.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 8)
+            .map(([d, n]) => `${d}×${n}`)
+            .join(", ")}`,
+        );
+      blocks.push(parts.join("\n"));
+    } else {
+      blocks.push(header);
+    }
+  }
+  return blocks.join("\n\n");
+}
+
+/** Split text into slices of at most maxChars, by block then by line. */
+export function sliceL0Text(text: string, maxChars: number): string[] {
+  if (text.length <= maxChars) return [text];
+  const slices: string[] = [];
+  let current = "";
+  const pushLine = (line: string): void => {
+    if (line.length > maxChars) {
+      if (current) slices.push(current);
+      current = "";
+      for (let i = 0; i < line.length; i += maxChars) slices.push(line.slice(i, i + maxChars));
+      return;
+    }
+    if (current && current.length + line.length + 1 > maxChars) {
+      slices.push(current);
+      current = line;
+    } else {
+      current = current ? `${current}\n${line}` : line;
+    }
+  };
+  for (const block of text.split("\n\n")) {
+    if (block.length <= maxChars) {
+      if (current && current.length + block.length + 2 > maxChars) {
+        slices.push(current);
+        current = block;
+      } else {
+        current = current ? `${current}\n\n${block}` : block;
+      }
+    } else {
+      for (const line of block.split("\n")) pushLine(line);
+    }
+  }
+  if (current) slices.push(current);
+  return slices.length > 0 ? slices : [""];
+}
+
+/**
+ * Full LSP fact slices (level 0), kept for callers/tests that slice by an
+ * explicit char bound. The L0 round itself goes through planL0Input.
+ */
+export function buildLspFactSlices(
+  scan: ScanResult,
+  lspFacts: LspFacts | undefined,
+  onlyPaths?: ReadonlySet<string>,
+  maxChars: number = Number.MAX_SAFE_INTEGER,
+): string[] {
+  return sliceL0Text(buildL0InputText(scan, lspFacts, 0, onlyPaths), maxChars);
+}
+
+export interface L0InputPlan {
+  level: L0InputLevel;
+  levelLabel: string;
+  text: string;
+  /** 1 entry = single message; >1 only when even level 4 overflows. */
+  slices: string[];
+  /** Estimated input tokens (system prompt included). */
+  estimatedTokens: number;
+  contextWindow: number;
+  contextWindowAssumed: boolean;
+  /** Input token threshold (60% of context window). */
+  thresholdTokens: number;
+}
+
+/**
+ * Choose the L0 input level: full facts first, degrade one level at a time
+ * only while the estimate exceeds 60% of the context window. Context comes
+ * from provider settings, else the model preset table, else a conservative
+ * 32k assumption (flagged, never silently presented as known). Slicing into
+ * multiple messages happens only when the coarsest level still overflows;
+ * slice size is derived from the threshold.
+ */
+export function planL0Input(
+  scan: ScanResult,
+  lspFacts: LspFacts | undefined,
+  options: {
+    onlyPaths?: ReadonlySet<string>;
+    contextWindow?: number;
+    model?: string;
+    intent?: string;
+    systemChars?: number;
+    /** Start degradation at this level (retry after truncation/oversize). */
+    minLevel?: L0InputLevel;
+  } = {},
+): L0InputPlan {
+  const preset = options.model ? presetFor(options.model) : null;
+  const known =
+    typeof options.contextWindow === "number" && options.contextWindow > 0
+      ? options.contextWindow
+      : preset?.contextWindow;
+  const contextWindow = known ?? L0_FALLBACK_CONTEXT_WINDOW;
+  const thresholdTokens = Math.floor(contextWindow * L0_INPUT_CONTEXT_RATIO);
+  const systemChars = options.systemChars ?? 2_000;
+  let text = "";
+  let level: L0InputLevel = 4;
+  for (let l = options.minLevel ?? 0; l <= 4; l += 1) {
+    level = l as L0InputLevel;
+    text = buildL0InputText(scan, lspFacts, level, options.onlyPaths, options.intent);
+    if (estimateTextTokens(text) + Math.ceil(systemChars / 3) <= thresholdTokens) break;
+  }
+  const estimatedTokens = estimateTextTokens(text) + Math.ceil(systemChars / 3);
+  const slices =
+    estimatedTokens <= thresholdTokens
+      ? [text]
+      : sliceL0Text(text, Math.max(1_000, thresholdTokens * 3 - systemChars - 1_000));
+  return {
+    level,
+    levelLabel: L0_LEVEL_LABELS[level],
+    text,
+    slices,
+    estimatedTokens,
+    contextWindow,
+    contextWindowAssumed: !known,
+    thresholdTokens,
+  };
+}
+
+/**
+ * Estimated token cost of feeding `slices` over multiple turns. Chat APIs
+ * are stateless, so turn k re-sends slices 1..k plus acks: prompt cost is
+ * the sum of history prefixes, not just the fact total. Chars/3 is a rough
+ * code+Chinese average; the hard stop remains the real usage budget.
+ */
+export function estimateLspFeedTokens(slices: string[], systemChars: number): number {
+  let history = systemChars;
+  let total = 0;
+  for (const slice of slices) {
+    history += slice.length + 200; // slice + instruction/ack overhead
+    total += Math.ceil(history / 3) + 120; // prompt prefix + short ack/final share
+  }
+  return total + 2_000; // final L0 JSON output allowance
 }
 
 export async function runArchitectureDesignAgent(
@@ -776,6 +1289,7 @@ export async function runArchitectureDesignAgent(
     files.map((file) => `${file}@${fileSignature(file)}`).join("|");
   const tokenBudget = input.tokenBudget ?? DEFAULT_SCAN_TOKEN_BUDGET;
   let tokensUsed = 0;
+  let modelCalls = 0;
   let budgetExhausted = false;
   const trackUsage = (usage: ProviderTokenUsage): void => {
     tokensUsed += usage.promptTokens + usage.completionTokens;
@@ -799,6 +1313,7 @@ export async function runArchitectureDesignAgent(
     });
   const fileSet = new Set(input.scan.files.map((file) => file.path));
   const dirSet = new Set<string>();
+  if (input.scan.files.some((file) => !file.path.includes("/"))) dirSet.add(".");
   for (const file of input.scan.files) {
     let dir = file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : "";
     while (dir) {
@@ -842,35 +1357,48 @@ export async function runArchitectureDesignAgent(
     label: string,
     system: string,
     user: string,
-    options: { recordFailure?: boolean } = {},
+    options: {
+      recordFailure?: boolean;
+      maxAttempts?: number;
+      maxTokens?: number;
+      onCall?: () => void;
+      onError?: (message: string, callsUsed: number) => void;
+    } = {},
   ): Promise<Record<string, unknown> | null> => {
     let lastError = "";
     // Attempts are a budget of model calls: a JSON-repair call inside
     // completeJson consumes one too, so 3 attempts can never become 6 calls.
+    const attemptCap = options.maxAttempts ?? ROUND_ATTEMPTS;
     let callsUsed = 0;
-    while (callsUsed < ROUND_ATTEMPTS) {
+    while (callsUsed < attemptCap) {
       if (input.signal.aborted) return null;
       if (tokensUsed >= tokenBudget) {
         budgetExhausted = true;
         return null;
       }
       callsUsed += 1;
+      modelCalls += 1;
+      options.onCall?.();
       const attemptUser =
         callsUsed > 1 && lastError
           ? `${user}\n\nPrevious attempt failed: ${lastError.slice(0, 500)}\nDo not repeat that failure. Return exactly one strict JSON object matching the schema, using only paths/names present in the input.`
           : user;
       try {
         return await complete(system, attemptUser, {
+          maxTokens: options.maxTokens,
           signal: input.signal,
           onUsage: trackUsage,
           onJsonRepair: () => {
             callsUsed += 1;
+            modelCalls += 1;
+            options.onCall?.();
           },
         });
       } catch (error) {
         if (input.signal.aborted) return null;
         lastError = error instanceof Error ? error.message : String(error);
-        if (callsUsed >= ROUND_ATTEMPTS) {
+        options.onError?.(lastError, callsUsed);
+        if (callsUsed >= attemptCap) {
           if (options.recordFailure !== false) {
             failedRounds.push(label);
             warnings.push(`${label} round failed after ${callsUsed} model call(s): ${lastError}`);
@@ -939,9 +1467,7 @@ export async function runArchitectureDesignAgent(
   const l0CoversAllFiles =
     existingL0.length > 0 &&
     input.scan.files.every((file) =>
-      [...committedL0PathsEarly].some(
-        (prefix) => file.path === prefix || file.path.startsWith(`${prefix}/`),
-      ),
+      [...committedL0PathsEarly].some((prefix) => coversPrefix(prefix, file.path)),
     );
 
   // Round 1 — L0 logical modules/layers/domains (each may span one or more directories).
@@ -950,49 +1476,308 @@ export async function runArchitectureDesignAgent(
   // directories are uncovered (new code, or a partial earlier answer) the
   // round sees ONLY the uncovered layout plus the existing module names.
   const l0UncoveredFiles = input.scan.files.filter(
-    (file) =>
-      ![...committedL0PathsEarly].some(
-        (prefix) => file.path === prefix || file.path.startsWith(`${prefix}/`),
-      ),
+    (file) => ![...committedL0PathsEarly].some((prefix) => coversPrefix(prefix, file.path)),
   );
   const l0Resume = existingL0.length > 0 && l0UncoveredFiles.length > 0;
   emitProgress({ stage: "l0", current: 0, total: 1 });
-  const l0Raw = l0CoversAllFiles
-    ? null
-    : await runRound(
-        "L0",
-        systemPrompt(
-          `You design the L0 module layer of a project's architecture. Using the directory layout, exports, imports, and LSP symbols, group the code into logical L0 modules, layers, or domains. A logical L0 module or layer does NOT need to be a single directory — it may span multiple related directories (list all of them in "paths"). Output strict JSON: {"modules":[{"name":"billing","kind":"module|layer|domain","paths":["src/billing","electron/billing"],"responsibility":"one concrete sentence on what this module or layer does for the system","domain":"optional"}]}. Every path in "paths" must be a real directory from the layout. Do not restate the name.${
-            l0Resume
-              ? ` Existing modules already cover the rest of the project: ${existingL0.map((node) => node.name).join(", ")}. The layout below contains ONLY directories no existing module covers — author modules for those only, do not repeat existing modules.`
-              : ""
-          }`,
-        ),
-        JSON.stringify(
-          {
-            layout: buildLayoutContext(
-              input.scan,
-              input.lspFacts,
-              l0Resume ? new Set(l0UncoveredFiles.map((file) => file.path)) : undefined,
-            ),
-          },
-          null,
-          2,
-        ),
+  // L0 is the entry of the whole chain: its failure deadlocks everything, so
+  // it gets the strongest tolerance. The full LSP fact set is fed to the
+  // model first — sliced over multiple messages when one message cannot
+  // hold it — and only then is it asked to summarize L0. An unusable answer
+  // is retried with the drop diagnostics and a compact layout. There is NO
+  // deterministic directory fallback: a directory listing dressed as L0 is
+  // meaningless, so without a model L0 the scan honestly blocks here.
+  let l0Nodes: ArchNodeDraft[] = [];
+  let l0LspSlices = 0;
+  let l0InputLevel: L0InputLevel | undefined;
+  let l0InputEstimatedTokens: number | undefined;
+  let l0ContextWindow: number | undefined;
+  let l0ContextWindowAssumed: boolean | undefined;
+  const l0RevisionAudit: string[] = [];
+  // Hard gate: without a usable model L0, L1/facet rounds must not run at
+  // all — downstream calls without L0 are pure waste (the 18-call incident).
+  let l0GateBlocked = false;
+  let l0Attempts = 0;
+  let l0ModelCalls = 0;
+  const l0AttemptLog: string[] = [];
+  const l0Diag: { current: L0ParseDiagnostics | null } = { current: null };
+  let l0LastError = "";
+  if (!l0CoversAllFiles && !input.signal.aborted) {
+    const onlyPaths = l0Resume ? new Set(l0UncoveredFiles.map((file) => file.path)) : undefined;
+    const compactLayout = buildCompactLayoutContext(input.scan, onlyPaths, input.lspFacts);
+    const l0System = (extra: string): string =>
+      systemPrompt(
+        `You design the L0 module layer of a project's architecture. Using the directory layout, exports, imports, and LSP symbols, group the code into logical L0 modules, layers, or domains. A logical L0 module or layer does NOT need to be a single directory — it may span multiple related directories (list all of them in "paths"). Output strict JSON: {"modules":[{"name":"billing","kind":"module|layer|domain","paths":["src/billing","electron/billing"],"responsibility":"one concrete sentence on what this module or layer does for the system","domain":"optional"}]}. Every path in "paths" must be a real directory from the layout, copied exactly (no trailing slash). "modules" must be a non-empty array and every module needs a non-empty "responsibility". Do not restate the name.${
+          l0Resume
+            ? ` Existing modules already cover the rest of the project: ${existingL0.map((node) => node.name).join(", ")}. The layout below contains ONLY directories no existing module covers — author modules for those only, do not repeat existing modules.`
+            : ""
+        }${extra}`,
       );
-  emitProgress({ stage: "l0", current: 1, total: 1 });
-  let l0Nodes = parseDesignNodes(asArray(l0Raw?.modules), "L0", fileSet, dirSet, structuralByPath);
-  if (
-    !l0CoversAllFiles &&
-    l0Nodes.length === 0 &&
-    existingL0.length === 0 &&
-    !input.signal.aborted
-  ) {
-    // The round answered but produced no usable module: that is a partial
-    // design with a retry entry, not a complete architecture.
-    if (!failedRounds.includes("L0")) failedRounds.push("L0");
-    warnings.push("L0 round produced no usable modules; the architecture is incomplete.");
+    // L0 output is small but a user-set tiny maxTokens truncates it into
+    // invalid JSON; floor it (session already caps at 16000).
+    const l0MaxTokens = Math.min(16_000, Math.max(input.maxTokens ?? 4_000, 8_000));
+    const targetFiles = l0Resume ? l0UncoveredFiles : input.scan.files;
+    const classifyL0Failure = (): string => {
+      const diag = l0Diag.current;
+      if (budgetExhausted) return "budget-exhausted（预算耗尽）";
+      if (!diag) {
+        if (/json|parse|truncat|unexpected end/i.test(l0LastError))
+          return "invalid-json/truncated（输出非 JSON 或被截断）";
+        if (/429|rate limit|circuit/i.test(l0LastError)) return "rate-limited（限流）";
+        return `provider-error（模型调用失败：${l0LastError.slice(0, 120)}）`;
+      }
+      if (diag.rawCount === 0) return `empty-modules（返回空，shape=${diag.shape}）`;
+      if (diag.droppedNoRealPath >= diag.rawCount)
+        return `paths-filtered（${diag.rawCount} 个模块路径都不在项目目录内）`;
+      return `unusable（raw=${diag.rawCount}, 路径过滤=${diag.droppedNoRealPath}, 重复=${diag.droppedDuplicate}）`;
+    };
+    const tryL0 = async (layout: string, extra: string, maxAttempts: number): Promise<boolean> => {
+      l0Attempts += 1;
+      const attemptNo = l0Attempts;
+      const callsBefore = l0ModelCalls;
+      const raw = await runRound("L0", l0System(extra), JSON.stringify({ layout }, null, 2), {
+        recordFailure: false,
+        maxAttempts,
+        maxTokens: l0MaxTokens,
+        onCall: () => {
+          l0ModelCalls += 1;
+        },
+        onError: (message) => {
+          l0LastError = message;
+        },
+      });
+      const calls = l0ModelCalls - callsBefore;
+      if (!raw) {
+        l0AttemptLog.push(
+          `L0 第 ${attemptNo} 次尝试（${calls} 次模型调用）：${classifyL0Failure()}`,
+        );
+        return false;
+      }
+      return judgeL0(raw, attemptNo, calls);
+    };
+    const judgeL0 = (raw: Record<string, unknown>, attemptNo: number, calls: number): boolean => {
+      const extracted = extractL0Records(raw);
+      const parsed = parseL0Nodes(extracted.records, dirSet);
+      l0Diag.current = { ...parsed.diagnostics, shape: extracted.shape };
+      // Coverage gate: modules that cover only a sliver of the target files
+      // are not a usable L0 either — diagnose and re-ask for the rest.
+      const covered = targetFiles.filter((file) =>
+        parsed.nodes.some((node) =>
+          modulePaths(node).some((prefix) => coversPrefix(prefix, file.path)),
+        ),
+      ).length;
+      const coverage = targetFiles.length === 0 ? 1 : covered / targetFiles.length;
+      if (parsed.nodes.length > 0 && coverage < 0.5 && attemptNo < 3) {
+        l0AttemptLog.push(
+          `L0 第 ${attemptNo} 次尝试（${calls} 次模型调用）：coverage-insufficient（覆盖不足 ${covered}/${targetFiles.length} 个文件）`,
+        );
+        l0Nodes = parsed.nodes;
+        return false;
+      }
+      l0Nodes = parsed.nodes;
+      l0AttemptLog.push(
+        parsed.nodes.length > 0
+          ? `L0 第 ${attemptNo} 次尝试（${calls} 次模型调用）：成功，${parsed.nodes.length} 个模块，覆盖 ${covered}/${targetFiles.length} 个文件`
+          : `L0 第 ${attemptNo} 次尝试（${calls} 次模型调用）：${classifyL0Failure()}`,
+      );
+      return l0Nodes.length > 0;
+    };
+    /**
+     * Feed the complete LSP fact set to the model, sliced over multiple
+     * messages when needed, then ask for L0 in the final message. Middle
+     * slices only ask for a one-line ack/index so output tokens stay tiny.
+     * Cost honesty: chat APIs are stateless, every turn re-sends the whole
+     * history, so the estimate (history prefixes) is checked against the
+     * budget BEFORE feeding starts — over budget means zero calls spent and
+     * a resumable stop (raise the budget / retry; the next pass re-feeds
+     * from slice 1 because no server-side session exists to resume).
+     */
+    const tryL0Feed = async (minLevel: L0InputLevel = 0): Promise<boolean> => {
+      // Full facts first, single message first; degrade level by level only
+      // past 60% of the context window, slice only past the coarsest level.
+      const plan = planL0Input(input.scan, input.lspFacts, {
+        onlyPaths,
+        contextWindow: input.provider.contextWindow,
+        model: input.provider.model,
+        intent: readProjectIntent(input.root),
+        systemChars: 2_000,
+        minLevel,
+      });
+      const slices = plan.slices;
+      l0LspSlices = slices.length;
+      l0InputLevel = plan.level;
+      l0InputEstimatedTokens = plan.estimatedTokens;
+      l0ContextWindow = plan.contextWindow;
+      l0ContextWindowAssumed = plan.contextWindowAssumed;
+      const planNote = `L0 输入等级 ${plan.level}（${plan.levelLabel}），预估约 ${plan.estimatedTokens} tokens，上下文上限 ${plan.contextWindow}${plan.contextWindowAssumed ? "（保守假设，未知模型）" : ""}，输入阈值 ${plan.thresholdTokens}（60%），${slices.length > 1 ? `分 ${slices.length} 片喂入` : "单条消息"}`;
+      emitProgress({ stage: "l0", current: 0, total: slices.length, detail: planNote });
+      l0Attempts += 1;
+      const attemptNo = l0Attempts;
+      const callsBefore = l0ModelCalls;
+      const system = l0System(
+        slices.length > 1
+          ? ` The project's LSP facts (per-file exports, imports, members, LSP symbols, grouped by directory) will be fed to you in ${slices.length} messages. For each of the first ${slices.length - 1} messages reply with only "ACK k/${slices.length}" plus a one-line index of the directories in that slice — do not summarize yet. In the final message, using ALL slices fed so far, output the L0 JSON.`
+          : ` The user message contains the project's LSP facts at detail level ${plan.level} (${plan.levelLabel}), grouped by directory, plus project intent when available. Summarize L0 from them.`,
+      );
+      const estimate = estimateLspFeedTokens(slices, system.length);
+      if (tokensUsed + estimate > tokenBudget) {
+        budgetExhausted = true;
+        l0LastError = `LSP 喂入预估 ${estimate} tokens（${slices.length} 片，含多轮重发历史），超过本轮预算剩余 ${Math.max(0, tokenBudget - tokensUsed)}`;
+        l0AttemptLog.push(
+          `L0 第 ${attemptNo} 次尝试（0 次模型调用）：budget-exhausted（${l0LastError}；未开始喂入，调大预算或重试续跑，下次从第 1 片重喂——聊天 API 无状态，无服务端会话可续）`,
+        );
+        return false;
+      }
+      const messages: LlmMessage[] = [{ role: "system", content: system }];
+      const callTurn = async (
+        user: string,
+        isFinal: boolean,
+      ): Promise<Record<string, unknown> | string> => {
+        messages.push({ role: "user", content: user });
+        modelCalls += 1;
+        l0ModelCalls += 1;
+        const options = {
+          temperature: input.temperature ?? 0.2,
+          maxTokens: isFinal ? l0MaxTokens : 200,
+          signal: input.signal,
+          onUsage: trackUsage,
+          onJsonRepair: () => {
+            modelCalls += 1;
+            l0ModelCalls += 1;
+          },
+        };
+        if (input.completeChat) {
+          const text = await input.completeChat(messages, { ...options, json: isFinal });
+          return isFinal ? parseJsonObject(text) : text;
+        }
+        if (input.complete) {
+          // Test stub compatibility: same history, flattened to (system,last user).
+          const record = await input.complete(system, user, options);
+          return isFinal ? record : JSON.stringify(record);
+        }
+        if (isFinal) {
+          return completeChatJson(input.provider, messages, {
+            ...options,
+            phase: "scan",
+            onRetryWait: input.onRetryWait,
+          });
+        }
+        return completeChat(input.provider, messages, {
+          ...options,
+          phase: "scan",
+          onRetryWait: input.onRetryWait,
+        });
+      };
+      try {
+        for (let i = 0; i < slices.length - 1; i += 1) {
+          if (input.signal.aborted) return false;
+          if (tokensUsed >= tokenBudget) {
+            budgetExhausted = true;
+            l0AttemptLog.push(
+              `L0 第 ${attemptNo} 次尝试（${l0ModelCalls - callsBefore} 次模型调用）：budget-exhausted（已喂 ${i}/${slices.length} 片后预算耗尽；下次重试从第 1 片重喂）`,
+            );
+            return false;
+          }
+          emitProgress({
+            stage: "l0",
+            current: i,
+            total: slices.length,
+            detail: `LSP ${i + 1}/${slices.length}`,
+          });
+          const ack = await callTurn(
+            `LSP facts slice ${i + 1}/${slices.length}. Reply only "ACK ${i + 1}/${slices.length}" plus a one-line index of the directories below. Do not summarize yet.\n\n${slices[i]}`,
+            false,
+          );
+          messages.push({
+            role: "assistant",
+            content: (typeof ack === "string" ? ack : JSON.stringify(ack)).slice(0, 500),
+          });
+        }
+        emitProgress({ stage: "l0", current: slices.length, total: slices.length, detail: "L0" });
+        const raw = await callTurn(
+          `${slices.length > 1 ? `LSP facts slice ${slices.length}/${slices.length} (final).\n\n${slices[slices.length - 1]}\n\n` : `${slices[0]}\n\n`}Now, using ${slices.length > 1 ? "ALL LSP slices fed above" : "the LSP facts above"}, output the L0 module layer as strict JSON {"modules":[...]}. Every "paths" entry must be a real directory from the facts, copied exactly (no trailing slash); cover every directory; every module needs a non-empty "responsibility".`,
+          true,
+        );
+        const calls = l0ModelCalls - callsBefore;
+        l0AttemptLog.push(
+          `L0 LSP 喂入：${planNote}；${calls} 次模型调用、喂入预估约 ${estimate} tokens（含多轮重发历史）`,
+        );
+        if (plan.level > 0) {
+          warnings.push(
+            `L0 输入已降级：${planNote}。全量事实超出输入阈值才逐级筛细节，完整事实仍按模块喂给 L1。/ L0 input degraded to level ${plan.level}; full facts still feed L1 per module.`,
+          );
+        }
+        return judgeL0(raw as Record<string, unknown>, attemptNo, calls);
+      } catch (error) {
+        if (input.signal.aborted) return false;
+        l0LastError = error instanceof Error ? error.message : String(error);
+        l0AttemptLog.push(
+          `L0 第 ${attemptNo} 次尝试（${l0ModelCalls - callsBefore} 次模型调用，喂入 ${slices.length} 片）：${classifyL0Failure()}`,
+        );
+        return false;
+      }
+    };
+    let l0Ok = await tryL0Feed();
+    // Truncation/oversize diagnosis: retry once one degradation level down
+    // before falling back to the compact-layout retries.
+    if (
+      !l0Ok &&
+      !input.signal.aborted &&
+      !budgetExhausted &&
+      (l0InputLevel ?? 0) < 4 &&
+      /invalid-json|truncat|context|too long|too large|length|413/i.test(
+        `${classifyL0Failure()} ${l0LastError}`,
+      )
+    ) {
+      l0Ok = await tryL0Feed(((l0InputLevel ?? 0) + 1) as L0InputLevel);
+    }
+    if (!l0Ok && !input.signal.aborted && !budgetExhausted) {
+      const diag = l0Diag.current
+        ? `Previous answer shape="${l0Diag.current.shape}", raw modules=${l0Diag.current.rawCount}, dropped for paths not in the layout=${l0Diag.current.droppedNoRealPath}, duplicates=${l0Diag.current.droppedDuplicate}.`
+        : `Previous attempt failed: ${l0LastError.slice(0, 300)}`;
+      l0Ok = await tryL0(
+        compactLayout,
+        ` ${diag} Diagnosis: ${classifyL0Failure()}. Retry with the compact directory list below (directory + file count + LSP symbols): copy directory paths exactly as listed, cover every directory, return {"modules":[...]} with a responsibility for each.`,
+        1,
+      );
+      if (!l0Ok && !input.signal.aborted && !budgetExhausted && l0Attempts < 3) {
+        l0Ok = await tryL0(
+          compactLayout,
+          ` ${diag} Final retry: keep it minimal — one module per top-level directory listed below is acceptable. Strict JSON only: {"modules":[{"name":"...","kind":"module","paths":["<exact directory>"],"responsibility":"..."}]}.`,
+          1,
+        );
+      }
+      if (l0Ok) {
+        warnings.push(
+          `L0 首次返回不可用，缩小布局带诊断重试后成功（共尝试 ${l0Attempts} 次）。/ L0 first answer was unusable; compact-layout retry succeeded after ${l0Attempts} attempt(s).`,
+        );
+      }
+    }
+    if (!l0Ok && !input.signal.aborted) {
+      // No directory fallback: without a model L0 there is no architecture
+      // to speak of. Block honestly, queue everything as pending, and let
+      // the user retry the description or switch model.
+      l0Nodes = [];
+      l0GateBlocked = true;
+      if (!failedRounds.includes("L0")) failedRounds.push("L0");
+      const diag = l0Diag.current
+        ? `原始条目 ${l0Diag.current.rawCount} 个（shape=${l0Diag.current.shape}），因路径不在项目目录被过滤 ${l0Diag.current.droppedNoRealPath} 个，重复 ${l0Diag.current.droppedDuplicate} 个`
+        : l0LastError
+          ? `模型调用失败：${l0LastError.slice(0, 200)}`
+          : "模型无返回";
+      warnings.push(
+        `L0 模型轮次未产出可用模块（尝试 ${l0Attempts} 次；${diag}）。已阻塞后续扫描：没有模型 L0 就不跑 L1/facet，也不生成目录兜底冒充架构；全部文件已进 pending。请点「重试描述」集中重扫 L0，或换一个模型再试。` +
+          ` / L0 round produced no usable modules after ${l0Attempts} attempt(s); scan blocked at L0: no L1/facet calls were made and no directory fallback was generated — retry the description to re-author L0, or switch model. Architecture is incomplete.` +
+          `\n${l0AttemptLog.join("\n")}\nL0 共 ${l0ModelCalls} 次模型调用（LSP 喂入 ${l0LspSlices} 片）；本轮总调用见完成提示。`,
+      );
+    } else if (l0Ok && (l0Diag.current?.missingResponsibility ?? 0) > 0) {
+      if (!failedRounds.includes("L0")) failedRounds.push("L0");
+      warnings.push(
+        `L0 有 ${l0Diag.current!.missingResponsibility} 个模块缺少职责说明，已用占位文本保留，架构标记为未完成，可重试补全。/ ${l0Diag.current!.missingResponsibility} L0 module(s) had no responsibility; placeholders kept, architecture incomplete, retry to fill in.`,
+      );
+    }
   }
+  emitProgress({ stage: "l0", current: 1, total: 1 });
   let l1Nodes: ArchNodeDraft[] = [];
   const l1Names = new Set<string>();
   const committedL0Names = new Set<string>();
@@ -1062,9 +1847,7 @@ export async function runArchitectureDesignAgent(
   const filesForModule = (module: ArchNodeDraft): string[] => {
     const prefixes = modulePaths(module);
     return input.scan.files
-      .filter((file) =>
-        prefixes.some((prefix) => file.path === prefix || file.path.startsWith(`${prefix}/`)),
-      )
+      .filter((file) => prefixes.some((prefix) => coversPrefix(prefix, file.path)))
       .map((file) => file.path);
   };
   const ingestL1 = (
@@ -1097,7 +1880,17 @@ export async function runArchitectureDesignAgent(
     label: string;
   }
   const l1Batches: L1Batch[] = [];
-  for (const module of l0Nodes) {
+  if (l0GateBlocked) {
+    // Hard gate: zero downstream model calls without a usable model L0.
+    for (const file of input.scan.files) {
+      if (!committedL1Files.has(file.path) && !l1Attempted(file.path))
+        pending.l1Files.push(file.path);
+    }
+    warnings.push(
+      `L0 硬门已阻塞：本轮共 ${modelCalls} 次模型调用（全部花在 L0），L1/facet 调用 0 次。待 L0 成功后从 pending 续跑 ${pending.l1Files.length} 个文件。/ L0 gate blocked: ${modelCalls} model call(s) this pass, all on L0; zero L1/facet calls.`,
+    );
+  }
+  for (const module of l0GateBlocked ? [] : l0Nodes) {
     const uncovered = uncoveredFilesForModule(module);
     for (let i = 0; i < uncovered.length; i += L1_BATCH_FILES) {
       l1Batches.push({
@@ -1111,14 +1904,12 @@ export async function runArchitectureDesignAgent(
   const coveredPrefixes = new Set<string>();
   for (const module of l0Nodes)
     for (const prefix of modulePaths(module)) coveredPrefixes.add(prefix);
-  const ungroupedFiles = input.scan.files
+  const ungroupedFiles = (l0GateBlocked ? [] : input.scan.files)
     .filter(
       (file) =>
         !committedL1Files.has(file.path) &&
         !l1Attempted(file.path) &&
-        ![...coveredPrefixes].some(
-          (prefix) => file.path === prefix || file.path.startsWith(`${prefix}/`),
-        ),
+        ![...coveredPrefixes].some((prefix) => coversPrefix(prefix, file.path)),
     )
     .map((file) => file.path);
   for (let i = 0; i < ungroupedFiles.length; i += L1_BATCH_FILES) {
@@ -1147,8 +1938,16 @@ export async function runArchitectureDesignAgent(
   }
 
   const l1Prompt = systemPrompt(
-    `You design the L1 entity layer for the provided L0 modules. Using the files, exports, imports, LSP symbols, and any read-only file snippets, identify the semantic L1 units (classes, services, components, hooks, repositories, routes, stores, types, tables) under each L0 module. Each entity is one logical unit (which may map to one or multiple files), NOT a raw 1:1 file mirror. For each, choose its kind (component/hook/entity/service/repository/route/store/type/module/function/table/schema/config), write one concrete sentence on what it does, list its real file(s), and set "module" to the owning L0 module's "name". Output strict JSON: {"entities":[{"name":"…","kind":"service","responsibility":"…","module":"…","files":["…"]}]}. Use only file paths present in the input.`,
+    `You design the L1 entity layer for the provided L0 modules. Using the files, exports, imports, LSP symbols, and any read-only file snippets, identify the semantic L1 units (classes, services, components, hooks, repositories, routes, stores, types, tables) under each L0 module. Each entity is one logical unit (which may map to one or multiple files), NOT a raw 1:1 file mirror. For each, choose its kind (component/hook/entity/service/repository/route/store/type/module/function/table/schema/config), write one concrete sentence on what it does, list its real file(s), and set "module" to the owning L0 module's "name". Output strict JSON: {"entities":[{"name":"…","kind":"service","responsibility":"…","module":"…","files":["…"]}]}. Use only file paths present in the input. If the full file facts contradict an L0 module (it should split or merge, its responsibility is wrong, a directory belongs elsewhere, or a module is missing), you may revise L0 directly — no user approval is needed during scan. Add "l0Revisions":[{"replaces":["<existing L0 module name>"],"modules":[{"name":"…","kind":"module|layer|domain","paths":["<real directory>"],"responsibility":"…"}],"reason":"what L0 got wrong","evidence":"which files/facts show it"}]. A split replaces one module with several, a merge replaces several with one, an addition uses "replaces":[]. Only revise when the evidence in THIS batch is concrete; omit l0Revisions otherwise. Revisions change architecture description only, never code.`,
   );
+  interface L0RevisionProposal {
+    replaces: string[];
+    modules: Array<Record<string, unknown>>;
+    reason: string;
+    evidence: string;
+    batch: string;
+  }
+  const l0RevisionProposals: L0RevisionProposal[] = [];
   const runL1Batch = async (batch: L1Batch): Promise<void> => {
     const fileSetBatch = new Set(batch.files);
     const batchFiles = input.scan.files.filter((file) => fileSetBatch.has(file.path));
@@ -1170,11 +1969,18 @@ export async function runArchitectureDesignAgent(
       l1Prompt,
       JSON.stringify(
         {
+          // L1/facet rounds are fresh calls — the model does not "remember"
+          // the L0 LSP feeding. What carries over is explicit: the authored
+          // L0 modules plus a per-module LSP symbol digest, and each batch's
+          // own per-file LSP facts below.
           modules: batch.modules.map((module) => ({
             name: module.name,
             kind: module.kind,
             paths: modulePaths(module),
             responsibility: module.responsibility,
+            lspSymbols: [
+              ...new Set(filesForModule(module).flatMap((path) => symbolsByPath.get(path) ?? [])),
+            ].slice(0, 24),
           })),
           files: formatFileFacts(batchFiles, symbolsByPath),
           ...(Object.keys(snippets).length ? { snippets } : {}),
@@ -1186,6 +1992,17 @@ export async function runArchitectureDesignAgent(
     );
     if (raw) {
       ingestL1(raw, batch.modules.length === 1 ? batch.modules[0] : null);
+      for (const rev of asArray(raw.l0Revisions)) {
+        l0RevisionProposals.push({
+          replaces: Array.isArray(rev.replaces)
+            ? rev.replaces.filter((x): x is string => typeof x === "string")
+            : [],
+          modules: asArray(rev.modules),
+          reason: cleanText(rev.reason, 280),
+          evidence: cleanText(rev.evidence, 280),
+          batch: batch.label,
+        });
+      }
       // The batch was answered: every file in it is done, even ones the
       // model claimed no entity for. Recorded so no later pass re-offers them.
       for (const path of batch.files) attempted.l1Files[path] = fileSignature(path);
@@ -1227,6 +2044,97 @@ export async function runArchitectureDesignAgent(
     await commitProgress([...l0Nodes, ...l1Nodes, ...facetNodes], false);
   }
 
+  // L1 → L0 revision channel: proposals from every batch are merged and
+  // applied ONCE here (never mid-batch, so batches cannot flip-flop L0
+  // under each other). No user approval: scan is description-only. Each
+  // existing module may be revised at most once per pass; conflicting or
+  // invalid proposals are skipped with a warning and the original L0 kept.
+  // A revision must not reduce file coverage. Applied revisions are
+  // audited in warnings, the result, and the new nodes' metadata (which
+  // lands in the WAL snapshot with the design).
+  if (!l0GateBlocked && l0RevisionProposals.length > 0) {
+    const coveredCount = (mods: ArchNodeDraft[]): number =>
+      input.scan.files.filter((file) =>
+        mods.some((m) => modulePaths(m).some((prefix) => coversPrefix(prefix, file.path))),
+      ).length;
+    const revisedNames = new Set<string>();
+    const seenProposals = new Set<string>();
+    for (const proposal of l0RevisionProposals) {
+      const key = JSON.stringify([proposal.replaces, proposal.modules]);
+      if (seenProposals.has(key)) continue;
+      seenProposals.add(key);
+      const replacesLower = proposal.replaces.map((n) => n.toLowerCase());
+      const skip = (why: string): void => {
+        warnings.push(
+          `L1 回修 L0 提议未应用（批次 ${proposal.batch}，replaces=${proposal.replaces.join(",") || "∅"}）：${why}，保留原 L0。/ L1→L0 revision skipped: ${why}; original L0 kept.`,
+        );
+      };
+      if (replacesLower.some((n) => revisedNames.has(n))) {
+        skip("与本轮已应用的回修冲突（每模块每轮只回修一次）");
+        continue;
+      }
+      const targets = l0Nodes.filter((m) => replacesLower.includes(m.name.toLowerCase()));
+      if (targets.length !== proposal.replaces.length) {
+        skip("replaces 含不存在的 L0 模块");
+        continue;
+      }
+      if (proposal.modules.length > 8) {
+        skip("单次回修模块数超过 8");
+        continue;
+      }
+      const parsed = parseL0Nodes(proposal.modules, dirSet);
+      if (
+        parsed.nodes.length !== proposal.modules.length ||
+        parsed.diagnostics.missingResponsibility > 0
+      ) {
+        skip("新模块路径无效或缺职责说明");
+        continue;
+      }
+      const remaining = l0Nodes.filter((m) => !targets.includes(m));
+      const remainingNames = new Set(remaining.map((m) => m.name.toLowerCase()));
+      if (parsed.nodes.some((m) => remainingNames.has(m.name.toLowerCase()))) {
+        skip("新模块名与保留模块重名");
+        continue;
+      }
+      const candidate = [...remaining, ...parsed.nodes];
+      if (candidate.length === 0 || coveredCount(candidate) < coveredCount(l0Nodes)) {
+        skip("回修后文件覆盖率下降");
+        continue;
+      }
+      for (const node of parsed.nodes) {
+        node.metadata = {
+          ...node.metadata,
+          l0Revision: {
+            replaces: proposal.replaces,
+            reason: proposal.reason,
+            evidence: proposal.evidence,
+            batch: proposal.batch,
+          },
+        };
+      }
+      // Remap L1 entities that pointed at a replaced module.
+      for (const entity of l1Nodes) {
+        const mod = entity.metadata?.module;
+        if (typeof mod !== "string" || !replacesLower.includes(mod.toLowerCase())) continue;
+        const files = Array.isArray(entity.metadata.files)
+          ? (entity.metadata.files as string[])
+          : [];
+        const owner =
+          parsed.nodes.find((m) =>
+            files.some((f) => modulePaths(m).some((prefix) => coversPrefix(prefix, f))),
+          ) ?? parsed.nodes[0];
+        if (owner) entity.metadata.module = owner.name;
+      }
+      l0Nodes = candidate;
+      for (const n of replacesLower) revisedNames.add(n);
+      const audit = `L1 回修 L0（批次 ${proposal.batch}）：${proposal.replaces.join("+") || "∅"} → ${parsed.nodes.map((m) => m.name).join("+") || "∅"}；原因：${proposal.reason || "未说明"}；证据：${proposal.evidence || "未说明"}`;
+      l0RevisionAudit.push(audit);
+      warnings.push(`${audit}（模型自动应用，无需审批）`);
+    }
+    if (l0RevisionAudit.length > 0)
+      await commitProgress([...l0Nodes, ...l1Nodes, ...facetNodes], false);
+  }
+
   // Round 3 — facets, batched across L1 entities using LSP symbols & AST
   // members. No entity/node cap discards generated facets: batches the
   // budget cannot reach stay pending by entity name for resume.
@@ -1245,7 +2153,7 @@ export async function runArchitectureDesignAgent(
       )
       .filter(Boolean),
   );
-  for (const entity of l1Nodes) {
+  for (const entity of l0GateBlocked ? [] : l1Nodes) {
     if (entitiesWithFacets.has(entity.name.toLowerCase())) continue;
     const attemptedSig = attempted.facetEntities[entity.name];
     const entityFiles = [
@@ -1370,6 +2278,15 @@ export async function runArchitectureDesignAgent(
       pending,
       attempted,
       budgetExhausted,
+      l0LspSlices,
+      l0InputLevel,
+      l0InputLevelLabel: l0InputLevel !== undefined ? L0_LEVEL_LABELS[l0InputLevel] : undefined,
+      l0InputEstimatedTokens,
+      l0ContextWindow,
+      l0ContextWindowAssumed,
+      l0AttemptLog,
+      l0Revisions: l0RevisionAudit,
+      modelCalls,
       tokensUsed,
       tokenBudget,
       summary: "Architecture design produced no usable design.",
@@ -1394,6 +2311,15 @@ export async function runArchitectureDesignAgent(
     pending,
     attempted,
     budgetExhausted,
+    l0LspSlices,
+    l0InputLevel,
+    l0InputLevelLabel: l0InputLevel !== undefined ? L0_LEVEL_LABELS[l0InputLevel] : undefined,
+    l0InputEstimatedTokens,
+    l0ContextWindow,
+    l0ContextWindowAssumed,
+    l0AttemptLog,
+    l0Revisions: l0RevisionAudit,
+    modelCalls,
     tokensUsed,
     tokenBudget,
     summary: `Architecture designed: ${repaired.length} nodes (${l0Nodes.length} L0, ${l1Nodes.length} L1, ${facetNodes.length} facets).`,
