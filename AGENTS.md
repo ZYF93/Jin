@@ -29,3 +29,32 @@ release. Add a tool name to select part of the graph. For example, run
 - [ ] If setup, runtime, or package-manager behavior looks wrong, run `vp env doctor` and include its output when asking for help.
 
 <!--VITE PLUS END-->
+
+## Verification (required after every code change)
+
+A change is not done until all three pass — a passing test suite alone
+does not prove the app builds (a missing export once shipped because
+only check + test ran):
+
+- [ ] `vp check` — format, lint, type check (0 errors).
+- [ ] `vp test` — full test suite green.
+- [ ] `pnpm build:app` — the real Electron/renderer build succeeds.
+
+Report all three results when handing work back. Build warnings that
+pre-date the change (e.g. `inlineDynamicImports` deprecation) may be
+noted, not silently fixed in unrelated work.
+
+## UI changes need logic + ripple audit
+
+When UI changes, also verify:
+
+- Logic follows the UI: every new control reads/writes real state and
+  takes effect (no decorative switches); shared state stays consistent
+  across every surface that shows it; behavior changes (timeouts,
+  defaults) are checked at their call sites.
+- Ripple surfaces: old entry points/panels for the same feature are
+  removed or deliberately kept (no duplicate stale entries); nav,
+  command palette, and shortcuts point at the new surface; i18n keys
+  exist in both languages with no orphans; IPC/preload/main/UI
+  channels line up; tests cover the new path; README is synced when
+  user-facing structure changes.

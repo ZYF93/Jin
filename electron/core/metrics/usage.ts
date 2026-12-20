@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { UsageMetrics } from "../../../shared/ipc";
 import { ulid } from "../ids/ulid";
@@ -147,6 +147,22 @@ export class UsageLedger {
     totals.totalTokens = totals.promptTokens + totals.completionTokens;
     totals.costUsd = Math.round(totals.costUsd * 1e8) / 1e8;
     return totals;
+  }
+
+  /**
+   * Reset the ledger: drop the in-memory entries AND delete the file.
+   * Deleting only the file would resurrect every entry on the next
+   * record(), which re-persists the whole in-memory list.
+   * Returns true when a file was removed.
+   */
+  clear(): boolean {
+    this.entries = [];
+    try {
+      unlinkSync(this.filePath());
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Test/debug helper: the raw, bounded ledger. */

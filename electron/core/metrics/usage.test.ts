@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
@@ -62,6 +62,31 @@ describe("UsageLedger", () => {
     mkdirSync(cachePath(root), { recursive: true });
     writeFileSync(join(cachePath(root), "usage.json"), "{not json", "utf8");
     expect(new UsageLedger(root).totals().calls).toBe(0);
+  });
+});
+
+describe("UsageLedger.clear", () => {
+  it("resets memory and file so entries cannot resurrect on next record", () => {
+    const root = tempRoot();
+    const ledger = new UsageLedger(root);
+    ledger.record(
+      "plan",
+      "model",
+      { promptTokens: 100, completionTokens: 50 },
+      { inputPerMillion: 0, outputPerMillion: 0 },
+    );
+    expect(ledger.totals().calls).toBe(1);
+    expect(ledger.clear()).toBe(true);
+    expect(ledger.totals().calls).toBe(0);
+    expect(existsSync(join(cachePath(root), "usage.json"))).toBe(false);
+    ledger.record(
+      "plan",
+      "model",
+      { promptTokens: 10, completionTokens: 0 },
+      { inputPerMillion: 0, outputPerMillion: 0 },
+    );
+    expect(new UsageLedger(root).totals().calls).toBe(1);
+    expect(new UsageLedger(root).totals().promptTokens).toBe(10);
   });
 });
 

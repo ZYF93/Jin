@@ -6,6 +6,7 @@ import type { ConstraintRule } from "../../../shared/constraints";
 import {
   evaluateAssertions,
   evaluateConstraints,
+  previewConstraintRule,
   exportedSymbols,
   importSpecifiers,
   resolveInsideRoot,
@@ -186,5 +187,38 @@ describe("evaluateConstraints", () => {
       rule({ kind: "forbidden-pattern", pattern: "lodash", enabled: false, name: "off" }),
     ]);
     expect(checks.map((check) => check.status)).toEqual(["pass", "fail"]);
+  });
+});
+
+describe("constraint preview and intercept counting", () => {
+  it("previews scan-based rules without enabling them", () => {
+    const preview = previewConstraintRule(
+      root,
+      rule({ kind: "forbidden-import", from: "src/ui", to: "db" }),
+    );
+    expect(preview.hits).toBe(2);
+    expect(preview.detail).toContain("src/ui/view.ts");
+  });
+
+  it("never executes command rules in preview", () => {
+    const preview = previewConstraintRule(
+      root,
+      rule({ kind: "command", command: 'node -e "process.exit(1)"' }),
+    );
+    expect(preview.hits).toBeNull();
+  });
+
+  it("reports intercepts only for failing enabled rules", async () => {
+    const intercepted: string[] = [];
+    await evaluateConstraints(
+      root,
+      [
+        rule({ kind: "forbidden-pattern", pattern: "lodash", name: "hit" }),
+        rule({ kind: "forbidden-pattern", pattern: "no-such-text", name: "clean" }),
+        rule({ kind: "forbidden-pattern", pattern: "lodash", name: "off", enabled: false }),
+      ],
+      { onIntercept: (rule) => intercepted.push(rule.name) },
+    );
+    expect(intercepted).toEqual(["hit"]);
   });
 });

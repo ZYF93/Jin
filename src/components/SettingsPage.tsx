@@ -23,7 +23,7 @@ import type { AppSettings, ProviderModel, SettingsPatch, ToolAuditEntry } from "
 import { useT } from "../lib/i18n";
 import { copyText, errorMessage, formatCount } from "../lib/utils";
 import { useJin } from "../state/useJin";
-import { ConstraintLibrarySection } from "./ConstraintPanel";
+import { ConstraintLibrarySection } from "./ConstraintLibrary";
 import { RulesSection, TeamTab, ToolsTab, updateStatusText } from "./SettingsDialog";
 import { SectionLabel, Spinner, ToggleSwitch } from "./ui";
 
@@ -32,7 +32,7 @@ import { SectionLabel, Spinner, ToggleSwitch } from "./ui";
  * Every control saves immediately through the existing SettingsPatch channel;
  * there is no save button. Text/number fields commit on blur/Enter, secrets
  * are write-only (never echoed), and the constraint library is the same
- * ConstraintState the left panel and dynamic feed read.
+ * ConstraintState the dynamic feed reads.
  */
 
 export type { SettingsCategory } from "./settings-page-model";
@@ -321,6 +321,8 @@ interface SectionProps {
   settings: AppSettings;
   lang: Lang;
   save: (patch: SettingsPatch) => void;
+  /** Awaitable save for flows that must only report success after it lands. */
+  saveAsync: (patch: SettingsPatch) => Promise<boolean>;
 }
 
 function ModelSection({ settings, lang, save }: SectionProps) {
@@ -861,8 +863,8 @@ function SafetySection({ settings, lang, save }: SectionProps) {
           title={L(lang, "启动冒烟检查", "Startup smoke check")}
           desc={L(
             lang,
-            "验收时在隔离区短时启动 start/dev 脚本探活 8 秒，只判存活。默认关（可能占端口、写文件、要真实凭证）。",
-            "Briefly launch start/dev in isolation during acceptance; liveness only. Default off.",
+            "验收时在隔离区短时启动 start/dev 脚本探活，固定 8 秒（不受命令超时设置影响），只判存活。默认关（可能占端口、写文件、要真实凭证）。",
+            "Briefly launch start/dev in isolation during acceptance; fixed 8s probe (not governed by the command timeout), liveness only. Default off.",
           )}
         >
           <Segmented
@@ -989,8 +991,8 @@ function SafetySection({ settings, lang, save }: SectionProps) {
           title={L(lang, "命令超时", "Command timeout")}
           desc={L(
             lang,
-            "单条 shell/检查命令最长跑多久，超时杀掉并把输出尾巴给模型。默认 120 秒，范围 5–600。",
-            "Per shell/check command cap; killed on timeout with output tail. Default 120s, range 5–600.",
+            "覆盖 Agent shell 与约束/断言命令：单条最长跑多久，超时杀掉并把输出尾巴给模型。默认 120 秒，范围 5–600。项目检查（typecheck/test/lint）取 max(此值, 180 秒)，不会被调得更严；启动冒烟固定探活 8 秒，不受此值影响。",
+            "Covers agent shell and constraint/assertion commands; killed on timeout with output tail. Default 120s, range 5–600. Project checks (typecheck/test/lint) use max(this, 180s) and are never tightened by it; the startup smoke probe is fixed at 8s.",
           )}
         >
           <CommitNumber
@@ -1122,10 +1124,13 @@ function ScanSection({ settings, lang, save }: SectionProps) {
             "Checkpoints per batch; resume never redoes finished work. Always on — disabling would only re-burn tokens.",
           )}
         >
-          <span className="flex items-center gap-1.5 text-[11.5px] text-[var(--faint)]">
+          <span
+            className="flex items-center gap-1.5 text-[11.5px] text-[var(--faint)]"
+            role="note"
+            aria-label={L(lang, "断点续跑恒开，不可关闭", "Checkpoint resume is always on")}
+          >
             <Lock size={11} />
             {L(lang, "恒开", "Always on")}
-            <ToggleSwitch checked label="resume" onToggle={() => undefined} />
           </span>
         </Row>
         <Row
@@ -1339,7 +1344,7 @@ function GitSection({ settings, lang, save, onClose }: SectionProps & { onClose?
 const SHORTCUTS: Array<[string, string, string]> = [
   ["⌘K", "命令面板", "Command palette"],
   ["⌘O", "打开项目", "Open project"],
-  ["⌘⇧N", "新需求", "New requirement"],
+  ["⌘⇧N", "新建项目", "New project"],
   ["⌘⇧S", "扫描", "Scan"],
   ["⌘⇧⏎", "批准并实现", "Approve & implement"],
   ["⌘,", "设置", "Settings"],
@@ -1472,7 +1477,7 @@ function LookSection({ settings, lang, save }: SectionProps) {
   );
 }
 
-function DataSection({ settings, lang, save }: SectionProps) {
+function DataSection({ settings, lang, save, saveAsync }: SectionProps) {
   const t = useT();
   const app = useJin((state) => state.app);
   const update = useJin((state) => state.update);
@@ -1501,7 +1506,14 @@ function DataSection({ settings, lang, save }: SectionProps) {
     anchor.download = "jin-settings.json";
     anchor.click();
     URL.revokeObjectURL(url);
-    notify("success", L(lang, "配置已导出（不含密钥）", "Config exported (no keys)"));
+    notify(
+      "success",
+      L(
+        lang,
+        "配置已导出（不含密钥与疑似密钥的请求头）",
+        "Config exported (no keys or secret-looking headers)",
+      ),
+    );
   };
 
   const importConfig = async (file: File): Promise<void> => {
@@ -1511,13 +1523,18 @@ function DataSection({ settings, lang, save }: SectionProps) {
         setDataMessage(L(lang, "这不是 Jin 导出的配置文件。", "Not a Jin settings export."));
         return;
       }
-      save(patch);
+      // Only claim success after the save actually landed; the patch also
+      // clears the stored provider/search keys so an old key is never sent
+      // to the imported endpoint.
+      const saved = await saveAsync(patch);
       setDataMessage(
-        L(
-          lang,
-          "配置已导入。密钥不在文件里，Provider 密钥需在本机重新填。",
-          "Imported. Keys are not in the file; re-enter the provider key on this machine.",
-        ),
+        saved
+          ? L(
+              lang,
+              "配置已导入，本机旧的 Provider/搜索密钥已清除。密钥不在文件里，请为新配置重新填。",
+              "Imported; previously stored provider/search keys were cleared. Keys are not in the file — re-enter them for the imported config.",
+            )
+          : L(lang, "导入失败，配置未生效。", "Import failed; nothing was applied."),
       );
     } catch (error) {
       setDataMessage(errorMessage(error));
@@ -1565,7 +1582,7 @@ function DataSection({ settings, lang, save }: SectionProps) {
               [
                 L(lang, "一次通过率", "First-pass rate"),
                 rate(delivery.firstPassRate),
-                `${delivery.passed}/${delivery.passed + delivery.failed} ${L(lang, "任务", "tasks")}`,
+                `${delivery.firstPass}/${delivery.completed} ${L(lang, "任务", "tasks")}`,
               ],
               [
                 L(lang, "平均 token/任务", "Avg tokens/task"),
@@ -1698,8 +1715,8 @@ function DataSection({ settings, lang, save }: SectionProps) {
           title={L(lang, "导出配置", "Export config")}
           desc={L(
             lang,
-            "导出全部设置（不含 API key/搜索密钥）为 JSON，换机器导入即用。档案一并导出但不带密钥。",
-            "All settings as JSON, without any keys. Profiles export keyless.",
+            "导出全部设置（不含 API key/搜索密钥，疑似密钥的自定义请求头如 Authorization 也会剥离）为 JSON，换机器导入即用。档案一并导出但不带密钥。",
+            "All settings as JSON, without any keys; secret-looking custom headers (e.g. Authorization) are stripped. Profiles export keyless.",
           )}
         >
           <button type="button" className="btn h-8 text-[11.5px]" onClick={exportConfig}>
@@ -1713,8 +1730,8 @@ function DataSection({ settings, lang, save }: SectionProps) {
           title={L(lang, "导入配置", "Import config")}
           desc={L(
             lang,
-            "导入 Jin 导出的 JSON，立即生效。文件不含密钥，导入后需重新填 Provider 密钥。",
-            "Import a Jin export; applies instantly. Re-enter keys afterwards.",
+            "导入 Jin 导出的 JSON，立即生效。导入会清除本机已存的 Provider/搜索密钥（避免旧密钥发往新地址），导入后需重新填。",
+            "Import a Jin export; applies instantly and clears stored provider/search keys so an old key never goes to the new endpoint. Re-enter keys afterwards.",
           )}
         >
           <span>
@@ -1786,8 +1803,8 @@ function DataSection({ settings, lang, save }: SectionProps) {
           title={L(lang, "清理缓存", "Clear cache")}
           desc={L(
             lang,
-            "删扫描 checkpoint/清单与度量/用量缓存，下次打开重新扫、度量从零。WAL、约束、聊天记录不受影响。",
-            "Delete scan checkpoint/manifest and metrics/usage cache. WAL, constraints and chat are untouched.",
+            "删扫描 checkpoint/清单与度量/用量缓存，度量与用量清零。WAL 里的语义节点保留，下次扫描在此基础上续跑补齐，不是从零重扫。WAL、约束、聊天记录不受影响。",
+            "Delete scan checkpoint/manifest and metrics/usage cache; metrics and usage reset to zero. Semantic nodes in the WAL are kept, so the next scan resumes from them instead of starting over. WAL, constraints and chat are untouched.",
           )}
         >
           {confirmClear ? (
@@ -1858,26 +1875,27 @@ export function SettingsPage({
 }) {
   const app = useJin((state) => state.app);
   const saveSettings = useJin((state) => state.saveSettings);
-  const [category, setCategory] = useState<SettingsCategory>(initialCategory);
+  const setSettingsCategory = useJin((state) => state.setSettingsCategory);
+  const [category, setCategoryLocal] = useState<SettingsCategory>(initialCategory);
+  const setCategory = (next: SettingsCategory): void => {
+    setCategoryLocal(next);
+    // Keep the store in sync so the rail's shield/gear/tools active state
+    // follows in-page category switches, not just the entry point.
+    setSettingsCategory(next);
+  };
   const [query, setQuery] = useState("");
   const settings = app?.settings;
   const lang: Lang = settings?.language === "zh" ? "zh" : "en";
   const pendingConstraints = app?.constraints.proposals.length ?? 0;
 
   useEffect(() => {
-    setCategory(initialCategory);
+    setCategoryLocal(initialCategory);
   }, [initialCategory]);
-
-  const fontScale = settings?.ui.fontScale ?? 1;
-  useEffect(() => {
-    // Whole-UI scale; parent should also apply this on app start.
-    (document.documentElement.style as CSSStyleDeclaration & { zoom: string }).zoom =
-      String(fontScale);
-  }, [fontScale]);
 
   const save = (patch: SettingsPatch): void => {
     void saveSettings(patch);
   };
+  const saveAsync = (patch: SettingsPatch): Promise<boolean> => saveSettings(patch);
 
   const results = useMemo(() => filterSettingsEntries(SETTINGS_ENTRIES, query), [query]);
   const meta = CATEGORY_META.find((entry) => entry.id === category) ?? CATEGORY_META[0];
@@ -1892,7 +1910,7 @@ export function SettingsPage({
     );
   }
 
-  const sectionProps: SectionProps = { settings, lang, save };
+  const sectionProps: SectionProps = { settings, lang, save, saveAsync };
 
   return (
     <div className="flex h-full min-h-0">

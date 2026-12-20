@@ -180,6 +180,12 @@ export function constraintAlreadyKnown(file: ConstraintStoreFile, rule: Constrai
       enabled: _enabled,
       source: _source,
       createdAt: _createdAt,
+      approvedBy: _approvedBy,
+      approvedAt: _approvedAt,
+      disabledAt: _disabledAt,
+      disabledReason: _disabledReason,
+      interceptCount: _interceptCount,
+      lastInterceptAt: _lastInterceptAt,
       ...rest
     } = candidate;
     return JSON.stringify(rest);

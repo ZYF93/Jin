@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
@@ -75,6 +75,8 @@ describe("summarizeTaskMetrics", () => {
     expect(summary.cancelled).toBe(1);
     // 1 first-pass of 3 completed (cancelled excluded from the denominator).
     expect(summary.firstPassRate).toBeCloseTo(1 / 3);
+    expect(summary.firstPass).toBe(1);
+    expect(summary.completed).toBe(3);
     expect(summary.averageTokensPerTask).toBe(Math.round(6500 / 4));
     expect(summary.averageRepairRounds).toBe(0.75);
     expect(summary.requestChanges).toBe(2);
@@ -117,6 +119,20 @@ describe("TaskMetricsLedger", () => {
     expect(reloaded.summary().firstPassRate).toBe(1);
     expect(reloaded.summary().undos).toBe(1);
     expect(reloaded.summary().since).not.toBeNull();
+  });
+
+  it("clear resets memory and file so events cannot resurrect", () => {
+    const root = fixture();
+    const ledger = new TaskMetricsLedger(root);
+    ledger.record({ kind: "undo", versionId: "v1" });
+    expect(ledger.summary().undos).toBe(1);
+    expect(ledger.clear()).toBe(true);
+    expect(ledger.summary()).toEqual(EMPTY_DELIVERY_METRICS);
+    expect(existsSync(join(root, ".jin", "cache", "task-metrics.json"))).toBe(false);
+    ledger.record({ kind: "request-changes", versionId: "v1" });
+    const reloaded = new TaskMetricsLedger(root);
+    expect(reloaded.summary().undos).toBe(0);
+    expect(reloaded.summary().requestChanges).toBe(1);
   });
 
   it("loads a corrupt file as empty instead of crashing", () => {

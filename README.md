@@ -83,12 +83,13 @@ A full walkthrough of the differences is in [docs/overview.md](docs/overview.md)
 - Tracks approved-but-not-yet-implemented versions explicitly: failures keep their full tool-call log and a retry button, and pending versions can be picked up later — including by a teammate who just pulled the WAL.
 - Keeps the shared architecture history in `.jin/wal.jsonl`, so it can be reviewed and merged with normal Git workflows.
 - Connects to OpenAI Chat/Responses, Anthropic Messages, Google Gemini, Ollama, and custom gateways. Model lists can be refreshed from the provider, a built-in preset table fills in context window and price, and a custom model ID can be entered if it is not listed. Optional web-search endpoint and per-provider custom request headers are supported.
-- Follows `AGENTS.md`: a project-root file and a global file (editable in Settings) are injected into the semantic scan, the planner, and every implementation worker. Facet-level intents are judged by the model and validated against LSP facts, so conventions and language rules reach the symbol level.
+- Follows `AGENTS.md`: a project-root file and a global file (editable in Settings → Safety & execution) are injected into the semantic scan, the planner, and every implementation worker. Facet-level intents are judged by the model and validated against LSP facts, so conventions and language rules reach the symbol level.
 - Connects to MCP servers; their tools are exposed to the agent alongside Jin's built-in grep / glob / todo / web-fetch / web-search tools, and all tool calls pass through configurable hooks.
 - Accepts images in chat (paste or attach) for vision-capable models, in both planning and implementation.
 - Keeps long chats usable with automatic context compaction: a local trim mode needs no LLM, and auto mode only summarizes with the model when trimming cannot fit the budget.
-- Includes Git branch switching, change staging, commits, history, and remote operations in the desktop app.
-- Verification goes beyond typecheck/test/lint: deterministic plan assertions and standing constraint rules run as code, invariants can be drafted into property-test templates that only land on approval, and an opt-in startup smoke check briefly launches the project's start/dev script in the isolated workspace. Delivery metrics (first-pass acceptance, repair rounds, tokens per task, scans, request-changes, undos) are recorded locally from instrumentation onwards — never back-filled.
+- Settings are a full page with eight categories — Model & Provider, Safety & execution, Scan & budget, Tools & MCP, Git & identity, Appearance & language, Data & ledger, and the Constraint library — and every control applies immediately (no save button). Provider protocol/endpoint/model/key live under Model & Provider; the global `AGENTS.md` editor lives under Safety & execution.
+- The Git page keeps Jin's planned/staged scope separate from your own uncommitted changes, shows commit history next to WAL versions, and never commits or pushes automatically — staging, committing, and remote operations (branch switching, fetch/pull/push) only happen when you click them.
+- Verification goes beyond typecheck/test/lint: deterministic plan assertions and standing constraint rules (managed in Settings → Constraint library, stored in `.jin/constraints.json`; the model can only propose, you approve before a rule is enforced) run as code, invariants can be drafted into property-test templates that only land on approval, and an opt-in startup smoke check briefly launches the project's start/dev script in the isolated workspace. Delivery metrics (first-pass acceptance, repair rounds, tokens per task, scans, request-changes, undos) are recorded locally from instrumentation onwards — never back-filled.
 
 ## Install
 
@@ -100,12 +101,12 @@ Download the installer for your operating system from [GitHub Releases](https://
 | macOS    | `Jin-Mac-<version>-Installer.dmg` or `.zip` |
 | Linux    | `Jin-Linux-<version>.AppImage` or `.deb`    |
 
-The macOS release includes both a disk image and a ZIP archive. Packaged builds check GitHub Releases for updates by default; the Settings panel can override this with a generic update feed.
+The macOS release includes both a disk image and a ZIP archive. Packaged builds check GitHub Releases for updates by default; Settings → Data & ledger can override this with a generic update feed.
 
 ## First run
 
 1. Open Jin and choose **Open project** or **New project**. You can also explore the built-in demo before opening a repository.
-2. In **Settings → Provider**, choose OpenAI-compatible or Ollama, enter the endpoint, and provide a model. Refresh the model list or type a model ID directly.
+2. In **Settings → Model & Provider**, choose OpenAI-compatible or Ollama, enter the endpoint, and provide a model. Refresh the model list or type a model ID directly.
 3. Open a Git repository. Jin creates `.jin/config.yaml`, `.jin/.gitignore`, and `.jin/wal.jsonl` for an uninitialized project, then scans the source tree.
 4. Describe a change in the chat. Review the intent and architecture diff; approve it to start implementation.
 5. Review the implementation result and architecture check. Commit `.jin/wal.jsonl` with the code when you want teammates to share the approved architecture history.
@@ -149,6 +150,7 @@ Jin keeps project-level, team-shareable data in `.jin/` and local caches in the 
 .jin/
   config.yaml       # project name, scan roots, ignore rules, and UI defaults
   wal.jsonl         # approved architecture decisions and version history
+  constraints.json  # standing constraint rules (proposals + approved rules)
   .gitignore        # excludes local cache data
   cache/            # local database, LSP data, embeddings, and temporary files
 ```

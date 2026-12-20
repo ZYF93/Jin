@@ -587,8 +587,8 @@ function DeliveryMetrics() {
           <div className="mt-0.5 text-[11px] text-[var(--faint)]">
             {delivery.tasks > 0
               ? t("intent.firstPassDetail", {
-                  passed: delivery.passed,
-                  tasks: delivery.passed + delivery.failed,
+                  passed: delivery.firstPass,
+                  tasks: delivery.completed,
                   repair: delivery.averageRepairRounds ?? 0,
                 })
               : t("intent.noDeliveryYet")}

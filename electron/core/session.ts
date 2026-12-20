@@ -1046,12 +1046,12 @@ export class ProjectSession {
     try {
       this.watcher = watch(join(this.root, ".jin"), { persistent: false }, (_event, filename) => {
         const name = String(filename ?? "");
-        if (name !== "wal.jsonl" && name !== "config.yaml") return;
+        if (name !== "wal.jsonl" && name !== "config.yaml" && name !== "constraints.json") return;
         if (this.refreshTimer) clearTimeout(this.refreshTimer);
         this.refreshTimer = setTimeout(() => {
           this.refreshTimer = null;
           if (this.closed) return;
-          if (name === "config.yaml") {
+          if (name === "config.yaml" || name === "constraints.json") {
             this.emitState();
             return;
           }
@@ -4726,7 +4726,10 @@ Rules:
               },
               {
                 sandbox: sandboxOn,
-                timeoutMs: (settings.agent.commandTimeoutSeconds ?? 120) * 1000,
+                // Project checks (typecheck/test/lint) historically ran with
+                // a 180s cap; the command-timeout setting (default 120s)
+                // must not silently tighten that. It can only raise it.
+                timeoutMs: Math.max(settings.agent.commandTimeoutSeconds ?? 120, 180) * 1000,
               },
             );
             // Deterministic stage: plan assertions + enabled standing
@@ -5860,18 +5863,18 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
   clearProjectCache(): { removed: string[] } {
     const dir = cachePath(this.root);
     const removed: string[] = [];
-    for (const name of [
-      "arch-progress.json",
-      "scan-manifest.json",
-      "task-metrics.json",
-      "usage.json",
-    ]) {
+    for (const name of ["arch-progress.json", "scan-manifest.json"]) {
       const path = join(dir, name);
       if (existsSync(path)) {
         unlinkSync(path);
         removed.push(name);
       }
     }
+    // The ledgers hold their entries in memory and re-persist the whole
+    // list on the next record(); deleting only their files would resurrect
+    // the metrics. clear() resets memory and file together.
+    if (this.taskMetrics?.clear()) removed.push("task-metrics.json");
+    if (this.usage.clear()) removed.push("usage.json");
     this.emitState();
     return { removed };
   }

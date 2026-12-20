@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { EMPTY_DELIVERY_METRICS, type DeliveryMetrics } from "../../../shared/ipc";
 import { ulid } from "../ids/ulid";
@@ -150,6 +150,8 @@ export function summarizeTaskMetrics(events: readonly TaskMetricEvent[]): Delive
     failed,
     cancelled,
     firstPassRate: completed > 0 ? firstPass / completed : null,
+    firstPass,
+    completed,
     averageTokensPerTask: tasks > 0 ? Math.round(taskTokens / tasks) : null,
     averageRepairRounds: tasks > 0 ? Math.round((repairRounds / tasks) * 100) / 100 : null,
     requestChanges,
@@ -209,6 +211,22 @@ export class TaskMetricsLedger {
 
   summary(): DeliveryMetrics {
     return summarizeTaskMetrics(this.events);
+  }
+
+  /**
+   * Reset the ledger: drop the in-memory events AND delete the file.
+   * Deleting only the file would resurrect every event on the next
+   * record(), which re-persists the whole in-memory list.
+   * Returns true when a file was removed.
+   */
+  clear(): boolean {
+    this.events = [];
+    try {
+      unlinkSync(this.filePath());
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Test/debug helper: the raw, bounded ledger. */

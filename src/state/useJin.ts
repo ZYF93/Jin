@@ -131,6 +131,8 @@ interface JinStore {
   gitDetail: GitCommitDetail | null;
   gitDetailHash: string | null;
   gitLoading: boolean;
+  /** Remembered history depth; git actions reload at this limit, not 30. */
+  gitHistoryLimit: number;
   gitBranchesLoading: boolean;
   gitDetailLoading: boolean;
   gitAction: string | null;
@@ -257,6 +259,7 @@ interface JinStore {
   setSettingsOpen: (open: boolean) => void;
   setComposerSeed: (text: string) => void;
   setSettingsTab: (tab: SettingsTab) => void;
+  setSettingsCategory: (category: SettingsCategory) => void;
   setCommandOpen: (open: boolean) => void;
   setReviewOpen: (open: boolean) => void;
   selectVersion: (versionId: string | null) => Promise<void>;
@@ -302,9 +305,12 @@ export const useJin = create<JinStore>((set, get) => {
     label: string,
     action: () => Promise<GitActionResult>,
   ): Promise<boolean> => {
+    const root = get().app?.project?.root ?? null;
     set({ gitAction: label, gitError: null });
     try {
       const result = await action();
+      // Project switched mid-action: the result belongs to the old project.
+      if ((get().app?.project?.root ?? null) !== root) return true;
       set({
         gitStatus: result.status,
         gitAction: null,
@@ -315,6 +321,7 @@ export const useJin = create<JinStore>((set, get) => {
       await get().loadGitHistory();
       return true;
     } catch (error) {
+      if ((get().app?.project?.root ?? null) !== root) return false;
       const message = errorMessage(error);
       set({ gitAction: null, gitError: message });
       notify("error", `${t("git.error")}: ${message}`);
@@ -384,6 +391,7 @@ export const useJin = create<JinStore>((set, get) => {
       patch.gitDetailHash = null;
       patch.gitBranchesLoading = false;
       patch.gitError = null;
+      patch.gitHistoryLimit = 30;
     }
     set(patch);
 
@@ -437,7 +445,7 @@ export const useJin = create<JinStore>((set, get) => {
     demoGraph: new URLSearchParams(window.location.search).get("demo") === "1",
     settingsOpen: false,
     settingsTab: "general",
-    settingsCategory: "look",
+    settingsCategory: "model",
     page: "workspace",
     commandOpen: false,
     reviewOpen: false,
@@ -461,6 +469,7 @@ export const useJin = create<JinStore>((set, get) => {
     gitDetail: null,
     gitDetailHash: null,
     gitLoading: false,
+    gitHistoryLimit: 30,
     gitBranchesLoading: false,
     gitDetailLoading: false,
     gitAction: null,
@@ -526,7 +535,7 @@ export const useJin = create<JinStore>((set, get) => {
           const app = await window.jin.getState();
           acceptState(app);
           set({ ready: true, startupError: null });
-          if (get().leftTab === "git") void get().loadGit();
+          if (get().page === "git") void get().loadGit();
           void window.jin
             .getUpdateState()
             .then((update) => set({ update }))
@@ -847,6 +856,8 @@ export const useJin = create<JinStore>((set, get) => {
       const nothingToRestore = t("chat.nothingToRestore");
       if (added.some((message) => message.content === nothingToRestore)) return;
       notify("success", t("toast.checkpointRestored"));
+      // Undo rewrote the working tree; an open Git page must not go stale.
+      if (get().page === "git") await get().loadGit();
     },
 
     deleteMessage: async (id, versionId) => {
@@ -1136,7 +1147,8 @@ export const useJin = create<JinStore>((set, get) => {
     },
 
     loadGit: async () => {
-      if (!get().app?.project) {
+      const root = get().app?.project?.root ?? null;
+      if (!root) {
         set({
           gitStatus: null,
           gitBranches: null,
@@ -1152,42 +1164,53 @@ export const useJin = create<JinStore>((set, get) => {
       try {
         const [gitStatus, gitCommits] = await Promise.all([
           window.jin.gitStatus(),
-          window.jin.gitLog(30),
+          window.jin.gitLog(get().gitHistoryLimit),
         ]);
-        if (get().app?.project) {
+        // Drop results that land after a project switch.
+        if (get().app?.project?.root === root) {
           set({ gitStatus, gitCommits, gitLoading: false });
         }
       } catch (error) {
-        set({ gitLoading: false, gitError: errorMessage(error) });
+        if (get().app?.project?.root === root) {
+          set({ gitLoading: false, gitError: errorMessage(error) });
+        }
       }
     },
 
     loadGitBranches: async () => {
-      if (!get().app?.project) {
+      const root = get().app?.project?.root ?? null;
+      if (!root) {
         set({ gitBranches: null, gitBranchesLoading: false });
         return;
       }
       set({ gitBranchesLoading: true });
       try {
         const gitBranches = await window.jin.gitBranches();
-        if (get().app?.project) {
+        if (get().app?.project?.root === root) {
           set({ gitBranches, gitBranchesLoading: false });
         }
       } catch (error) {
-        set({
-          gitBranchesLoading: false,
-          gitError: errorMessage(error),
-        });
+        if (get().app?.project?.root === root) {
+          set({
+            gitBranchesLoading: false,
+            gitError: errorMessage(error),
+          });
+        }
       }
     },
 
-    loadGitHistory: async (limit = 30) => {
-      if (!get().app?.project) return;
+    loadGitHistory: async (limit) => {
+      const root = get().app?.project?.root ?? null;
+      if (!root) return;
+      // An explicit limit is remembered; reloads after git actions keep it
+      // instead of snapping back to 30.
+      const effective = limit ?? get().gitHistoryLimit;
+      if (limit !== undefined) set({ gitHistoryLimit: limit });
       try {
-        const gitCommits = await window.jin.gitLog(limit);
-        set({ gitCommits });
+        const gitCommits = await window.jin.gitLog(effective);
+        if (get().app?.project?.root === root) set({ gitCommits });
       } catch (error) {
-        set({ gitError: errorMessage(error) });
+        if (get().app?.project?.root === root) set({ gitError: errorMessage(error) });
       }
     },
 
@@ -1227,7 +1250,12 @@ export const useJin = create<JinStore>((set, get) => {
 
     pullGit: () => runGit(t("git.pull"), () => window.jin.gitPull()),
 
-    fetchGit: () => runGit(t("git.fetch"), () => window.jin.gitFetch()),
+    fetchGit: async () => {
+      const ok = await runGit(t("git.fetch"), () => window.jin.gitFetch());
+      // Fetch can create/update remote branches; refresh the branch list.
+      if (ok) await get().loadGitBranches();
+      return ok;
+    },
 
     setIntentsCollapsed: (collapsed) => set({ intentsCollapsed: collapsed }),
 
@@ -1307,27 +1335,51 @@ export const useJin = create<JinStore>((set, get) => {
             : tab === "tools"
               ? "tools"
               : tab === "general"
-                ? "look"
+                ? "model"
                 : tab;
-      set({ settingsOpen: true, settingsCategory: category, page: "settings" });
+      set({
+        settingsOpen: true,
+        settingsCategory: category,
+        page: "settings",
+        // Keep leftTab truthful so closing Settings never resurrects a
+        // drawer tab for a page that no longer exists.
+        leftTab:
+          category === "constraints"
+            ? "constraints"
+            : get().leftTab === "git" || get().leftTab === "constraints"
+              ? "intents"
+              : get().leftTab,
+      });
     },
 
     setPage: (page) =>
-      set({
+      set((state) => ({
         page,
         settingsOpen: page === "settings",
-        ...(page === "git" ? { leftTab: "git" as LeftTab } : {}),
-      }),
+        ...(page === "git"
+          ? { leftTab: "git" as LeftTab }
+          : page === "workspace" && (state.leftTab === "git" || state.leftTab === "constraints")
+            ? { leftTab: "intents" as LeftTab }
+            : {}),
+      })),
 
     setSettingsOpen: (open) =>
-      set(
+      set((state) =>
         open
-          ? { settingsOpen: true, page: "settings" }
-          : { settingsOpen: false, page: "workspace" },
+          ? { settingsOpen: true, page: "settings" as AppPage }
+          : {
+              settingsOpen: false,
+              page: "workspace" as AppPage,
+              ...(state.leftTab === "git" || state.leftTab === "constraints"
+                ? { leftTab: "intents" as LeftTab }
+                : {}),
+            },
       ),
     setComposerSeed: (text) => set({ composerSeed: text }),
 
     setSettingsTab: (tab) => set({ settingsTab: tab }),
+
+    setSettingsCategory: (category) => set({ settingsCategory: category }),
 
     setCommandOpen: (open) => set({ commandOpen: open }),
 

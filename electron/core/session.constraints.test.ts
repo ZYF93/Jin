@@ -249,4 +249,45 @@ describe("constraint library management (settings page)", () => {
     expect(existsSync(join(root, ".jin", "constraints.json"))).toBe(true);
     expect(session.toolAudit()).toEqual([]);
   });
+
+  it("clearProjectCache resets in-memory usage/task metrics, not just files", () => {
+    mkdirSync(join(root, ".jin", "cache"), { recursive: true });
+    writeFileSync(
+      join(root, ".jin", "cache", "usage.json"),
+      JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            id: "u1",
+            at: "2026-01-01T00:00:00.000Z",
+            source: "plan",
+            model: "m",
+            promptTokens: 100,
+            completionTokens: 50,
+            costUsd: 0,
+            priced: false,
+          },
+        ],
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(root, ".jin", "cache", "task-metrics.json"),
+      JSON.stringify({
+        version: 1,
+        events: [{ id: "e1", at: "2026-01-01T00:00:00.000Z", kind: "undo" }],
+      }),
+      "utf8",
+    );
+    const session = ProjectSession.lightweight(deps(), root);
+    expect(session.getState().metrics.usage.calls).toBe(1);
+    expect(session.getState().metrics.delivery.undos).toBe(1);
+    const cleared = session.clearProjectCache();
+    expect(cleared.removed).toContain("usage.json");
+    expect(cleared.removed).toContain("task-metrics.json");
+    expect(session.getState().metrics.usage.calls).toBe(0);
+    expect(session.getState().metrics.delivery.undos).toBe(0);
+    expect(existsSync(join(root, ".jin", "cache", "usage.json"))).toBe(false);
+    expect(existsSync(join(root, ".jin", "cache", "task-metrics.json"))).toBe(false);
+  });
 });

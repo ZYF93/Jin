@@ -19,7 +19,7 @@ import type { GitCommit, GitStatus, ProposalView } from "../../shared/ipc";
 import { useLanguage, useT } from "../lib/i18n";
 import { formatRelative, isReviewing, ordinalLabel, undoBlockedReason } from "../lib/utils";
 import { useJin } from "../state/useJin";
-import { BranchSection, GitCommitDetailView, statusTone } from "./GitPanel";
+import { BranchSection, GitCommitDetailView, statusTone } from "./GitShared";
 import { Modal, ModalHeader, Spinner } from "./ui";
 
 /**
@@ -414,6 +414,18 @@ export function GitPage() {
   useEffect(() => {
     if (projectRoot) void loadGit();
   }, [projectRoot, loadGit]);
+
+  // Returning to the window (e.g. after committing in a terminal) must not
+  // show a stale working tree.
+  useEffect(() => {
+    const onFocus = (): void => {
+      if (!projectRoot) return;
+      void loadGit();
+      if (branchesOpen) void loadGitBranches();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [projectRoot, loadGit, loadGitBranches, branchesOpen]);
 
   const snapshot = app?.snapshot ?? null;
   const proposal = app?.proposal ?? null;

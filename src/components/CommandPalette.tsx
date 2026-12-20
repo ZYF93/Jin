@@ -6,6 +6,7 @@ import {
   FileCode2,
   FolderOpen,
   FolderPlus,
+  GitBranch,
   GitPullRequest,
   Layers3,
   ListTree,
@@ -43,6 +44,7 @@ export function CommandPalette() {
   const scan = useJin((state) => state.scan);
   const refresh = useJin((state) => state.refresh);
   const setLeftTab = useJin((state) => state.setLeftTab);
+  const setIntentsCollapsed = useJin((state) => state.setIntentsCollapsed);
   const setReviewOpen = useJin((state) => state.setReviewOpen);
   const approveProposal = useJin((state) => state.approveProposal);
   const rejectProposal = useJin((state) => state.rejectProposal);
@@ -124,6 +126,7 @@ export function CommandPalette() {
         enabled: hasProject,
         run: run(() => {
           setLeftTab("intents");
+          setIntentsCollapsed(false);
         }),
       },
       {
@@ -134,7 +137,24 @@ export function CommandPalette() {
         enabled: hasProject,
         run: run(() => {
           setLeftTab("files");
+          setIntentsCollapsed(false);
         }),
+      },
+      {
+        id: "git",
+        group: "command.group.navigate",
+        label: "command.git",
+        icon: GitBranch,
+        enabled: hasProject,
+        run: run(() => setLeftTab("git")),
+      },
+      {
+        id: "constraints",
+        group: "command.group.navigate",
+        label: "command.constraints",
+        icon: ShieldCheck,
+        enabled: true,
+        run: run(() => openSettings("constraints")),
       },
       {
         id: "review",
@@ -224,6 +244,7 @@ export function CommandPalette() {
     reviewing,
     saveSettings,
     scan,
+    setIntentsCollapsed,
     setLeftTab,
     setOpen,
     setReviewOpen,

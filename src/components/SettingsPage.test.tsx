@@ -30,7 +30,7 @@ describe("settings search", () => {
     expect(categoryForLegacyTab("provider")).toBe("model");
     expect(categoryForLegacyTab("team")).toBe("git");
     expect(categoryForLegacyTab("tools")).toBe("tools");
-    expect(categoryForLegacyTab("general")).toBe("look");
+    expect(categoryForLegacyTab("general")).toBe("model");
   });
 });
 
@@ -97,9 +97,46 @@ describe("config export/import", () => {
     expect(patch?.providerModel).toBe("m1");
     expect(patch?.agentScanTokenBudget).toBe(200000);
     expect(patch?.agentMaxSteps).toBe(32);
-    expect(patch?.apiKey).toBeUndefined();
-    expect(patch?.searchApiKey).toBeUndefined();
+    // Import clears stored keys so an old key never goes to a new endpoint.
+    expect(patch?.apiKey).toBeNull();
+    expect(patch?.searchApiKey).toBeNull();
     expect(patch?.importProviderProfiles?.[0]?.hasApiKey).toBe(false);
+  });
+
+  it("strips secret-looking custom headers from export and import", () => {
+    const withHeaders = {
+      ...settings,
+      provider: {
+        ...settings.provider,
+        customHeaders: {
+          Authorization: "Bearer secret-token",
+          "X-Api-Key": "sk-live",
+          Cookie: "session=abc",
+          "X-Custom-Auth": "hunter2",
+          "X-Request-Id": "req-1",
+          "Anthropic-Beta": "tools-2024",
+        },
+      },
+    } as AppSettings;
+    const payload = settingsExportPayload(withHeaders);
+    const text = JSON.stringify(payload);
+    expect(text).not.toContain("secret-token");
+    expect(text).not.toContain("sk-live");
+    expect(text).not.toContain("session=abc");
+    expect(text).not.toContain("hunter2");
+    expect(text).toContain("req-1");
+    expect(text).toContain("tools-2024");
+
+    const patch = patchFromImportedConfig({
+      app: "jin-settings",
+      provider: {
+        baseUrl: "https://other.example.com/v1",
+        customHeaders: { Authorization: "Bearer planted", "X-Trace": "t1" },
+      },
+    });
+    expect(patch?.providerCustomHeaders).toEqual({ "X-Trace": "t1" });
+    expect(patch?.apiKey).toBeNull();
+    expect(patch?.searchApiKey).toBeNull();
   });
 
   it("rejects foreign or malformed files", () => {

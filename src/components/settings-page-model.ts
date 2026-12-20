@@ -27,7 +27,8 @@ export function categoryForLegacyTab(tab: SettingsTab): SettingsCategory {
     case "tools":
       return "tools";
     default:
-      return "look";
+      // "general" is the plain Settings entry: land on the first category.
+      return "model";
   }
 }
 
@@ -201,8 +202,8 @@ export const SETTINGS_ENTRIES: SettingsSearchEntry[] = [
     "safety",
     "启动冒烟检查",
     "Startup smoke check",
-    "隔离区启动 start/dev 探活",
-    "Briefly launch start/dev in isolation",
+    "隔离区启动 start/dev 探活，固定 8 秒",
+    "Briefly launch start/dev in isolation, fixed 8s probe",
     "smoke",
   ),
   E(
@@ -246,8 +247,8 @@ export const SETTINGS_ENTRIES: SettingsSearchEntry[] = [
     "safety",
     "命令超时",
     "Command timeout",
-    "默认 120 秒，超时杀掉",
-    "Default 120s, then killed",
+    "默认 120 秒；项目检查至少 180 秒，冒烟固定 8 秒",
+    "Default 120s; project checks min 180s, smoke fixed 8s",
     "timeout shell",
   ),
   E(
@@ -527,8 +528,8 @@ export const SETTINGS_ENTRIES: SettingsSearchEntry[] = [
     "data",
     "导出配置",
     "Export config",
-    "不含 API key",
-    "No API keys included",
+    "不含 API key 与疑似密钥的请求头",
+    "No API keys or secret-looking headers",
     "export backup",
   ),
   E(
@@ -536,8 +537,8 @@ export const SETTINGS_ENTRIES: SettingsSearchEntry[] = [
     "data",
     "导入配置",
     "Import config",
-    "不含密钥，档案需重填密钥",
-    "Keys not imported",
+    "导入即清除本机旧密钥，需重填",
+    "Clears stored keys; re-enter after import",
     "import restore",
   ),
   E(
@@ -554,8 +555,8 @@ export const SETTINGS_ENTRIES: SettingsSearchEntry[] = [
     "data",
     "清理缓存",
     "Clear cache",
-    "删 checkpoint/度量缓存",
-    "Delete checkpoint/metrics cache",
+    "删 checkpoint 与度量/用量缓存，WAL 节点保留续跑",
+    "Delete checkpoint & metrics cache; WAL nodes resume",
     "cache clear",
   ),
   E(
@@ -654,6 +655,29 @@ export const CATEGORY_META: Array<{
   },
 ];
 
+const SECRET_HEADER_NAME =
+  /(auth|token|secret|password|passwd|api[-_]?key|cookie|credential|private[-_]?key)/i;
+const SECRET_HEADER_VALUE = /^(bearer|basic)\s+\S/i;
+
+/**
+ * Drop custom headers that look like they carry a secret (Authorization,
+ * X-Api-Key, cookies, bearer values, …). Custom headers are free-form, so
+ * a gateway key typed there would otherwise leave the machine verbatim in
+ * a settings export that claims to contain no keys. Non-secret headers
+ * (request ids, beta flags, org ids) survive.
+ */
+export function stripSecretHeaders(
+  headers: Record<string, string> | undefined,
+): Record<string, string> {
+  const kept: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers ?? {})) {
+    if (typeof value !== "string") continue;
+    if (SECRET_HEADER_NAME.test(name) || SECRET_HEADER_VALUE.test(value.trim())) continue;
+    kept[name] = value;
+  }
+  return kept;
+}
+
 /** Export payload: every setting except secrets (keys never leave the machine). */
 export function settingsExportPayload(settings: AppSettings): Record<string, unknown> {
   return {
@@ -674,7 +698,7 @@ export function settingsExportPayload(settings: AppSettings): Record<string, unk
       inputPricePerMillion: settings.provider.inputPricePerMillion ?? 0,
       outputPricePerMillion: settings.provider.outputPricePerMillion ?? 0,
       searchEndpoint: settings.provider.searchEndpoint ?? "",
-      customHeaders: settings.provider.customHeaders ?? {},
+      customHeaders: stripSecretHeaders(settings.provider.customHeaders),
     },
     providerProfiles: settings.providerProfiles.map((profile) => ({
       ...profile,
@@ -738,7 +762,11 @@ export function patchFromImportedConfig(raw: unknown): SettingsPatch | null {
       ? { providerSearchEndpoint: str(provider.searchEndpoint) }
       : {}),
     ...(typeof provider.customHeaders === "object" && provider.customHeaders !== null
-      ? { providerCustomHeaders: provider.customHeaders as Record<string, string> }
+      ? {
+          providerCustomHeaders: stripSecretHeaders(
+            provider.customHeaders as Record<string, string>,
+          ),
+        }
       : {}),
     ...(Array.isArray(root.providerProfiles)
       ? { importProviderProfiles: root.providerProfiles as SettingsPatch["importProviderProfiles"] }
@@ -783,5 +811,12 @@ export function patchFromImportedConfig(raw: unknown): SettingsPatch | null {
     ...(bool(updates.autoCheck) !== undefined ? { updateAutoCheck: bool(updates.autoCheck) } : {}),
     ...(str(updates.feedUrl) !== undefined ? { updateFeedUrl: str(updates.feedUrl) } : {}),
   };
-  return Object.keys(patch).length > 0 ? patch : null;
+  if (Object.keys(patch).length === 0) return null;
+  // An import may point the provider/search endpoint somewhere new; the
+  // keys stored on this machine belong to the old endpoint and must never
+  // be sent to the imported one. Clear both — the user re-enters keys for
+  // the imported configuration. (Backend: null deletes the stored secret.)
+  patch.apiKey = null;
+  patch.searchApiKey = null;
+  return patch;
 }

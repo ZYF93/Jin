@@ -8,7 +8,7 @@ import {
 } from "../../../shared/constraints";
 import type { ImplementationCheck } from "../../../shared/ledger/types";
 import { globToRegExp } from "../agent/code-search";
-import { runShell, MAX_SHELL_TIMEOUT_MS } from "../agent/shell";
+import { runShell } from "../agent/shell";
 
 /**
  * Deterministic evaluation of plan assertions and standing constraint
@@ -176,12 +176,13 @@ async function runCommandCheck(
   expectExitCode: number,
   signal?: AbortSignal,
   sandbox = false,
+  timeoutMs = 120_000,
 ): Promise<ImplementationCheck> {
   try {
     const result = await runShell({
       root,
       command,
-      timeoutMs: MAX_SHELL_TIMEOUT_MS,
+      timeoutMs,
       signal,
       ...(sandbox ? { sandbox: true } : {}),
     });
@@ -194,10 +195,7 @@ async function runCommandCheck(
     const output = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join("\n");
     const tail = output ? `\n${output.slice(-2_000)}` : "";
     if (result.timedOut) {
-      return fail(
-        name,
-        `Command timed out after ${MAX_SHELL_TIMEOUT_MS / 1000}s: ${command}${tail}`,
-      );
+      return fail(name, `Command timed out after ${timeoutMs / 1000}s: ${command}${tail}`);
     }
     return result.exitCode === expectExitCode
       ? pass(name, `exit ${result.exitCode} as expected: ${command}${tail}`)
@@ -294,6 +292,10 @@ export interface EvaluateOptions {
   scan?: WorkspaceScan;
   /** Restricted execution for command assertions/rules (env whitelist etc.). */
   sandbox?: boolean;
+  /** Per-command timeout (settings agent.commandTimeoutSeconds). */
+  timeoutMs?: number;
+  /** Called when a standing rule fails a check round (intercept counting). */
+  onIntercept?: (rule: ConstraintRule) => void;
 }
 
 /** Evaluate plan assertions. One check per assertion, in order. */
@@ -322,6 +324,7 @@ export async function evaluateAssertions(
               assertion.expectExitCode ?? 0,
               options.signal,
               options.sandbox === true,
+              options.timeoutMs,
             ),
           );
           break;
@@ -410,6 +413,70 @@ export async function evaluateAssertions(
   return checks;
 }
 
+/**
+ * Dry-run one draft rule against current code for the settings library
+ * preview. Scan-based rules report hit counts; command rules are never
+ * executed here (preview must not run arbitrary commands).
+ */
+export function previewConstraintRule(
+  root: string,
+  rule: ConstraintRule,
+): { hits: number | null; detail: string; truncated: boolean } {
+  if (rule.kind === "command") {
+    return {
+      hits: null,
+      detail: "Command rules are not executed in preview; they run during acceptance.",
+      truncated: false,
+    };
+  }
+  const scan = scanWorkspaceFiles(root);
+  if (rule.kind === "forbidden-pattern") {
+    const scopes = rule.paths?.length ? rule.paths : [undefined];
+    let hits = 0;
+    let candidates = 0;
+    const lines: string[] = [];
+    for (const scope of scopes) {
+      const isGlob = scope !== undefined && /[*?{]/.test(scope);
+      const scoped = grepHits(
+        scan,
+        rule.pattern,
+        isGlob ? undefined : scope,
+        isGlob ? scope : undefined,
+      );
+      candidates += scoped.candidates;
+      hits += scoped.hits.length;
+      lines.push(...scoped.hits);
+    }
+    return {
+      hits,
+      detail:
+        hits > 0
+          ? lines.slice(0, MAX_HITS_REPORTED).join("\n")
+          : `No match in ${candidates} file(s)${scan.truncated ? " (scan truncated)" : ""}`,
+      truncated: scan.truncated,
+    };
+  }
+  const to = new RegExp(rule.to);
+  const fromPrefix = rule.from.replace(/\/+$/, "");
+  const lines: string[] = [];
+  let candidates = 0;
+  for (const file of scan.files) {
+    if (file.path !== fromPrefix && !file.path.startsWith(`${fromPrefix}/`)) continue;
+    candidates += 1;
+    for (const specifier of importSpecifiers(file.content)) {
+      if (to.test(specifier)) lines.push(`${file.path} imports "${specifier}"`);
+    }
+  }
+  return {
+    hits: lines.length,
+    detail:
+      lines.length > 0
+        ? lines.slice(0, MAX_HITS_REPORTED).join("\n")
+        : `No forbidden import in ${candidates} file(s) under ${rule.from}${scan.truncated ? " (scan truncated)" : ""}`,
+    truncated: scan.truncated,
+  };
+}
+
 /** Evaluate enabled standing rules. Disabled rules and proposals never run. */
 export async function evaluateConstraints(
   root: string,
@@ -437,6 +504,7 @@ export async function evaluateConstraints(
               rule.expectExitCode ?? 0,
               options.signal,
               options.sandbox === true,
+              options.timeoutMs,
             ),
           );
           break;
@@ -508,6 +576,14 @@ export async function evaluateConstraints(
     } catch (error) {
       if (options.signal?.aborted) throw error;
       checks.push(fail(name, error instanceof Error ? error.message : String(error)));
+    }
+    const last = checks[checks.length - 1];
+    if (last && last.name === name && last.status === "fail") {
+      try {
+        options.onIntercept?.(rule);
+      } catch {
+        // Counting must never break acceptance.
+      }
     }
   }
   return checks;

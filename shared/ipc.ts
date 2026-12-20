@@ -593,6 +593,10 @@ export interface DeliveryMetrics {
    * passed acceptance with zero repair rounds. Null with no completed task.
    */
   firstPassRate: number | null;
+  /** Numerator of firstPassRate: completed attempts passed with zero repair rounds. */
+  firstPass: number;
+  /** Denominator of firstPassRate: completed attempts (pass + fail). */
+  completed: number;
   /** Mean provider tokens per implementation attempt. Null with no tasks. */
   averageTokensPerTask: number | null;
   /** Mean repair rounds per implementation attempt. Null with no tasks. */
@@ -616,6 +620,8 @@ export const EMPTY_DELIVERY_METRICS: DeliveryMetrics = {
   failed: 0,
   cancelled: 0,
   firstPassRate: null,
+  firstPass: 0,
+  completed: 0,
   averageTokensPerTask: null,
   averageRepairRounds: null,
   requestChanges: 0,
