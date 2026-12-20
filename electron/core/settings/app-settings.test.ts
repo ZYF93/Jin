@@ -59,3 +59,77 @@ describe("agent smokeTest/sandbox settings", () => {
     expect(saved.agent.sandbox).toBe(true);
   });
 });
+
+describe("settings page additions (constants opened as settings)", () => {
+  it("defaults match the former code constants", () => {
+    const { settings } = store();
+    const agent = settings.get().agent;
+    expect(agent.maxSteps).toBe(32);
+    expect(agent.repairRounds).toBe(2);
+    expect(agent.commandTimeoutSeconds).toBe(120);
+    expect(agent.scanTokenBudget).toBe(200_000);
+    expect(agent.l0InputStrategy).toBe("full");
+    expect(agent.l0MaxAttempts).toBe(3);
+    expect(agent.scanEstimateNotice).toBe(true);
+    expect(agent.scanProgressTokens).toBe(true);
+    expect(settings.get().ui.fontScale).toBe(1);
+  });
+
+  it("round-trips and clamps patches", () => {
+    const { settings } = store();
+    const saved = settings.save({
+      agentMaxSteps: 999,
+      agentRepairRounds: -1,
+      agentCommandTimeoutSeconds: 30,
+      agentScanTokenBudget: 500_000,
+      agentL0InputStrategy: "frugal",
+      agentL0MaxAttempts: 5,
+      agentScanEstimateNotice: false,
+      uiFontScale: 1.2,
+    });
+    expect(saved.agent.maxSteps).toBe(128);
+    expect(saved.agent.repairRounds).toBe(0);
+    expect(saved.agent.commandTimeoutSeconds).toBe(30);
+    expect(saved.agent.scanTokenBudget).toBe(500_000);
+    expect(saved.agent.l0InputStrategy).toBe("frugal");
+    expect(saved.agent.l0MaxAttempts).toBe(5);
+    expect(saved.agent.scanEstimateNotice).toBe(false);
+    expect(saved.ui.fontScale).toBe(1.2);
+  });
+
+  it("reset restores defaults but keeps identity and stored keys", () => {
+    const { settings, app } = store();
+    settings.save({ userName: "keeper", agentMaxSteps: 64 });
+    // Seed a stored key directly: safeStorage is unavailable in tests.
+    setSetting(
+      app,
+      "app.provider.apiKey.v1",
+      `b64:${Buffer.from("secret-value").toString("base64")}`,
+    );
+    expect(settings.get().provider.hasApiKey).toBe(true);
+    const reset = settings.save({ resetDefaults: true });
+    expect(reset.agent.maxSteps).toBe(32);
+    expect(reset.identity.name).toBe("keeper");
+    expect(reset.provider.hasApiKey).toBe(true);
+    expect(settings.getProviderApiKey()).toBe("secret-value");
+  });
+
+  it("imported profiles never claim a stored key", () => {
+    const { settings } = store();
+    const saved = settings.save({
+      importProviderProfiles: [
+        {
+          id: "p1",
+          name: "imported",
+          kind: "openai-compatible",
+          baseUrl: "https://api.example.com/v1",
+          model: "m1",
+          reasoningEffort: "auto",
+          hasApiKey: true,
+        },
+      ],
+    });
+    expect(saved.providerProfiles).toHaveLength(1);
+    expect(saved.providerProfiles[0]?.hasApiKey).toBe(false);
+  });
+});

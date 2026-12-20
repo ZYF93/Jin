@@ -6,7 +6,8 @@ import { CommandPalette } from "./components/CommandPalette";
 import { LeftPanel } from "./components/LeftPanel";
 import { ReviewBar } from "./components/ReviewBar";
 import { ReviewDialog } from "./components/ReviewDialog";
-import { SettingsDialog } from "./components/SettingsDialog";
+import { SettingsPage } from "./components/SettingsPage";
+import { GitPage } from "./components/GitPage";
 import { TopBar } from "./components/TopBar";
 import { BrandMark, LoadingScreen, ToastStack } from "./components/ui";
 import { WelcomeScreen } from "./components/WelcomeScreen";
@@ -14,18 +15,33 @@ import { useJin } from "./state/useJin";
 import { useT } from "./lib/i18n";
 
 function Workspace() {
+  const page = useJin((state) => state.page);
+  const settingsCategory = useJin((state) => state.settingsCategory);
+  const setPage = useJin((state) => state.setPage);
   return (
     <div className="flex h-full min-h-0 flex-col">
       <TopBar />
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <LeftPanel />
-        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          <ReviewBar />
-          <div className="relative min-h-0 flex-1 overflow-hidden">
-            <ArchitectureCanvas />
-          </div>
-        </main>
-        <ChatPanel />
+        {page === "settings" ? (
+          <main className="min-w-0 flex-1 overflow-hidden">
+            <SettingsPage initialCategory={settingsCategory} onClose={() => setPage("workspace")} />
+          </main>
+        ) : page === "git" ? (
+          <main className="min-w-0 flex-1 overflow-hidden">
+            <GitPage />
+          </main>
+        ) : (
+          <>
+            <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+              <ReviewBar />
+              <div className="relative min-h-0 flex-1 overflow-hidden">
+                <ArchitectureCanvas />
+              </div>
+            </main>
+            <ChatPanel />
+          </>
+        )}
       </div>
     </div>
   );
@@ -119,6 +135,10 @@ export default function App() {
   const theme = app?.settings.theme;
   const glass = app?.settings.glass;
   const reduceMotion = app?.settings.ui.reduceMotion;
+  const fontScale = app?.settings.ui.fontScale;
+  const page = useJin((state) => state.page);
+  const settingsCategory = useJin((state) => state.settingsCategory);
+  const setPage = useJin((state) => state.setPage);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -135,6 +155,13 @@ export default function App() {
     return () => media.removeEventListener("change", apply);
   }, [theme, glass, reduceMotion]);
 
+  useEffect(() => {
+    if (fontScale) {
+      (document.documentElement.style as CSSStyleDeclaration & { zoom: string }).zoom =
+        String(fontScale);
+    }
+  }, [fontScale]);
+
   return (
     <>
       {!ready ? (
@@ -147,10 +174,13 @@ export default function App() {
         <LoadingScreen message={t("startup.readingState")} />
       ) : app.project ? (
         <Workspace />
+      ) : page === "settings" ? (
+        <div className="h-full min-h-0">
+          <SettingsPage initialCategory={settingsCategory} onClose={() => setPage("workspace")} />
+        </div>
       ) : (
         <WelcomeScreen />
       )}
-      <SettingsDialog />
       <ReviewDialog />
       <CommandPalette />
       <ToastStack />

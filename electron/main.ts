@@ -196,9 +196,17 @@ function emptySettings(): AppSettings {
       rtkCompression: false,
       smokeTest: "off",
       sandbox: false,
+      maxSteps: 32,
+      repairRounds: 2,
+      commandTimeoutSeconds: 120,
+      scanTokenBudget: 200_000,
+      l0InputStrategy: "full",
+      l0MaxAttempts: 3,
+      scanEstimateNotice: true,
+      scanProgressTokens: true,
     },
     identity: { actorId: "user:uninitialized", name: t("common.jinUser"), email: "" },
-    ui: { reduceMotion: false },
+    ui: { reduceMotion: false, fontScale: 1 },
     updates: { autoCheck: true, feedUrl: "" },
   };
 }
@@ -791,10 +799,43 @@ function registerIpcHandlers(): void {
     return requireSession().rejectConstraintProposal(id);
   });
 
-  ipcMain.handle(IPC_CHANNELS.toggleConstraint, async (_event, id: unknown, enabled: unknown) => {
-    if (typeof id !== "string") throw new Error(t("error.constraintUnknown"));
-    return requireSession().toggleConstraint(id, enabled === true);
+  ipcMain.handle(
+    IPC_CHANNELS.toggleConstraint,
+    async (_event, id: unknown, enabled: unknown, reason: unknown) => {
+      if (typeof id !== "string") throw new Error(t("error.constraintUnknown"));
+      return requireSession().toggleConstraint(
+        id,
+        enabled === true,
+        typeof reason === "string" ? reason : undefined,
+      );
+    },
+  );
+
+  ipcMain.handle(IPC_CHANNELS.addConstraintRule, async (_event, draft: unknown) => {
+    if (typeof draft !== "object" || draft === null) throw new Error(t("error.constraintUnknown"));
+    return requireSession().addConstraintRule(draft as never);
   });
+
+  ipcMain.handle(
+    IPC_CHANNELS.updateConstraintProposal,
+    async (_event, id: unknown, draft: unknown) => {
+      if (typeof id !== "string" || typeof draft !== "object" || draft === null) {
+        throw new Error(t("error.constraintProposalUnknown"));
+      }
+      return requireSession().updateConstraintProposal(id, draft as never);
+    },
+  );
+
+  ipcMain.handle(IPC_CHANNELS.previewConstraintRule, (_event, draft: unknown) => {
+    if (typeof draft !== "object" || draft === null) throw new Error(t("error.constraintUnknown"));
+    return requireSession().previewConstraint(draft as never);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.clearProjectCache, () => requireSession().clearProjectCache());
+
+  ipcMain.handle(IPC_CHANNELS.toolAudit, (_event, limit: unknown) =>
+    requireSession().toolAudit(typeof limit === "number" ? limit : 50),
+  );
 
   ipcMain.handle(IPC_CHANNELS.deleteConstraint, async (_event, id: unknown) => {
     if (typeof id !== "string") throw new Error(t("error.constraintUnknown"));

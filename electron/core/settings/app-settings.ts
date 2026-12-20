@@ -12,6 +12,7 @@ import type {
   SettingsPatch,
   ThemeMode,
   GlassStrength,
+  L0InputStrategy,
 } from "../../../shared/ipc";
 import { deleteSetting, getSetting, setSetting, type AppDatabase } from "../db/app-db";
 import { ulid } from "../ids/ulid";
@@ -57,6 +58,7 @@ const PROVIDER_KINDS: ReadonlySet<ProviderSettings["kind"]> = new Set([
   "ollama",
 ]);
 const REASONING_EFFORTS: ReadonlySet<ReasoningEffort> = new Set(["auto", "low", "medium", "high"]);
+const L0_STRATEGIES: ReadonlySet<L0InputStrategy> = new Set(["full", "balanced", "frugal"]);
 const DEFAULT_CONTEXT_WINDOW = 128_000;
 const DEFAULT_COMPACTION_RATIO = 0.8;
 
@@ -100,6 +102,14 @@ function defaults(): StoredSettings {
       rtkCompression: false,
       smokeTest: "off",
       sandbox: false,
+      maxSteps: 32,
+      repairRounds: 2,
+      commandTimeoutSeconds: 120,
+      scanTokenBudget: 200_000,
+      l0InputStrategy: "full",
+      l0MaxAttempts: 3,
+      scanEstimateNotice: true,
+      scanProgressTokens: true,
     },
     identity: {
       actorId: `user:${currentUserName()}:${ulid()}`,
@@ -108,6 +118,7 @@ function defaults(): StoredSettings {
     },
     ui: {
       reduceMotion: false,
+      fontScale: 1,
     },
     updates: {
       autoCheck: true,
@@ -262,6 +273,63 @@ function normalize(raw: unknown): StoredSettings {
           ? agent.smokeTest
           : fallback.agent.smokeTest,
       sandbox: typeof agent.sandbox === "boolean" ? agent.sandbox : fallback.agent.sandbox,
+      maxSteps: Math.round(
+        clamp(
+          typeof agent.maxSteps === "number" ? agent.maxSteps : fallback.agent.maxSteps,
+          4,
+          128,
+          fallback.agent.maxSteps,
+        ),
+      ),
+      repairRounds: Math.round(
+        clamp(
+          typeof agent.repairRounds === "number" ? agent.repairRounds : fallback.agent.repairRounds,
+          0,
+          5,
+          fallback.agent.repairRounds,
+        ),
+      ),
+      commandTimeoutSeconds: Math.round(
+        clamp(
+          typeof agent.commandTimeoutSeconds === "number"
+            ? agent.commandTimeoutSeconds
+            : fallback.agent.commandTimeoutSeconds,
+          5,
+          600,
+          fallback.agent.commandTimeoutSeconds,
+        ),
+      ),
+      scanTokenBudget: Math.round(
+        clamp(
+          typeof agent.scanTokenBudget === "number"
+            ? agent.scanTokenBudget
+            : fallback.agent.scanTokenBudget,
+          10_000,
+          2_000_000,
+          fallback.agent.scanTokenBudget,
+        ),
+      ),
+      l0InputStrategy: L0_STRATEGIES.has(agent.l0InputStrategy as L0InputStrategy)
+        ? (agent.l0InputStrategy as L0InputStrategy)
+        : fallback.agent.l0InputStrategy,
+      l0MaxAttempts: Math.round(
+        clamp(
+          typeof agent.l0MaxAttempts === "number"
+            ? agent.l0MaxAttempts
+            : fallback.agent.l0MaxAttempts,
+          1,
+          6,
+          fallback.agent.l0MaxAttempts,
+        ),
+      ),
+      scanEstimateNotice:
+        typeof agent.scanEstimateNotice === "boolean"
+          ? agent.scanEstimateNotice
+          : fallback.agent.scanEstimateNotice,
+      scanProgressTokens:
+        typeof agent.scanProgressTokens === "boolean"
+          ? agent.scanProgressTokens
+          : fallback.agent.scanProgressTokens,
     },
     identity: {
       actorId:
@@ -277,6 +345,12 @@ function normalize(raw: unknown): StoredSettings {
     ui: {
       reduceMotion:
         typeof ui.reduceMotion === "boolean" ? ui.reduceMotion : fallback.ui.reduceMotion,
+      fontScale: clamp(
+        typeof ui.fontScale === "number" ? ui.fontScale : fallback.ui.fontScale,
+        0.85,
+        1.3,
+        fallback.ui.fontScale,
+      ),
     },
     updates: {
       autoCheck:
@@ -378,6 +452,15 @@ export class SettingsStore {
   }
 
   save(patch: SettingsPatch): AppSettings {
+    if (patch.resetDefaults === true) {
+      // Restore defaults without touching stored secrets (separate keys) or
+      // the user's identity/actor id; provider profiles are cleared too.
+      const identity = this.readRaw().identity;
+      const fresh = defaults();
+      fresh.identity = identity;
+      this.writeRaw(fresh);
+      return this.get();
+    }
     const raw = this.readRaw();
 
     if (isLanguage(patch.language)) raw.language = patch.language;
@@ -502,6 +585,49 @@ export class SettingsStore {
     }
     if (typeof patch.agentSandbox === "boolean") {
       raw.agent.sandbox = patch.agentSandbox;
+    }
+    if (typeof patch.agentMaxSteps === "number") {
+      raw.agent.maxSteps = Math.round(clamp(patch.agentMaxSteps, 4, 128, raw.agent.maxSteps));
+    }
+    if (typeof patch.agentRepairRounds === "number") {
+      raw.agent.repairRounds = Math.round(
+        clamp(patch.agentRepairRounds, 0, 5, raw.agent.repairRounds),
+      );
+    }
+    if (typeof patch.agentCommandTimeoutSeconds === "number") {
+      raw.agent.commandTimeoutSeconds = Math.round(
+        clamp(patch.agentCommandTimeoutSeconds, 5, 600, raw.agent.commandTimeoutSeconds),
+      );
+    }
+    if (typeof patch.agentScanTokenBudget === "number") {
+      raw.agent.scanTokenBudget = Math.round(
+        clamp(patch.agentScanTokenBudget, 10_000, 2_000_000, raw.agent.scanTokenBudget),
+      );
+    }
+    if (patch.agentL0InputStrategy && L0_STRATEGIES.has(patch.agentL0InputStrategy)) {
+      raw.agent.l0InputStrategy = patch.agentL0InputStrategy;
+    }
+    if (typeof patch.agentL0MaxAttempts === "number") {
+      raw.agent.l0MaxAttempts = Math.round(
+        clamp(patch.agentL0MaxAttempts, 1, 6, raw.agent.l0MaxAttempts),
+      );
+    }
+    if (typeof patch.agentScanEstimateNotice === "boolean") {
+      raw.agent.scanEstimateNotice = patch.agentScanEstimateNotice;
+    }
+    if (typeof patch.agentScanProgressTokens === "boolean") {
+      raw.agent.scanProgressTokens = patch.agentScanProgressTokens;
+    }
+    if (typeof patch.uiFontScale === "number") {
+      raw.ui.fontScale = clamp(patch.uiFontScale, 0.85, 1.3, raw.ui.fontScale);
+    }
+    if (Array.isArray(patch.importProviderProfiles)) {
+      // Imported profiles carry no keys; hasApiKey is forced off so the UI
+      // never claims a secret exists on this machine when it does not.
+      raw.providerProfiles = normalizeProfiles(
+        patch.importProviderProfiles.map((profile) => ({ ...profile, hasApiKey: false })),
+        [],
+      );
     }
     if (typeof patch.userName === "string" && patch.userName.trim()) {
       raw.identity.name = patch.userName.trim();

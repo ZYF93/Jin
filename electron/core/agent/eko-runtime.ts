@@ -32,7 +32,7 @@ export const MAX_STAGED_BYTES = 2 * 1024 * 1024;
 const MAX_READ_BYTES = 200 * 1024;
 const MAX_ARCHITECTURE_NODES = 320;
 const MAX_ARCHITECTURE_EDGES = 480;
-const MAX_EKO_STEPS = 32;
+export const MAX_EKO_STEPS = 32;
 const configuredEkoModules = new WeakSet<object>();
 export { configuredEkoModules };
 
@@ -390,6 +390,10 @@ export interface EkoCoderInput {
    * as a tool error, closing the shell bypass around staged edits.
    */
   sandbox?: boolean;
+  /** Tool-step budget for this worker (settings agent.maxSteps; default 32). */
+  maxSteps?: number;
+  /** Per-command timeout seconds (settings agent.commandTimeoutSeconds; default 120). */
+  commandTimeoutSeconds?: number;
   onProgress?: (message: string) => void;
   /** Tool-step progress within the 32-step budget (resets on continuation). */
   onStep?: (step: number, total: number) => void;
@@ -942,7 +946,7 @@ export async function runEkoCoder(
     {
       name: "run_shell",
       description:
-        "Run one bounded shell command inside the project (default 15s, max 30s, 32 KB output). Use for tests, builds and read-only inspection. Absolute paths, home shortcuts and destructive commands are rejected; every call is audited." +
+        `Run one bounded shell command inside the project (timeout ${input.commandTimeoutSeconds ?? 120}s from settings, 32 KB output). Use for tests, builds and read-only inspection. Absolute paths, home shortcuts and destructive commands are rejected; every call is audited.` +
         (input.sandbox
           ? " Sandbox mode is ON: the environment is whitelisted (secret-looking variables are stripped), HOME/TMPDIR point inside the workspace, network access is blocked where the platform supports it (the result reports the isolation level achieved), and any file the command writes outside the approved paths is detected and reported as an error — use write_file/apply_patch for edits, not shell redirection."
           : ""),
@@ -957,7 +961,7 @@ export async function runEkoCoder(
           },
           timeoutMs: {
             type: "number",
-            description: "Timeout in milliseconds, clamped to 1000-30000.",
+            description: "Timeout in milliseconds, clamped to the settings command timeout.",
           },
         },
         required: ["command"],
@@ -965,10 +969,11 @@ export async function runEkoCoder(
       async execute(args) {
         const command = typeof args.command === "string" ? args.command : "";
         const cwd = typeof args.cwd === "string" ? args.cwd : "";
+        const capMs = (input.commandTimeoutSeconds ?? 120) * 1000;
         const timeoutMs =
           typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs)
-            ? args.timeoutMs
-            : undefined;
+            ? Math.min(args.timeoutMs, capMs)
+            : capMs;
         if (!command.trim()) return toolResult("Error: command is required", true);
         try {
           // Materialize staged edits so tests/builds judge the new code.
@@ -1073,6 +1078,7 @@ export async function runEkoCoder(
           const checks = await workspace.withMaterialized(() =>
             runProjectChecks(input.root, input.signal, undefined, {
               sandbox: input.sandbox === true,
+              timeoutMs: (input.commandTimeoutSeconds ?? 120) * 1000,
             }),
           );
           if (checks.length === 0) return toolResult("No project checks to run.");
@@ -1217,11 +1223,12 @@ export async function runEkoCoder(
     },
   }));
 
+  const maxSteps = Math.max(1, Math.round(input.maxSteps ?? MAX_EKO_STEPS));
   const moduleConfig = module.config;
-  if (!configuredEkoModules.has(module)) {
-    moduleConfig.maxReactNum = MAX_EKO_STEPS;
-    configuredEkoModules.add(module);
-  }
+  // Set on every run: the step budget is a user setting now, and parallel
+  // workers in one implementation share the same configured value.
+  moduleConfig.maxReactNum = maxSteps;
+  configuredEkoModules.add(module);
   const system = input.system;
   // Project hooks get a chance to prepare or veto the implementation.
   const beforeImplement = await runHooks({
@@ -1238,7 +1245,7 @@ export async function runEkoCoder(
   }
   const runOnce = async (taskText: string): Promise<string> => {
     let stepCount = 0;
-    input.onStep?.(0, MAX_EKO_STEPS);
+    input.onStep?.(0, maxSteps);
     const agent = new JinAgent({
       name: "jin_coder",
       description:
@@ -1276,8 +1283,8 @@ export async function runEkoCoder(
               input.onText?.(message.text, Boolean(message.streamDone));
             }
           } else if (message.type === "tool_use" && typeof message.toolName === "string") {
-            stepCount = Math.min(MAX_EKO_STEPS, stepCount + 1);
-            input.onStep?.(stepCount, MAX_EKO_STEPS);
+            stepCount = Math.min(maxSteps, stepCount + 1);
+            input.onStep?.(stepCount, maxSteps);
             input.onProgress?.(`Eko: ${message.toolName}`);
             input.onActivity?.({
               tool: message.toolName,

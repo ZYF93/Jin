@@ -2,6 +2,9 @@ import { contextBridge, ipcRenderer } from "electron";
 import {
   IPC_CHANNELS,
   type AppSettings,
+  type ConstraintPreview,
+  type ConstraintRuleDraft,
+  type ToolAuditEntry,
   type AppState,
   type FileContent,
   type FileNode,
@@ -62,8 +65,18 @@ const bridge: JinBridge = {
     ipcRenderer.invoke(IPC_CHANNELS.approveConstraintProposal, id) as Promise<AppState>,
   rejectConstraintProposal: (id: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.rejectConstraintProposal, id) as Promise<AppState>,
-  toggleConstraint: (id: string, enabled: boolean) =>
-    ipcRenderer.invoke(IPC_CHANNELS.toggleConstraint, id, enabled) as Promise<AppState>,
+  toggleConstraint: (id: string, enabled: boolean, reason?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.toggleConstraint, id, enabled, reason) as Promise<AppState>,
+  addConstraintRule: (draft: ConstraintRuleDraft) =>
+    ipcRenderer.invoke(IPC_CHANNELS.addConstraintRule, draft) as Promise<AppState>,
+  updateConstraintProposal: (id: string, draft: ConstraintRuleDraft) =>
+    ipcRenderer.invoke(IPC_CHANNELS.updateConstraintProposal, id, draft) as Promise<AppState>,
+  previewConstraintRule: (draft: ConstraintRuleDraft) =>
+    ipcRenderer.invoke(IPC_CHANNELS.previewConstraintRule, draft) as Promise<ConstraintPreview>,
+  clearProjectCache: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.clearProjectCache) as Promise<{ removed: string[] }>,
+  toolAudit: (limit?: number) =>
+    ipcRenderer.invoke(IPC_CHANNELS.toolAudit, limit) as Promise<ToolAuditEntry[]>,
   deleteConstraint: (id: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.deleteConstraint, id) as Promise<AppState>,
   retryImplementation: (versionId?: string) =>

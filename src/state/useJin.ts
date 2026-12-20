@@ -40,6 +40,16 @@ import {
 
 export type LeftTab = "intents" | "files" | "git" | "constraints";
 export type SettingsTab = "general" | "provider" | "team" | "tools";
+export type SettingsCategory =
+  | "model"
+  | "safety"
+  | "scan"
+  | "tools"
+  | "git"
+  | "look"
+  | "data"
+  | "constraints";
+export type AppPage = "workspace" | "settings" | "git";
 export type ToastKind = "info" | "success" | "error";
 
 export interface Toast {
@@ -83,6 +93,8 @@ interface JinStore {
   demoGraph: boolean;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
+  settingsCategory: SettingsCategory;
+  page: AppPage;
   commandOpen: boolean;
   reviewOpen: boolean;
   selectedVersionId: string | null;
@@ -240,7 +252,8 @@ interface JinStore {
   setSelectedNode: (id: string | null) => void;
   setFocusNode: (id: string | null) => void;
   setDemoGraph: (enabled: boolean) => void;
-  openSettings: (tab?: SettingsTab) => void;
+  openSettings: (tab?: SettingsTab | SettingsCategory) => void;
+  setPage: (page: AppPage) => void;
   setSettingsOpen: (open: boolean) => void;
   setComposerSeed: (text: string) => void;
   setSettingsTab: (tab: SettingsTab) => void;
@@ -357,6 +370,8 @@ export const useJin = create<JinStore>((set, get) => {
       patch.demoGraph = false;
       patch.expandedL0 = {};
       patch.leftTab = "intents";
+      patch.page = "workspace";
+      patch.settingsOpen = false;
       patch.reviewOpen = false;
       patch.selectedVersionId = null;
       patch.versionReplay = null;
@@ -422,6 +437,8 @@ export const useJin = create<JinStore>((set, get) => {
     demoGraph: new URLSearchParams(window.location.search).get("demo") === "1",
     settingsOpen: false,
     settingsTab: "general",
+    settingsCategory: "look",
+    page: "workspace",
     commandOpen: false,
     reviewOpen: false,
     selectedVersionId: null,
@@ -1241,11 +1258,24 @@ export const useJin = create<JinStore>((set, get) => {
     collapseAllL0: () => set({ expandedL0: {} }),
 
     setLeftTab: (tab) => {
-      set({ leftTab: tab });
+      if (tab === "git") {
+        set({ leftTab: tab, page: "git", settingsOpen: false });
+        void get().loadGit();
+        return;
+      }
+      if (tab === "constraints") {
+        set({
+          leftTab: tab,
+          page: "settings",
+          settingsOpen: true,
+          settingsCategory: "constraints",
+        });
+        return;
+      }
+      set({ leftTab: tab, page: "workspace", settingsOpen: false });
       if (tab === "files" && !get().fileTree && !get().fileTreeLoading) {
         void get().loadFileTree();
       }
-      if (tab === "git") void get().loadGit();
     },
 
     setSelectedNode: (id) => set({ selectedNodeId: id }),
@@ -1268,9 +1298,33 @@ export const useJin = create<JinStore>((set, get) => {
         versionReplay: enabled ? null : get().versionReplay,
       }),
 
-    openSettings: (tab = "general") => set({ settingsOpen: true, settingsTab: tab }),
+    openSettings: (tab = "general") => {
+      const category: SettingsCategory =
+        tab === "provider"
+          ? "model"
+          : tab === "team"
+            ? "git"
+            : tab === "tools"
+              ? "tools"
+              : tab === "general"
+                ? "look"
+                : tab;
+      set({ settingsOpen: true, settingsCategory: category, page: "settings" });
+    },
 
-    setSettingsOpen: (open) => set({ settingsOpen: open }),
+    setPage: (page) =>
+      set({
+        page,
+        settingsOpen: page === "settings",
+        ...(page === "git" ? { leftTab: "git" as LeftTab } : {}),
+      }),
+
+    setSettingsOpen: (open) =>
+      set(
+        open
+          ? { settingsOpen: true, page: "settings" }
+          : { settingsOpen: false, page: "workspace" },
+      ),
     setComposerSeed: (text) => set({ composerSeed: text }),
 
     setSettingsTab: (tab) => set({ settingsTab: tab }),

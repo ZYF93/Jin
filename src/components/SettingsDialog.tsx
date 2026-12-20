@@ -124,7 +124,7 @@ function parseCustomHeaders(text: string): Record<string, string> {
   return headers;
 }
 
-function updateStatusText(
+export function updateStatusText(
   update: UpdateState,
   t: (key: MessageKey, params?: TranslationParams) => string,
 ): string {
@@ -164,7 +164,7 @@ function updateStatusText(
   }
 }
 
-function RulesSection() {
+export function RulesSection() {
   const t = useT();
   const app = useJin((state) => state.app);
   const [content, setContent] = useState("");
@@ -1208,7 +1208,7 @@ function ProviderTab({
   );
 }
 
-function TeamTab() {
+export function TeamTab() {
   const t = useT();
   const app = useJin((state) => state.app);
   const installMergeDriver = useJin((state) => state.installMergeDriver);
@@ -1558,7 +1558,7 @@ interface McpImportRow {
   config: McpServerConfig;
 }
 
-function ToolsTab() {
+export function ToolsTab() {
   const t = useT();
   const app = useJin((state) => state.app);
   const refreshTools = useJin((state) => state.refreshTools);

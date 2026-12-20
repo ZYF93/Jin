@@ -111,6 +111,10 @@ export interface ArchitectureDesignInput {
    * remaining work as pending — it never masquerades as complete.
    */
   tokenBudget?: number;
+  /** L0 input detail strategy (settings agent.l0InputStrategy; default full). */
+  l0InputStrategy?: "full" | "balanced" | "frugal";
+  /** L0 attempts (diagnosis retries) before blocking (default 3). */
+  l0MaxAttempts?: number;
   /**
    * Read-only snippet reader for files whose structural/LSP facts are too
    * sparse to describe. Must stay inside the project root; defaults to a
@@ -223,6 +227,7 @@ export function estimateArchitectureDesign(
     model?: string;
     lspFacts?: LspFacts;
     root?: string;
+    l0InputStrategy?: "full" | "balanced" | "frugal";
   } = {},
 ): ArchDesignEstimate {
   const files = scan.files.length;
@@ -233,6 +238,7 @@ export function estimateArchitectureDesign(
     model: options.model,
     intent: options.root ? readProjectIntent(options.root) : undefined,
     systemChars: 2_000,
+    minLevel: l0StrategyMinLevel(options.l0InputStrategy),
   });
   const estimatedTokens =
     estimateLspFeedTokens(plan.slices, 2_000) +
@@ -1206,6 +1212,13 @@ export interface L0InputPlan {
  * multiple messages happens only when the coarsest level still overflows;
  * slice size is derived from the threshold.
  */
+/** Starting degradation level for each L0 input strategy setting. */
+export function l0StrategyMinLevel(
+  strategy: "full" | "balanced" | "frugal" | undefined,
+): L0InputLevel {
+  return strategy === "frugal" ? 3 : strategy === "balanced" ? 2 : 0;
+}
+
 export function planL0Input(
   scan: ScanResult,
   lspFacts: LspFacts | undefined,
@@ -1288,6 +1301,8 @@ export async function runArchitectureDesignAgent(
   const facetSignature = (files: string[]): string =>
     files.map((file) => `${file}@${fileSignature(file)}`).join("|");
   const tokenBudget = input.tokenBudget ?? DEFAULT_SCAN_TOKEN_BUDGET;
+  const l0MaxAttempts = Math.max(1, Math.round(input.l0MaxAttempts ?? 3));
+  const l0MinLevel = l0StrategyMinLevel(input.l0InputStrategy);
   let tokensUsed = 0;
   let modelCalls = 0;
   let budgetExhausted = false;
@@ -1567,7 +1582,7 @@ export async function runArchitectureDesignAgent(
         ),
       ).length;
       const coverage = targetFiles.length === 0 ? 1 : covered / targetFiles.length;
-      if (parsed.nodes.length > 0 && coverage < 0.5 && attemptNo < 3) {
+      if (parsed.nodes.length > 0 && coverage < 0.5 && attemptNo < l0MaxAttempts) {
         l0AttemptLog.push(
           `L0 第 ${attemptNo} 次尝试（${calls} 次模型调用）：coverage-insufficient（覆盖不足 ${covered}/${targetFiles.length} 个文件）`,
         );
@@ -1592,7 +1607,7 @@ export async function runArchitectureDesignAgent(
      * a resumable stop (raise the budget / retry; the next pass re-feeds
      * from slice 1 because no server-side session exists to resume).
      */
-    const tryL0Feed = async (minLevel: L0InputLevel = 0): Promise<boolean> => {
+    const tryL0Feed = async (minLevel: L0InputLevel = l0MinLevel): Promise<boolean> => {
       // Full facts first, single message first; degrade level by level only
       // past 60% of the context window, slice only past the coarsest level.
       const plan = planL0Input(input.scan, input.lspFacts, {
@@ -1724,6 +1739,7 @@ export async function runArchitectureDesignAgent(
       !l0Ok &&
       !input.signal.aborted &&
       !budgetExhausted &&
+      l0Attempts < l0MaxAttempts &&
       (l0InputLevel ?? 0) < 4 &&
       /invalid-json|truncat|context|too long|too large|length|413/i.test(
         `${classifyL0Failure()} ${l0LastError}`,
@@ -1731,7 +1747,7 @@ export async function runArchitectureDesignAgent(
     ) {
       l0Ok = await tryL0Feed(((l0InputLevel ?? 0) + 1) as L0InputLevel);
     }
-    if (!l0Ok && !input.signal.aborted && !budgetExhausted) {
+    if (!l0Ok && !input.signal.aborted && !budgetExhausted && l0Attempts < l0MaxAttempts) {
       const diag = l0Diag.current
         ? `Previous answer shape="${l0Diag.current.shape}", raw modules=${l0Diag.current.rawCount}, dropped for paths not in the layout=${l0Diag.current.droppedNoRealPath}, duplicates=${l0Diag.current.droppedDuplicate}.`
         : `Previous attempt failed: ${l0LastError.slice(0, 300)}`;
@@ -1740,7 +1756,7 @@ export async function runArchitectureDesignAgent(
         ` ${diag} Diagnosis: ${classifyL0Failure()}. Retry with the compact directory list below (directory + file count + LSP symbols): copy directory paths exactly as listed, cover every directory, return {"modules":[...]} with a responsibility for each.`,
         1,
       );
-      if (!l0Ok && !input.signal.aborted && !budgetExhausted && l0Attempts < 3) {
+      while (!l0Ok && !input.signal.aborted && !budgetExhausted && l0Attempts < l0MaxAttempts) {
         l0Ok = await tryL0(
           compactLayout,
           ` ${diag} Final retry: keep it minimal — one module per top-level directory listed below is acceptable. Strict JSON only: {"modules":[{"name":"...","kind":"module","paths":["<exact directory>"],"responsibility":"..."}]}.`,

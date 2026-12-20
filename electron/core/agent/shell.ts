@@ -17,7 +17,7 @@ import {
 export type { NetworkIsolation, SandboxOptions } from "./sandbox";
 
 export const DEFAULT_SHELL_TIMEOUT_MS = 15_000;
-export const MAX_SHELL_TIMEOUT_MS = 30_000;
+export const MAX_SHELL_TIMEOUT_MS = 600_000;
 export const MAX_SHELL_OUTPUT_BYTES = 32 * 1024;
 
 export interface ShellRunInput {

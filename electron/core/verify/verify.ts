@@ -264,7 +264,7 @@ export async function runProjectChecks(
   root: string,
   signal?: AbortSignal,
   onProgress?: (current: number, total: number, script: string) => void,
-  options: { sandbox?: boolean } = {},
+  options: { sandbox?: boolean; timeoutMs?: number } = {},
 ): Promise<ImplementationCheck[]> {
   const packagePath = join(root, "package.json");
   if (!existsSync(packagePath)) {
@@ -306,7 +306,16 @@ export async function runProjectChecks(
   for (const [index, script] of selected.entries()) {
     if (signal?.aborted) throw abortError();
     onProgress?.(index, selected.length, script);
-    checks.push(await runScript(root, manager, script, 180_000, signal, options.sandbox === true));
+    checks.push(
+      await runScript(
+        root,
+        manager,
+        script,
+        options.timeoutMs ?? 180_000,
+        signal,
+        options.sandbox === true,
+      ),
+    );
     onProgress?.(index + 1, selected.length, script);
   }
   return checks;

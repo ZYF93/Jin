@@ -52,6 +52,9 @@ import type {
   VersionReplay,
   WalInfo,
   AppSettings,
+  ConstraintPreview,
+  ConstraintRuleDraft,
+  ToolAuditEntry,
 } from "../../shared/ipc";
 import { commitFileTransaction, type StagedFileEdit } from "./agent/file-transaction";
 import {
@@ -79,6 +82,7 @@ import {
 import {
   evaluateAssertions,
   evaluateConstraints,
+  previewConstraintRule,
   scanWorkspaceFiles,
 } from "./constraints/evaluate";
 import { draftConstraintRule, heuristicConstraintDraft } from "./constraints/propose";
@@ -3050,7 +3054,9 @@ export class ProjectSession {
                 })
               : this.t("wait.designDone", { count: progress.current });
       const tokenNote =
-        progress.tokensUsed !== undefined && progress.tokenBudget
+        settings.agent.scanProgressTokens !== false &&
+        progress.tokensUsed !== undefined &&
+        progress.tokenBudget
           ? ` · ${Math.round(progress.tokensUsed / 1000)}k/${Math.round(progress.tokenBudget / 1000)}k tokens`
           : "";
       this.setScanWait(
@@ -3092,8 +3098,9 @@ export class ProjectSession {
       model: provider.model,
       lspFacts: this.lastLspFacts ?? undefined,
       root: this.root,
+      l0InputStrategy: settings.agent.l0InputStrategy ?? "full",
     });
-    if (estimate.estimatedTokens > 100_000) {
+    if (settings.agent.scanEstimateNotice !== false && estimate.estimatedTokens > 100_000) {
       this.addMessage(
         "assistant",
         "scan",
@@ -3116,6 +3123,9 @@ export class ProjectSession {
       rules: this.agentRules(),
       temperature: settings.agent.temperature,
       maxTokens: Math.min(settings.agent.maxTokens, 16000),
+      tokenBudget: settings.agent.scanTokenBudget ?? 200_000,
+      l0InputStrategy: settings.agent.l0InputStrategy ?? "full",
+      l0MaxAttempts: settings.agent.l0MaxAttempts ?? 3,
       signal,
       onUsage: (usage) => this.recordUsage("semantic", provider.model, usage),
       onRetryWait: (wait) => {
@@ -4350,6 +4360,8 @@ Rules:
                   images: this.lastUserImages,
                   rtk: settings.agent.rtkCompression,
                   sandbox: settings.agent.sandbox === true,
+                  maxSteps: settings.agent.maxSteps ?? 32,
+                  commandTimeoutSeconds: settings.agent.commandTimeoutSeconds ?? 120,
                   webSearch: { endpoint: provider.searchEndpoint, apiKey: provider.searchApiKey },
                   onTodos: (todoSummary, list) => {
                     if (signal.aborted) return;
@@ -4712,7 +4724,10 @@ Rules:
                 this.emitState();
                 this.emitStream();
               },
-              { sandbox: sandboxOn },
+              {
+                sandbox: sandboxOn,
+                timeoutMs: (settings.agent.commandTimeoutSeconds ?? 120) * 1000,
+              },
             );
             // Deterministic stage: plan assertions + enabled standing
             // constraints, evaluated by code against the materialized
@@ -4741,11 +4756,14 @@ Rules:
                   signal,
                   scan,
                   sandbox: sandboxOn,
+                  timeoutMs: (settings.agent.commandTimeoutSeconds ?? 120) * 1000,
                 })),
                 ...(await evaluateConstraints(workspace, enabledRules, {
                   signal,
                   scan,
                   sandbox: sandboxOn,
+                  timeoutMs: (settings.agent.commandTimeoutSeconds ?? 120) * 1000,
+                  onIntercept: (rule) => this.recordConstraintIntercept(rule.id),
                 })),
               );
             }
@@ -4761,10 +4779,14 @@ Rules:
           },
           repair: async (failing, round) => {
             metricRepairRounds = round;
-            this.setAgentWait("repair", this.t("wait.repair", { current: round, total: 2 }), {
-              current: round,
-              total: 2,
-            });
+            this.setAgentWait(
+              "repair",
+              this.t("wait.repair", { current: round, total: settings.agent.repairRounds ?? 2 }),
+              {
+                current: round,
+                total: settings.agent.repairRounds ?? 2,
+              },
+            );
             this.emitState();
             this.pushActivity(
               "repair",
@@ -4810,17 +4832,26 @@ Rules:
               images: this.lastUserImages,
               rtk: settings.agent.rtkCompression,
               sandbox: settings.agent.sandbox === true,
+              maxSteps: settings.agent.maxSteps ?? 32,
+              commandTimeoutSeconds: settings.agent.commandTimeoutSeconds ?? 120,
               onActivity: (entry) => {
                 if (signal.aborted) return;
                 this.pushActivity(entry.tool, entry.detail, entry.isError);
               },
               onStep: (step, total) => {
                 if (signal.aborted) return;
-                this.setAgentWait("repair", this.t("wait.repair", { current: round, total: 2 }), {
-                  current: step,
-                  total,
-                  detail: `repair ${round}`,
-                });
+                this.setAgentWait(
+                  "repair",
+                  this.t("wait.repair", {
+                    current: round,
+                    total: settings.agent.repairRounds ?? 2,
+                  }),
+                  {
+                    current: step,
+                    total,
+                    detail: `repair ${round}`,
+                  },
+                );
                 this.emitState();
               },
               onText: (text) => {
@@ -4831,7 +4862,12 @@ Rules:
                   `repair ${round}`,
                   { content: text },
                 );
-                publishWorkerStream(this.t("wait.repair", { current: round, total: 2 }));
+                publishWorkerStream(
+                  this.t("wait.repair", {
+                    current: round,
+                    total: settings.agent.repairRounds ?? 2,
+                  }),
+                );
               },
               onRetryWait: (wait) => {
                 if (signal.aborted) return;
@@ -4917,6 +4953,7 @@ Rules:
         {
           skipProjectChecks: reacceptOnly,
           priorProjectChecks: retained?.projectChecks ?? [],
+          maxRepairRounds: settings.agent.repairRounds ?? 2,
         },
       );
       const changedFinal = pipeline.staged;
@@ -5644,7 +5681,14 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       const index = file.proposals.findIndex((proposal) => proposal.id === id);
       if (index < 0) throw new Error(this.t("error.constraintProposalUnknown"));
       const [proposal] = file.proposals.splice(index, 1);
-      approved = { ...(proposal as ConstraintProposal).rule, enabled: true };
+      approved = {
+        ...(proposal as ConstraintProposal).rule,
+        enabled: true,
+        approvedBy: this.deps.settings.get().identity.name,
+        approvedAt: nowIso(),
+        disabledAt: undefined,
+        disabledReason: undefined,
+      };
       const invalid = validateRuleForProject(this.root, approved);
       if (invalid) throw new Error(invalid);
       file.rules.push(approved);
@@ -5677,12 +5721,19 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
     return this.getState();
   }
 
-  async toggleConstraint(id: string, enabled: boolean): Promise<AppState> {
+  async toggleConstraint(id: string, enabled: boolean, reason?: string): Promise<AppState> {
     let toggled: ConstraintRule | null = null;
     mutateConstraints(this.root, (file) => {
       const rule = file.rules.find((candidate) => candidate.id === id);
       if (!rule) throw new Error(this.t("error.constraintUnknown"));
       rule.enabled = enabled;
+      if (enabled) {
+        rule.disabledAt = undefined;
+        rule.disabledReason = undefined;
+      } else {
+        rule.disabledAt = nowIso();
+        rule.disabledReason = reason?.trim().slice(0, 300) || undefined;
+      }
       toggled = rule;
     });
     const rule = toggled as unknown as ConstraintRule;
@@ -5707,6 +5758,152 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
     this.appendConstraintAudit("deleted", rule, describeConstraintRule(rule));
     this.emitState();
     return this.getState();
+  }
+
+  /** Build a full rule from a settings-library draft (id/timestamps assigned here). */
+  private ruleFromDraft(draft: ConstraintRuleDraft, enabled: boolean): ConstraintRule {
+    const base = {
+      id: ulid(),
+      name: draft.name.trim().slice(0, 200),
+      enabled,
+      source: "manual",
+      createdAt: nowIso(),
+    };
+    const rule: ConstraintRule =
+      draft.kind === "forbidden-import"
+        ? { ...base, kind: draft.kind, from: draft.from.trim(), to: draft.to.trim() }
+        : draft.kind === "forbidden-pattern"
+          ? {
+              ...base,
+              kind: draft.kind,
+              pattern: draft.pattern,
+              ...(draft.paths?.length
+                ? { paths: draft.paths.map((path) => path.trim()).filter(Boolean) }
+                : {}),
+            }
+          : {
+              ...base,
+              kind: draft.kind,
+              command: draft.command.trim(),
+              ...(draft.expectExitCode !== undefined
+                ? { expectExitCode: draft.expectExitCode }
+                : {}),
+            };
+    const invalid = validateRuleForProject(this.root, rule);
+    if (invalid) throw new Error(invalid);
+    return rule;
+  }
+
+  /** Manually add a standing rule from the settings library; enabled now, audited. */
+  async addConstraintRule(draft: ConstraintRuleDraft): Promise<AppState> {
+    const rule = {
+      ...this.ruleFromDraft(draft, true),
+      approvedBy: this.deps.settings.get().identity.name,
+      approvedAt: nowIso(),
+    };
+    mutateConstraints(this.root, (file) => {
+      if (constraintAlreadyKnown(file, rule)) {
+        throw new Error(this.t("session.constraintAlreadyKnown", { name: rule.name }));
+      }
+      file.rules.push(rule);
+    });
+    this.appendConstraintAudit("approved", rule, `manual: ${describeConstraintRule(rule)}`);
+    this.emitState();
+    return this.getState();
+  }
+
+  /** Edit a pending proposal's rule before approval (改后再批); stays pending. */
+  async updateConstraintProposal(id: string, draft: ConstraintRuleDraft): Promise<AppState> {
+    let edited: ConstraintRule | null = null;
+    mutateConstraints(this.root, (file) => {
+      const proposal = file.proposals.find((candidate) => candidate.id === id);
+      if (!proposal) throw new Error(this.t("error.constraintProposalUnknown"));
+      const replacement = {
+        ...this.ruleFromDraft(draft, false),
+        id: proposal.rule.id,
+        source: proposal.rule.source,
+        createdAt: proposal.rule.createdAt,
+      };
+      proposal.rule = replacement;
+      edited = replacement;
+    });
+    const rule = edited as unknown as ConstraintRule;
+    this.appendConstraintAudit("proposed", rule, `edited: ${describeConstraintRule(rule)}`, id);
+    this.emitState();
+    return this.getState();
+  }
+
+  /** Dry-run a draft rule against current code; never enables or executes it. */
+  previewConstraint(draft: ConstraintRuleDraft): ConstraintPreview {
+    return previewConstraintRule(this.root, this.ruleFromDraft(draft, false));
+  }
+
+  /** Count one acceptance-round failure of a standing rule (intercept stats). */
+  private recordConstraintIntercept(ruleId: string): void {
+    try {
+      mutateConstraints(this.root, (file) => {
+        const rule = file.rules.find((candidate) => candidate.id === ruleId);
+        if (!rule) return;
+        rule.interceptCount = (rule.interceptCount ?? 0) + 1;
+        rule.lastInterceptAt = nowIso();
+      });
+    } catch {
+      // Stats are best-effort; acceptance must not fail on counting.
+    }
+  }
+
+  /**
+   * Clear rebuildable project cache (scan checkpoint/manifest, metrics and
+   * usage ledgers). WAL, constraints, chat history and proposals are NOT
+   * touched — those are records, not cache.
+   */
+  clearProjectCache(): { removed: string[] } {
+    const dir = cachePath(this.root);
+    const removed: string[] = [];
+    for (const name of [
+      "arch-progress.json",
+      "scan-manifest.json",
+      "task-metrics.json",
+      "usage.json",
+    ]) {
+      const path = join(dir, name);
+      if (existsSync(path)) {
+        unlinkSync(path);
+        removed.push(name);
+      }
+    }
+    this.emitState();
+    return { removed };
+  }
+
+  /** Recent shell tool-call audit rows, newest first. */
+  toolAudit(limit = 50): ToolAuditEntry[] {
+    const path = join(cachePath(this.root), "shell-audit.jsonl");
+    let text: string;
+    try {
+      text = readFileSync(path, "utf8");
+    } catch {
+      return [];
+    }
+    const entries: ToolAuditEntry[] = [];
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line) as Partial<ToolAuditEntry>;
+        if (typeof parsed.command === "string") {
+          entries.push({
+            at: typeof parsed.at === "string" ? parsed.at : "",
+            command: parsed.command,
+            cwd: typeof parsed.cwd === "string" ? parsed.cwd : ".",
+            ...(typeof parsed.rejected === "string" ? { rejected: parsed.rejected } : {}),
+            ...(typeof parsed.rtkCommand === "string" ? { rtkCommand: parsed.rtkCommand } : {}),
+          });
+        }
+      } catch {
+        // Skip malformed audit lines.
+      }
+    }
+    return entries.slice(-Math.max(1, Math.min(200, limit))).reverse();
   }
 
   /** Reconstruct a historical version from WAL ancestry without mutating the live fold. */

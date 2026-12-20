@@ -55,6 +55,15 @@ interface ConstraintRuleBase {
   /** Where the rule came from, e.g. `manual`, `review-feedback`, `acceptance-failure`. */
   source: string;
   createdAt: string;
+  /** Who approved (or manually added) the rule; absent on pre-existing rules. */
+  approvedBy?: string;
+  approvedAt?: string;
+  /** When/why the rule was last disabled; cleared on re-enable. */
+  disabledAt?: string;
+  disabledReason?: string;
+  /** Times this rule failed an acceptance check round (since instrumentation). */
+  interceptCount?: number;
+  lastInterceptAt?: string;
 }
 
 export type ConstraintRule = ConstraintRuleBase &
@@ -332,6 +341,22 @@ export function parseConstraintRule(value: unknown): ConstraintRule | null {
     enabled: value.enabled === true,
     source: cleanString(value.source, 80) || "manual",
     createdAt: cleanString(value.createdAt, 64),
+    ...(cleanString(value.approvedBy, 120)
+      ? { approvedBy: cleanString(value.approvedBy, 120) }
+      : {}),
+    ...(cleanString(value.approvedAt, 64) ? { approvedAt: cleanString(value.approvedAt, 64) } : {}),
+    ...(cleanString(value.disabledAt, 64) ? { disabledAt: cleanString(value.disabledAt, 64) } : {}),
+    ...(cleanString(value.disabledReason, 300)
+      ? { disabledReason: cleanString(value.disabledReason, 300) }
+      : {}),
+    ...(typeof value.interceptCount === "number" &&
+    Number.isFinite(value.interceptCount) &&
+    value.interceptCount > 0
+      ? { interceptCount: Math.round(value.interceptCount) }
+      : {}),
+    ...(cleanString(value.lastInterceptAt, 64)
+      ? { lastInterceptAt: cleanString(value.lastInterceptAt, 64) }
+      : {}),
   };
   let rule: ConstraintRule | null = null;
   if (value.kind === "forbidden-import") {

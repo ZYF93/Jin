@@ -41,6 +41,8 @@ export interface ProjectInfo {
 }
 
 export type ReasoningEffort = "auto" | "low" | "medium" | "high";
+/** L0 scan input strategy: full facts first, or start degraded to save tokens. */
+export type L0InputStrategy = "full" | "balanced" | "frugal";
 
 export interface ProviderSettings {
   kind: "none" | "openai-compatible" | "openai-responses" | "anthropic" | "gemini" | "ollama";
@@ -159,6 +161,22 @@ export interface AppSettings {
      * variables (private registries, codegen tokens).
      */
     sandbox: boolean;
+    /** Max tool steps for one implementation worker (default 32). */
+    maxSteps: number;
+    /** Automatic repair rounds after failing project checks (default 2). */
+    repairRounds: number;
+    /** Per-command timeout for agent shell / checks, seconds (default 120). */
+    commandTimeoutSeconds: number;
+    /** Token budget for one architecture-design scan pass (default 200,000). */
+    scanTokenBudget: number;
+    /** How much LSP detail the L0 design round is fed (default "full"). */
+    l0InputStrategy: L0InputStrategy;
+    /** L0 retry attempts with diagnosis before blocking (default 3). */
+    l0MaxAttempts: number;
+    /** Announce the pre-scan cost estimate when it exceeds 100k tokens. */
+    scanEstimateNotice: boolean;
+    /** Show used/budget tokens in scan progress. */
+    scanProgressTokens: boolean;
   };
   identity: {
     actorId: string;
@@ -167,6 +185,8 @@ export interface AppSettings {
   };
   ui: {
     reduceMotion: boolean;
+    /** Interface font scale, 0.85–1.3 (default 1). */
+    fontScale: number;
   };
   updates: {
     /** Check the configured feed shortly after launch. */
@@ -217,6 +237,19 @@ export interface SettingsPatch {
   agentSmokeTest?: "off" | "auto";
   /** Restricted execution (env whitelist + best-effort network isolation). */
   agentSandbox?: boolean;
+  agentMaxSteps?: number;
+  agentRepairRounds?: number;
+  agentCommandTimeoutSeconds?: number;
+  agentScanTokenBudget?: number;
+  agentL0InputStrategy?: L0InputStrategy;
+  agentL0MaxAttempts?: number;
+  agentScanEstimateNotice?: boolean;
+  agentScanProgressTokens?: boolean;
+  uiFontScale?: number;
+  /** Replace saved provider profiles wholesale (config import; keys never travel). */
+  importProviderProfiles?: ProviderProfile[];
+  /** Reset every setting to defaults; stored keys and identity are preserved. */
+  resetDefaults?: boolean;
   userName?: string;
   userEmail?: string;
   reduceMotion?: boolean;
@@ -856,6 +889,11 @@ export const IPC_CHANNELS = {
   rejectConstraintProposal: "jin:reject-constraint-proposal",
   toggleConstraint: "jin:toggle-constraint",
   deleteConstraint: "jin:delete-constraint",
+  addConstraintRule: "jin:add-constraint-rule",
+  updateConstraintProposal: "jin:update-constraint-proposal",
+  previewConstraintRule: "jin:preview-constraint-rule",
+  clearProjectCache: "jin:clear-project-cache",
+  toolAudit: "jin:tool-audit",
   retryImplementation: "jin:retry-implementation",
   reacceptImplementation: "jin:reaccept-implementation",
   replayVersion: "jin:replay-version",
@@ -908,6 +946,27 @@ export const IPC_CHANNELS = {
   event: "jin:event",
 } as const;
 
+/** A rule draft from the settings constraint library (id/enabled assigned by main). */
+export type ConstraintRuleDraft =
+  | { kind: "forbidden-import"; name: string; from: string; to: string }
+  | { kind: "forbidden-pattern"; name: string; pattern: string; paths?: string[] }
+  | { kind: "command"; name: string; command: string; expectExitCode?: number };
+
+export interface ConstraintPreview {
+  /** Current-code hits for scan-based rules; null for command rules (never executed in preview). */
+  hits: number | null;
+  detail: string;
+  truncated: boolean;
+}
+
+export interface ToolAuditEntry {
+  at: string;
+  command: string;
+  cwd: string;
+  rejected?: string;
+  rtkCommand?: string;
+}
+
 export interface JinBridge {
   getState(): Promise<AppState>;
   openProject(path?: string): Promise<AppState>;
@@ -955,8 +1014,18 @@ export interface JinBridge {
   proposeInvariantTest(invariantText: string): Promise<AppState>;
   approveConstraintProposal(id: string): Promise<AppState>;
   rejectConstraintProposal(id: string): Promise<AppState>;
-  toggleConstraint(id: string, enabled: boolean): Promise<AppState>;
+  toggleConstraint(id: string, enabled: boolean, reason?: string): Promise<AppState>;
   deleteConstraint(id: string): Promise<AppState>;
+  /** Manually add a standing rule from the settings library; enabled immediately, audited. */
+  addConstraintRule(draft: ConstraintRuleDraft): Promise<AppState>;
+  /** Edit a pending proposal's rule before approval (改后再批). */
+  updateConstraintProposal(id: string, draft: ConstraintRuleDraft): Promise<AppState>;
+  /** Dry-run a draft rule against current code without enabling or executing it. */
+  previewConstraintRule(draft: ConstraintRuleDraft): Promise<ConstraintPreview>;
+  /** Delete scan checkpoint + metrics/usage cache; WAL and constraints untouched. */
+  clearProjectCache(): Promise<{ removed: string[] }>;
+  /** Recent shell tool-call audit rows (.jin/cache/shell-audit.jsonl), newest first. */
+  toolAudit(limit?: number): Promise<ToolAuditEntry[]>;
   retryImplementation(versionId?: string): Promise<AppState>;
   /**
    * Re-run only the acceptance review against staged edits retained after

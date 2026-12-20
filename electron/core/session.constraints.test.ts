@@ -188,3 +188,65 @@ describe("ProjectSession invariant property-test proposals", () => {
     expect(session.getState().constraints.rules).toEqual([]);
   });
 });
+
+describe("constraint library management (settings page)", () => {
+  it("manual add enables immediately with approver metadata and audit", async () => {
+    const session = ProjectSession.lightweight(deps(), root);
+    const state = await session.addConstraintRule({
+      kind: "forbidden-pattern",
+      name: "no lodash",
+      pattern: "lodash",
+      paths: ["src"],
+    });
+    expect(state.constraints.rules).toHaveLength(1);
+    expect(state.constraints.rules[0]?.enabled).toBe(true);
+    expect(state.constraints.rules[0]?.approvedBy).toBe("tester");
+    const wal = loadWal(join(root, ".jin", "wal.jsonl"));
+    expect(wal.records.map((record) => record.t)).toEqual(["constraint"]);
+  });
+
+  it("edit-then-approve rewrites the pending rule before enabling", async () => {
+    const session = ProjectSession.lightweight(deps(), root);
+    const proposed = await session.proposeConstraint("不要用 lodash");
+    const proposalId = proposed.constraints.proposals[0]?.id as string;
+    const edited = await session.updateConstraintProposal(proposalId, {
+      kind: "forbidden-pattern",
+      name: "no lodash in src",
+      pattern: "lodash",
+      paths: ["src"],
+    });
+    expect(edited.constraints.proposals[0]?.rule.name).toBe("no lodash in src");
+    const approved = await session.approveConstraintProposal(proposalId);
+    expect(approved.constraints.rules[0]?.name).toBe("no lodash in src");
+    expect(approved.constraints.rules[0]?.approvedBy).toBe("tester");
+  });
+
+  it("toggle off records reason; preview counts hits; cache clear keeps constraints", async () => {
+    const session = ProjectSession.lightweight(deps(), root);
+    const added = await session.addConstraintRule({
+      kind: "forbidden-pattern",
+      name: "no lodash",
+      pattern: "lodash",
+    });
+    const ruleId = added.constraints.rules[0]?.id as string;
+    const disabled = await session.toggleConstraint(ruleId, false, "too noisy");
+    expect(disabled.constraints.rules[0]?.disabledReason).toBe("too noisy");
+    expect(disabled.constraints.rules[0]?.disabledAt).toBeTruthy();
+
+    const preview = session.previewConstraint({
+      kind: "forbidden-pattern",
+      name: "probe",
+      pattern: "lodash",
+    });
+    expect(preview.hits).toBe(1);
+
+    mkdirSync(join(root, ".jin", "cache"), { recursive: true });
+    writeFileSync(join(root, ".jin", "cache", "arch-progress.json"), "{}", "utf8");
+    writeFileSync(join(root, ".jin", "cache", "chat.json"), "{}", "utf8");
+    const cleared = session.clearProjectCache();
+    expect(cleared.removed).toContain("arch-progress.json");
+    expect(existsSync(join(root, ".jin", "cache", "chat.json"))).toBe(true);
+    expect(existsSync(join(root, ".jin", "constraints.json"))).toBe(true);
+    expect(session.toolAudit()).toEqual([]);
+  });
+});

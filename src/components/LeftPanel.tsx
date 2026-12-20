@@ -16,6 +16,7 @@ export function LeftPanel() {
   const setLeftTab = useJin((state) => state.setLeftTab);
   const setIntentsCollapsed = useJin((state) => state.setIntentsCollapsed);
   const openSettings = useJin((state) => state.openSettings);
+  const page = useJin((state) => state.page);
 
   const proposal = app?.proposal;
   const drawerTitle =
@@ -40,7 +41,11 @@ export function LeftPanel() {
   // Clicking the active activity collapses the content panel; the rail itself
   // always stays visible.
   const activate = (tab: LeftTab): void => {
-    if (leftTab === tab && !collapsed) {
+    if (tab === "git" || tab === "constraints") {
+      setLeftTab(tab);
+      return;
+    }
+    if (leftTab === tab && !collapsed && page === "workspace") {
       setIntentsCollapsed(true);
       return;
     }
@@ -74,7 +79,7 @@ export function LeftPanel() {
           <FileCode2 size={16} />
         </button>
         <button
-          className={`rail-btn ${leftTab === "git" && !collapsed ? "active" : ""}`}
+          className={`rail-btn ${page === "git" ? "active" : ""}`}
           onClick={() => activate("git")}
           title={titleFor("git", t("left.git"))}
           aria-label={titleFor("git", t("left.git"))}
@@ -82,7 +87,7 @@ export function LeftPanel() {
           <GitBranch size={16} />
         </button>
         <button
-          className={`rail-btn ${leftTab === "constraints" && !collapsed ? "active" : ""}`}
+          className={`rail-btn ${page === "settings" ? "active" : ""}`}
           onClick={() => activate("constraints")}
           title={titleFor("constraints", t("left.constraints"))}
           aria-label={titleFor("constraints", t("left.constraints"))}
@@ -107,7 +112,7 @@ export function LeftPanel() {
         </div>
       </aside>
 
-      {!collapsed ? (
+      {!collapsed && page === "workspace" ? (
         <aside className="glass flex w-[320px] shrink-0 flex-col overflow-hidden border-y-0 border-l-0 2xl:w-[344px]">
           <div className="flex h-[40px] shrink-0 items-center justify-between border-b border-[var(--border)] px-3">
             <span className="text-[12.5px] font-semibold tracking-tight">{drawerTitle}</span>
