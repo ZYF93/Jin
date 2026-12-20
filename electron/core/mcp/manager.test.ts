@@ -151,7 +151,7 @@ rl.on("line", (line) => {
   let message;
   try { message = JSON.parse(line); } catch { return; }
   if (message.id === undefined) return;
-  const respond = (result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\n");
+  const respond = (result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\\n");
   if (message.method === "initialize") respond({ capabilities: {}, serverInfo: { name: "slow" } });
   else if (message.method === "tools/call") setTimeout(() => respond({ content: [{ type: "text", text: "late" }], isError: false }), 5000);
   else respond({});
@@ -175,5 +175,37 @@ rl.on("line", (line) => {
     setTimeout(() => controller.abort(), 100);
     await expect(pending).rejects.toThrow(/cancel/i);
     expect(Date.now() - started).toBeLessThan(3_000);
+  });
+
+  it("a server that crashes at startup reports the exit with its stderr head, not a cancel", async () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-mcp-crash-"));
+    roots.push(root);
+    mkdirSync(join(root, ".jin"), { recursive: true });
+    writeFileSync(
+      join(root, "crash-mcp.cjs"),
+      `
+console.error("SyntaxError: fixture exploded at startup");
+console.error("x".repeat(3000));
+process.exit(1);
+`,
+      "utf8",
+    );
+    writeFileSync(
+      join(root, ".jin", "mcp.json"),
+      JSON.stringify(
+        {
+          mcpServers: { crash: { command: process.execPath, args: [join(root, "crash-mcp.cjs")] } },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    const manager = isolatedManager(root);
+    // The head of stderr carries the cause; tail-only truncation once hid it
+    // behind a loader stack fragment in CI.
+    await expect(manager.call("crash", "wait", {}, 30_000)).rejects.toThrow(
+      /exited before tools\/call \(code 1\): SyntaxError: fixture exploded at startup/,
+    );
   });
 });

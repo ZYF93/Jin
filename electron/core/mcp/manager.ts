@@ -225,6 +225,19 @@ function mcpAbortError(): Error {
   return error;
 }
 
+/**
+ * Render captured server stderr for an error message. Keep the head — a
+ * startup crash puts its SyntaxError/module error on the first lines, and
+ * tail-only truncation once reduced a CI failure to a loader stack fragment
+ * with the actual cause cut off — plus the tail for runtime failures.
+ */
+function formatStderr(stderr: string): string {
+  const text = stderr.trim();
+  if (!text) return "";
+  if (text.length <= 1000) return `: ${text}`;
+  return `: ${text.slice(0, 500)}\n…\n${text.slice(-500)}`;
+}
+
 async function stdioRequest(
   root: string,
   config: McpServerConfig,
@@ -261,11 +274,7 @@ async function stdioRequest(
     // Stop kills the MCP child process instead of waiting out the timeout.
     signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => {
-      finish(
-        new Error(
-          `MCP ${method} timed out after ${timeoutMs}ms${stderr ? `: ${stderr.slice(-300)}` : ""}`,
-        ),
-      );
+      finish(new Error(`MCP ${method} timed out after ${timeoutMs}ms${formatStderr(stderr)}`));
     }, timeoutMs);
     const send = (value: unknown): void => {
       try {
@@ -305,15 +314,25 @@ async function stdioRequest(
     });
     child.stderr.on("data", (chunk: Buffer) => {
       stderr += chunk.toString("utf8");
-      if (stderr.length > 2000) stderr = stderr.slice(-2000);
+      // Keep the head (startup crash cause) and the tail (latest output);
+      // formatStderr picks from both ends when reporting.
+      if (stderr.length > 4000) stderr = `${stderr.slice(0, 2000)}\n…\n${stderr.slice(-2000)}`;
     });
-    child.on("error", (error) => finish(error));
+    // A cancelled call reports cancellation, never the exit/EPIPE that the
+    // kill itself causes — error semantics must not depend on which event
+    // the runtime delivers first.
+    child.stdin.on("error", () => {
+      finish(signal?.aborted ? mcpAbortError() : new Error("MCP process closed stdin"));
+    });
+    child.on("error", (error) => finish(signal?.aborted ? mcpAbortError() : error));
     child.on("exit", (code) => {
       if (!settled) {
         finish(
-          new Error(
-            `MCP server exited before ${method}${code === null ? "" : ` (code ${code})`}${stderr ? `: ${stderr.slice(-300)}` : ""}`,
-          ),
+          signal?.aborted
+            ? mcpAbortError()
+            : new Error(
+                `MCP server exited before ${method}${code === null ? "" : ` (code ${code})`}${formatStderr(stderr)}`,
+              ),
         );
       }
     });
