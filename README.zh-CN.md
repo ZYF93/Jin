@@ -219,6 +219,8 @@ pnpm pack:dir           # 为当前平台生成未安装的桌面应用目录
 pnpm dist               # 生成当前平台的安装包
 ```
 
+仓库带 pre-commit hook（`.vite-hooks/pre-commit`，`vp install` 时经 `prepare` 脚本自动安装）：先对暂存的代码文件自动格式化与自动修复（`vp fmt`、`vp lint --fix`），再以 `--max-warnings 0` 复查，自动修复不了的问题直接拦住提交，不再拖到 CI 才失败。单次绕过用 `git commit --no-verify`；CI 仍是最终门，继续强制零警告。
+
 基于 LSP 的符号发现依赖用户环境中安装的语言服务器。没有语言服务器时，架构扫描仍可运行，但对应语言的符号跳转和诊断会受限。
 
 顺带一提：Electron 主进程、React 渲染层与共享 IPC 层合计约 50,000 行 TypeScript，54 个测试文件、336 个测试，三平台桌面打包（Windows / macOS / Linux）。

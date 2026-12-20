@@ -44,6 +44,14 @@ Report all three results when handing work back. Build warnings that
 pre-date the change (e.g. `inlineDynamicImports` deprecation) may be
 noted, not silently fixed in unrelated work.
 
+A pre-commit hook (`.vite-hooks/pre-commit` -> `vp staged`, installed
+by the `prepare` script on `vp install`) auto-formats/auto-fixes
+staged code files, then re-lints with `--max-warnings 0` and blocks
+the commit on anything auto-fix cannot repair. Bypass once with
+`git commit --no-verify`; CI remains the final zero-warning gate.
+Snapshot pushes that bypass local hooks still need the full
+verification above, including `pnpm lint`.
+
 ## UI changes need logic + ripple audit
 
 When UI changes, also verify:

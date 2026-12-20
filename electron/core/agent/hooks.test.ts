@@ -60,7 +60,6 @@ describe("runHooks", () => {
     const root = mkdtempSync(join(tmpdir(), "jin-hooks-run-"));
     try {
       mkdirSync(join(root, ".jin"), { recursive: true });
-      const shell = process.platform === "win32" ? "powershell -Command " : "sh -c ";
       writeFileSync(
         join(root, ".jin", "hooks.json"),
         JSON.stringify({
@@ -74,7 +73,6 @@ describe("runHooks", () => {
       expect(vetoed.blocked).toBe(true);
       const passed = await runHooks({ root, event: "preToolUse", tool: "read_file", args: {} });
       expect(passed.blocked).toBe(false);
-      shell;
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

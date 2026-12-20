@@ -6,6 +6,16 @@ import tailwindcss from "@tailwindcss/vite";
 
 // https://vitejs.dev/config/
 export default defineConfig({
+  // Pre-commit (via .vite-hooks/pre-commit -> `vp staged`): auto-format and
+  // auto-fix staged code files, then re-lint with zero warnings allowed so
+  // anything --fix cannot repair blocks the commit instead of failing CI.
+  staged: {
+    "*.{ts,tsx,js,jsx,mjs,cjs}": [
+      "vp fmt --no-error-on-unmatched-pattern",
+      "vp lint --fix --report-unused-disable-directives --no-error-on-unmatched-pattern",
+      "vp lint --report-unused-disable-directives --max-warnings 0 --no-error-on-unmatched-pattern",
+    ],
+  },
   fmt: {
     ignorePatterns: ["dist/**", "dist-electron/**", "release/**", ".jin/**"],
   },

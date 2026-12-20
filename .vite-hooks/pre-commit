@@ -1,0 +1,4 @@
+#!/bin/sh
+# Jin pre-commit: auto-fix staged code, then block on any remaining lint warning.
+# Bypass once with: git commit --no-verify (CI still enforces --max-warnings 0)
+vp staged

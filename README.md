@@ -219,6 +219,8 @@ pnpm pack:dir           # create an unpacked desktop app for the current platfor
 pnpm dist               # create the platform installer(s)
 ```
 
+A pre-commit hook (`.vite-hooks/pre-commit`, installed by `vp install` via the `prepare` script) auto-formats and auto-fixes staged code files (`vp fmt`, `vp lint --fix`), then re-lints with `--max-warnings 0`: anything auto-fix cannot repair blocks the commit instead of failing CI later. Bypass once with `git commit --no-verify`; CI remains the final gate and still enforces zero warnings.
+
 LSP-based symbol discovery depends on language servers installed on the user's machine. The architecture scan still works without an LSP server, but symbol-level navigation and diagnostics will be limited for that language.
 
 By the numbers: ~50,000 lines of TypeScript across the Electron main process, React renderer, and shared IPC layer; 54 test files, 336 tests; three-platform desktop builds (Windows / macOS / Linux).

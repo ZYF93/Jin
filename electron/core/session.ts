@@ -4363,7 +4363,7 @@ Rules:
                   maxSteps: settings.agent.maxSteps ?? 32,
                   commandTimeoutSeconds: settings.agent.commandTimeoutSeconds ?? 120,
                   webSearch: { endpoint: provider.searchEndpoint, apiKey: provider.searchApiKey },
-                  onTodos: (todoSummary, list) => {
+                  onTodos: (todoSummary) => {
                     if (signal.aborted) return;
                     this.agentStatus = {
                       ...this.agentStatus,
@@ -4371,7 +4371,6 @@ Rules:
                     };
                     publishWorkerStream(`${workerLabel}: ${todoSummary}`);
                     this.pushActivity("todo", todoSummary);
-                    list;
                   },
                   onStep: (step, total) => {
                     if (signal.aborted) return;

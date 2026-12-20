@@ -19,6 +19,7 @@
     "dist:win": "pnpm build:app && electron-builder --win",
     "smoke:packaged": "node scripts/smoke-packaged.mjs",
     "lint": "vp lint . --report-unused-disable-directives --max-warnings 0",
+    "prepare": "vp config --no-agent",
     "preview": "vp preview",
     "test": "vp test",
     "typecheck": "tsc --noEmit",
