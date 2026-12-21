@@ -58,7 +58,7 @@ import {
   type AppDatabase,
 } from "./core/db/app-db";
 import { initProject } from "./core/project/init";
-import { cachePath, locateProject } from "./core/project/config";
+import { cachePath, configPath, jinDir, locateProject } from "./core/project/config";
 import { resolveChatImagePath } from "./core/session/chat-input";
 import { ProjectSession } from "./core/session";
 import {
@@ -386,9 +386,14 @@ async function openProjectPath(
     return sessionState();
   }
 
-  if (!existsSync(join(root, ".jin"))) {
-    const allowed = options.initialize === true || (await confirmInitialize(root));
-    if (!allowed) return sessionState();
+  if (!existsSync(configPath(root))) {
+    // A bare `.jin/` (partial init, deleted config, moved project) already
+    // signals intent to use Jin here: heal it in place, preserving the WAL.
+    // Only a project with no `.jin/` at all needs the initialize prompt.
+    if (!existsSync(jinDir(root))) {
+      const allowed = options.initialize === true || (await confirmInitialize(root));
+      if (!allowed) return sessionState();
+    }
     initProject(root);
   }
 

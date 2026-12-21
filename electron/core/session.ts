@@ -118,7 +118,7 @@ import {
   type ProviderTokenUsage,
   consumeToolsUnsupportedHint,
 } from "./agent/provider";
-import { readConfig, walPath, cachePath, type JinConfig } from "./project/config";
+import { ensureConfig, walPath, cachePath, type JinConfig } from "./project/config";
 import { readArchProgress, writeArchProgress } from "./scan/arch-progress";
 import { loadWal, appendRecord, appendRecords } from "./wal/io";
 import { foldWal } from "./wal/fold";
@@ -635,7 +635,9 @@ export class ProjectSession {
     this.deps = deps;
     this.scanStatus = this.emptyScanStatus();
     this.agentStatus = this.emptyAgentStatus();
-    this.config = readConfig(this.root);
+    // Self-heal a missing config (partial init / deleted file) instead of
+    // dead-ending project open; a corrupt config still throws explicitly.
+    this.config = ensureConfig(this.root);
     this.skills = new SkillManager(this.root);
     this.mcp = new McpManager(this.root);
     this.marketplace =

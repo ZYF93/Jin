@@ -1,8 +1,8 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
-import { locateProject, readConfig, walPath } from "./config";
+import { configPath, ensureConfig, locateProject, readConfig, walPath } from "./config";
 import { initProject } from "./init";
 
 describe("project init", () => {
@@ -45,6 +45,75 @@ describe("project init", () => {
       initProject(root, { name: "Forced", force: true });
       expect(readFileSync(walPath(root), "utf8")).toBe("sentinel\n");
       expect(readConfig(root).project.name).toBe("Forced");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("self-heals a partial .jin/ with no config instead of dead-ending", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-project-"));
+    try {
+      // Partial init / deleted config: .jin and WAL exist, config.yaml does not.
+      mkdirSync(join(root, ".jin"), { recursive: true });
+      writeFileSync(walPath(root), "sentinel\n", "utf8");
+
+      expect(locateProject(root)).toEqual({ root, initialized: false });
+      expect(() => readConfig(root)).toThrow(/Reopen the project in Jin/);
+      expect(() => readConfig(root)).not.toThrow(/jin init/);
+
+      const config = ensureConfig(root);
+      expect(existsSync(configPath(root))).toBe(true);
+      expect(config.project.name).toBeTruthy();
+      expect(readConfig(root)).toEqual(config);
+      // Healing must not touch history.
+      expect(readFileSync(walPath(root), "utf8")).toBe("sentinel\n");
+      expect(locateProject(root)).toEqual({ root, initialized: true });
+
+      // initProject on the same partial state also completes the scaffold.
+      rmSync(configPath(root));
+      const result = initProject(root);
+      expect(existsSync(configPath(root))).toBe(true);
+      expect(result.config.project.name).toBeTruthy();
+      expect(readFileSync(walPath(root), "utf8")).toBe("sentinel\n");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("initializes an existing but completely empty .jin/ directory", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-project-"));
+    try {
+      // The reported state: .jin/ exists and is empty (no config, no WAL).
+      mkdirSync(join(root, ".jin"), { recursive: true });
+
+      expect(locateProject(root)).toEqual({ root, initialized: false });
+
+      const result = initProject(root);
+      expect(result.created).toBe(true);
+      expect(existsSync(join(root, ".jin", "config.yaml"))).toBe(true);
+      expect(existsSync(join(root, ".jin", "wal.jsonl"))).toBe(true);
+      expect(existsSync(join(root, ".jin", "cache"))).toBe(true);
+      expect(readFileSync(join(root, ".jin", ".gitignore"), "utf8")).toContain("cache/");
+      expect(readConfig(root).project.name).toBeTruthy();
+      expect(locateProject(root)).toEqual({ root, initialized: true });
+
+      // Reopening the healed project is a no-op, not a re-init.
+      expect(initProject(root).created).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reports a corrupt config explicitly and never overwrites it", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-project-"));
+    try {
+      mkdirSync(join(root, ".jin"), { recursive: true });
+      const corrupt = "project: [unclosed\n";
+      writeFileSync(configPath(root), corrupt, "utf8");
+
+      expect(() => readConfig(root)).toThrow(/not valid YAML/);
+      expect(() => ensureConfig(root)).toThrow(/not valid YAML/);
+      expect(readFileSync(configPath(root), "utf8")).toBe(corrupt);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

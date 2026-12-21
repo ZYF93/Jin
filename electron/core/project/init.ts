@@ -29,7 +29,15 @@ const JIN_GITIGNORE = "cache/\n*.tmp\n";
  */
 export function initProject(root: string, options: InitProjectOptions = {}): InitProjectResult {
   const dir = jinDir(root);
-  const created = !existsSync(dir);
+  // `created` means this call created/completed the scaffold: an existing but
+  // empty or partial `.jin/` (no config/WAL/cache/.gitignore) still counts,
+  // so callers do not report a just-healed project as "already initialized".
+  const created = !(
+    existsSync(configPath(root)) &&
+    existsSync(walPath(root)) &&
+    existsSync(cachePath(root)) &&
+    existsSync(join(dir, ".gitignore"))
+  );
   mkdirSync(dir, { recursive: true });
   mkdirSync(cachePath(root), { recursive: true });
 

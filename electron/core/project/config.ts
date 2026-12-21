@@ -138,10 +138,36 @@ function normalizeConfig(value: unknown, root: string): JinConfig {
 export function readConfig(root: string): JinConfig {
   const path = configPath(root);
   if (!existsSync(path)) {
-    throw new Error(`No Jin config at ${path}. Run \`jin init\` first.`);
+    throw new Error(
+      `No Jin config at ${path}. Reopen the project in Jin to recreate it with defaults, or restore the file.`,
+    );
   }
   const text = readFileSync(path, "utf8");
-  return normalizeConfig(parseYaml(text), root);
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(text);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Jin config at ${path} is not valid YAML (${detail}). Fix the file, or delete it and reopen the project in Jin to regenerate defaults. Jin will not overwrite it.`,
+    );
+  }
+  return normalizeConfig(parsed, root);
+}
+
+/**
+ * Self-healing config load for project open: a `.jin/` directory left behind
+ * by a partial init, a deleted config, or a moved project must not dead-end
+ * the app. Missing config regenerates defaults; an existing but corrupt
+ * config still fails loudly via readConfig and is never overwritten.
+ */
+export function ensureConfig(root: string): JinConfig {
+  if (!existsSync(configPath(root))) {
+    const config = defaultConfig(root);
+    writeConfig(root, config);
+    return config;
+  }
+  return readConfig(root);
 }
 
 export function writeConfig(root: string, config: JinConfig): void {
@@ -153,15 +179,17 @@ export function writeConfig(root: string, config: JinConfig): void {
 }
 
 /**
- * Walk up from `start` looking for `.jin` (initialized) or `.git` (repo root).
- * An uninitialized repo is still a valid location; the UI can offer `jin init`.
+ * Walk up from `start` looking for `.jin` (project root) or `.git` (repo root).
+ * A `.jin/` without `config.yaml` (partial init, deleted config) is still the
+ * project root but not initialized: opening it re-runs init to self-heal
+ * instead of failing in the session constructor.
  */
 export function locateProject(start: string): ProjectLocation | null {
   let current = resolve(start);
   let gitRoot: string | null = null;
   for (;;) {
     if (existsSync(jinDir(current))) {
-      return { root: current, initialized: true };
+      return { root: current, initialized: existsSync(configPath(current)) };
     }
     if (!gitRoot && existsSync(join(current, ".git"))) gitRoot = current;
     const parent = dirname(current);

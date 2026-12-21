@@ -33,7 +33,7 @@ function parseArgs(argv: string[]): Args {
 const args = parseArgs(process.argv.slice(2));
 
 if (args.help) {
-  console.log(`Usage: jin init [--name <name>] [--languages ts,react] [--force]
+  console.log(`Usage: pnpm jin:init -- [--name <name>] [--languages ts,react] [--force]
 
 Initializes .jin/ in the current Git repository (or the current directory).
 --force refreshes config.yaml and .gitignore but never truncates wal.jsonl.`);
