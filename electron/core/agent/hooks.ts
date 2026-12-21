@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
+import { backupCorruptFileOnce } from "../corrupt-backup";
 
 const execFileAsync = promisify(execFile);
 
@@ -26,42 +27,130 @@ const HOOK_EVENTS: ReadonlySet<HookEvent> = new Set([
   "beforeImplement",
 ]);
 
+export interface HooksConfigState {
+  hooks: HookRule[];
+  /**
+   * Non-null when hooks.json exists but could not be fully used (corrupt
+   * JSON, wrong shape, or malformed entries). Hooks can be a safety gate,
+   * so this state fails closed: pre-tool / before-implement calls block
+   * with this message instead of silently running ungated.
+   */
+  error: string | null;
+  /** Backup file name when the corrupt original was preserved. */
+  backup: string | null;
+}
+
+/** Parse `.jin/hooks.json`, reporting damage instead of silently emptying. */
+export function parseHooksConfigDetailed(text: string): HooksConfigState {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch (error) {
+    return {
+      hooks: [],
+      error: `hooks.json is corrupt: invalid JSON (${error instanceof Error ? error.message : String(error)})`,
+      backup: null,
+    };
+  }
+  const list =
+    typeof parsed === "object" && parsed !== null
+      ? (parsed as { hooks?: unknown }).hooks
+      : undefined;
+  if (!Array.isArray(list)) {
+    return {
+      hooks: [],
+      error: 'hooks.json is corrupt: the top level must be an object with a "hooks" array',
+      backup: null,
+    };
+  }
+  const hooks: HookRule[] = [];
+  let dropped = 0;
+  for (const entry of list) {
+    if (typeof entry !== "object" || entry === null) {
+      dropped += 1;
+      continue;
+    }
+    const record = entry as Record<string, unknown>;
+    const event = record.event;
+    const command = record.command;
+    if (typeof event !== "string" || !HOOK_EVENTS.has(event as HookEvent)) {
+      dropped += 1;
+      continue;
+    }
+    if (typeof command !== "string" || !command.trim()) {
+      dropped += 1;
+      continue;
+    }
+    hooks.push({
+      event: event as HookEvent,
+      matcher: typeof record.matcher === "string" ? record.matcher : "",
+      command: command.slice(0, 4_000),
+      ...(record.blockOnError === true ? { blockOnError: true } : {}),
+    });
+  }
+  return {
+    hooks,
+    error:
+      dropped > 0
+        ? `hooks.json contained ${dropped} malformed hook entr${dropped === 1 ? "y" : "ies"} that were ignored`
+        : null,
+    backup: null,
+  };
+}
+
 /** Parse `.jin/hooks.json`. Missing or malformed files yield an empty config. */
 export function parseHooksConfig(text: string): HooksConfig {
+  return { hooks: parseHooksConfigDetailed(text).hooks };
+}
+
+/**
+ * Load `.jin/hooks.json` with health. A missing file is an empty config; a
+ * corrupt one is backed up (once per distinct content — this runs around
+ * every tool call) and reported, never silently treated as "no hooks".
+ */
+export function loadHooksState(root: string): HooksConfigState {
+  const path = join(root, ".jin", "hooks.json");
+  if (!existsSync(path)) return { hooks: [], error: null, backup: null };
+  let text: string;
   try {
-    const parsed = JSON.parse(text) as unknown;
-    const list = (parsed as { hooks?: unknown }).hooks;
-    if (!Array.isArray(list)) return { hooks: [] };
-    const hooks: HookRule[] = [];
-    for (const entry of list) {
-      if (typeof entry !== "object" || entry === null) continue;
-      const record = entry as Record<string, unknown>;
-      const event = record.event;
-      const command = record.command;
-      if (typeof event !== "string" || !HOOK_EVENTS.has(event as HookEvent)) continue;
-      if (typeof command !== "string" || !command.trim()) continue;
-      hooks.push({
-        event: event as HookEvent,
-        matcher: typeof record.matcher === "string" ? record.matcher : "",
-        command: command.slice(0, 4_000),
-        ...(record.blockOnError === true ? { blockOnError: true } : {}),
-      });
+    if (!statSync(path).isFile()) {
+      return {
+        hooks: [],
+        error: "hooks.json is corrupt: it must be a file but is a directory or special file",
+        backup: null,
+      };
     }
-    return { hooks };
-  } catch {
-    return { hooks: [] };
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    return {
+      hooks: [],
+      error: `hooks.json could not be read (${error instanceof Error ? error.message : String(error)})`,
+      backup: null,
+    };
   }
+  const state = parseHooksConfigDetailed(text);
+  if (!state.error) return state;
+  let backup: string | null = null;
+  try {
+    backup = backupCorruptFileOnce(path, text);
+  } catch {
+    backup = null;
+  }
+  return {
+    ...state,
+    backup,
+    error:
+      `${state.error}. ` +
+      (backup
+        ? `The original was backed up to ${backup}; `
+        : "Backing it up failed, so the original is being kept untouched; ") +
+      `fix .jin/hooks.json to re-enable hooks. Tool calls are blocked until then ` +
+      `(fail-closed: a safety hook must never silently stop applying).`,
+  };
 }
 
 export function loadHooksConfig(root: string): HooksConfig {
-  const path = join(root, ".jin", "hooks.json");
-  if (!existsSync(path)) return { hooks: [] };
-  try {
-    if (!statSync(path).isFile()) return { hooks: [] };
-    return parseHooksConfig(readFileSync(path, "utf8"));
-  } catch {
-    return { hooks: [] };
-  }
+  return { hooks: loadHooksState(root).hooks };
 }
 
 export interface HookRunOptions {
@@ -78,6 +167,8 @@ export interface HookRunResult {
   ran: string[];
   blocked: boolean;
   message: string;
+  /** Corrupt-hooks warning (post-tool runs surface it without blocking). */
+  warning?: string;
 }
 
 /**
@@ -91,7 +182,17 @@ export interface HookRunResult {
  * reports blocked with a cancellation message and runs no further hooks.
  */
 export async function runHooks(options: HookRunOptions): Promise<HookRunResult> {
-  const config = loadHooksConfig(options.root);
+  const state = loadHooksState(options.root);
+  if (state.error) {
+    // Fail closed: a corrupt hooks file may have disabled a safety gate, so
+    // pre-tool / before-implement work blocks with the reason. Post-tool
+    // hooks are informational and the tool already ran, so they only warn.
+    if (options.event === "postToolUse") {
+      return { ran: [], blocked: false, message: state.error, warning: state.error };
+    }
+    return { ran: [], blocked: true, message: state.error, warning: state.error };
+  }
+  const config: HooksConfig = { hooks: state.hooks };
   const matches = config.hooks.filter((hook) => {
     if (hook.event !== options.event) return false;
     if (!hook.matcher.trim()) return true;

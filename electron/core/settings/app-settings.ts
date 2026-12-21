@@ -390,21 +390,67 @@ function decodeSecret(value: string): string | null {
  * through `getProviderApiKey()` in the main process.
  */
 export class SettingsStore {
+  /**
+   * Corrupt stored value (unparseable JSON / non-object): the raw text, the
+   * backup key it was preserved under, and the warning shown in Settings.
+   * While set, saves are refused — overwriting would destroy the only copy
+   * of the user's settings and silently drift the actorId. The explicit
+   * reset-to-defaults action is the user-handled recovery path.
+   */
+  private corrupt: { text: string; warning: string } | null = null;
+  /** Stable in-memory defaults while corrupt, so actorId never drifts. */
+  private corruptFallback: StoredSettings | null = null;
+
   constructor(private readonly app: AppDatabase) {}
 
   private readRaw(): StoredSettings {
     const text = getSetting(this.app, SETTINGS_KEY);
-    let parsed: unknown = null;
-    if (text) {
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        parsed = null;
-      }
+    if (text === null) {
+      this.corrupt = null;
+      this.corruptFallback = null;
+      const settings = normalize(null);
+      this.writeRaw(settings);
+      return settings;
     }
-    const settings = normalize(parsed);
-    if (!text) this.writeRaw(settings);
-    return settings;
+    let parsed: unknown = null;
+    let corruptReason: string | null = null;
+    try {
+      parsed = JSON.parse(text);
+      if (!isRecord(parsed)) corruptReason = "the stored value is not a JSON object";
+    } catch (error) {
+      corruptReason = `invalid JSON (${error instanceof Error ? error.message : String(error)})`;
+    }
+    if (corruptReason) {
+      if (!this.corrupt || this.corrupt.text !== text) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        const backupKey = `${SETTINGS_KEY}.corrupt-${stamp}`;
+        try {
+          setSetting(this.app, backupKey, text);
+        } catch {
+          // Backup failed: still refuse overwrites; the original row is the
+          // only copy and the warning says so.
+        }
+        this.corrupt = {
+          text,
+          warning:
+            `Stored settings (${SETTINGS_KEY}) are corrupt: ${corruptReason}. ` +
+            `The original value was backed up under "${backupKey}" and will not be ` +
+            `overwritten; defaults are shown in memory only. Fix the stored value, ` +
+            `or reset settings to defaults to start over (the backup is kept).`,
+        };
+        this.corruptFallback = normalize(null);
+      }
+      return structuredClone(this.corruptFallback as StoredSettings);
+    }
+    this.corrupt = null;
+    this.corruptFallback = null;
+    return normalize(parsed);
+  }
+
+  /** Non-null while the stored settings value is corrupt (see `corrupt`). */
+  storageWarning(): string | null {
+    this.readRaw();
+    return this.corrupt?.warning ?? null;
   }
 
   private writeRaw(settings: StoredSettings): void {
@@ -434,6 +480,7 @@ export class SettingsStore {
         autoCheck: raw.updates.autoCheck,
         feedUrl: raw.updates.feedUrl,
       },
+      storageWarning: this.corrupt?.warning ?? null,
     };
   }
 
@@ -452,6 +499,13 @@ export class SettingsStore {
   }
 
   save(patch: SettingsPatch): AppSettings {
+    // Corrupt stored settings: refuse every save except the explicit
+    // reset-to-defaults recovery, so a routine toggle cannot overwrite the
+    // only copy of the original value (already backed up on read).
+    this.readRaw();
+    if (this.corrupt && patch.resetDefaults !== true) {
+      throw new Error(this.corrupt.warning);
+    }
     if (patch.resetDefaults === true) {
       // Restore defaults without touching stored secrets (separate keys) or
       // the user's identity/actor id; provider profiles are cleared too.

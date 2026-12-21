@@ -80,31 +80,64 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+export interface ProposalFileParse {
+  proposal: Record<string, unknown> | null;
+  /** Why the file could not be used; null on success. */
+  error: string | null;
+}
+
 /**
- * Parse + shape-check a persisted proposal. Anything malformed (truncated
- * write, hand-edited cache, older format) returns null and the session
- * starts without a pending proposal rather than restoring garbage.
+ * Parse + shape-check a persisted proposal, reporting why it failed. A
+ * corrupt or old-format file must not silently vanish: the session backs
+ * the original up, tells the user, and refuses to overwrite it.
  */
-export function parseProposalFile(text: string): Record<string, unknown> | null {
+export function parseProposalFileDetailed(text: string): ProposalFileParse {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
-  } catch {
-    return null;
+  } catch (error) {
+    return {
+      proposal: null,
+      error: `invalid JSON (${error instanceof Error ? error.message : String(error)})`,
+    };
   }
-  if (!isRecord(parsed) || parsed.version !== 1 || !isRecord(parsed.proposal)) return null;
+  if (!isRecord(parsed)) return { proposal: null, error: "the top level is not an object" };
+  if (parsed.version !== 1) {
+    return {
+      proposal: null,
+      error: `unsupported format version ${JSON.stringify(parsed.version ?? null)} (expected 1)`,
+    };
+  }
+  if (!isRecord(parsed.proposal)) return { proposal: null, error: "missing proposal object" };
   const proposal = parsed.proposal;
-  if (typeof proposal.id !== "string" || !proposal.id) return null;
-  if (!isRecord(proposal.intent)) return null;
-  if (!Array.isArray(proposal.ops) || !Array.isArray(proposal.touches)) return null;
-  if (!isRecord(proposal.baseSnapshot) || !isRecord(proposal.targetSnapshot)) return null;
-  if (!isRecord(proposal.diff)) return null;
+  if (typeof proposal.id !== "string" || !proposal.id)
+    return { proposal: null, error: "proposal.id is missing" };
+  if (!isRecord(proposal.intent)) return { proposal: null, error: "proposal.intent is malformed" };
+  if (!Array.isArray(proposal.ops) || !Array.isArray(proposal.touches))
+    return { proposal: null, error: "proposal.ops/touches are malformed" };
+  if (!isRecord(proposal.baseSnapshot) || !isRecord(proposal.targetSnapshot))
+    return { proposal: null, error: "proposal snapshots are malformed" };
+  if (!isRecord(proposal.diff)) return { proposal: null, error: "proposal.diff is malformed" };
   for (const key of ["baseHash", "targetHash", "diffHash", "createdAt"] as const) {
-    if (typeof proposal[key] !== "string") return null;
+    if (typeof proposal[key] !== "string")
+      return { proposal: null, error: `proposal.${key} is missing` };
   }
   // Only undecided proposals are ever persisted; anything else is stale cache.
-  if (proposal.status !== "in_review" && proposal.status !== "stale") return null;
-  return proposal;
+  if (proposal.status !== "in_review" && proposal.status !== "stale")
+    return {
+      proposal: null,
+      error: `proposal.status ${JSON.stringify(proposal.status ?? null)} is not pending review`,
+    };
+  return { proposal, error: null };
+}
+
+/**
+ * Parse + shape-check a persisted proposal. Anything malformed (truncated
+ * write, hand-edited cache, older format) returns null; use
+ * parseProposalFileDetailed when the reason must be surfaced.
+ */
+export function parseProposalFile(text: string): Record<string, unknown> | null {
+  return parseProposalFileDetailed(text).proposal;
 }
 
 export type RestoreDecision =

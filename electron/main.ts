@@ -73,6 +73,7 @@ import { currentLlmLogPath, initLlmLog, llmLogDir } from "./core/log/llm-log";
 import {
   globalAgentsMdPath,
   readGlobalAgentsMd,
+  readGlobalAgentsMdRaw,
   writeGlobalAgentsMd,
 } from "./core/rules/agents-md";
 import { fetchModelCatalog, ModelCatalogError } from "./core/agent/model-catalog";
@@ -154,6 +155,7 @@ function globalToolsInfo(): ToolsInfo {
     skills,
     mcpServers,
     mcpWarnings: globalMcp?.warnings() ?? [],
+    lspWarnings: lspMarketplace?.warning() ? [lspMarketplace.warning() as string] : [],
     updatedAt: nowIso(),
   };
 }
@@ -907,7 +909,10 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle(IPC_CHANNELS.getGlobalAgentsMd, () => {
     const dir = app.getPath("userData");
-    return { content: readGlobalAgentsMd(dir), path: globalAgentsMdPath(dir) };
+    // The Settings editor gets the full stored file; only prompt injection
+    // clips at 16k. Returning the clipped text here made saving from
+    // Settings truncate the original file.
+    return { content: readGlobalAgentsMdRaw(dir), path: globalAgentsMdPath(dir) };
   });
   ipcMain.handle(IPC_CHANNELS.saveGlobalAgentsMd, (_event, content: unknown) => {
     if (typeof content !== "string") throw new Error(t("error.settingsObject"));
@@ -1038,11 +1043,15 @@ function registerIpcHandlers(): void {
       }
       const target = mcpForScope(scope === "project" ? "project" : "user");
       if (!target) return { ok: false, message: "No MCP config layer available." };
-      target.upsertServer(
-        scope === "project" ? "project" : "user",
-        name,
-        config as McpServerConfig,
-      );
+      try {
+        target.upsertServer(
+          scope === "project" ? "project" : "user",
+          name,
+          config as McpServerConfig,
+        );
+      } catch (error) {
+        return { ok: false, message: error instanceof Error ? error.message : String(error) };
+      }
       await target.refresh();
       return { ok: true, message: `MCP server ${name} saved.` };
     },
@@ -1056,7 +1065,12 @@ function registerIpcHandlers(): void {
       }
       const target = mcpForScope(scope === "project" ? "project" : "user");
       if (!target) return { ok: false, message: "No MCP config layer available." };
-      const removed = target.removeServer(scope === "project" ? "project" : "user", name);
+      let removed: boolean;
+      try {
+        removed = target.removeServer(scope === "project" ? "project" : "user", name);
+      } catch (error) {
+        return { ok: false, message: error instanceof Error ? error.message : String(error) };
+      }
       await target.refresh();
       return {
         ok: removed,
@@ -1075,11 +1089,16 @@ function registerIpcHandlers(): void {
       }
       const target = mcpForScope(scope === "project" ? "project" : "user");
       if (!target) return { ok: false, message: "No MCP config layer available." };
-      const ok = target.setServerDisabled(
-        scope === "project" ? "project" : "user",
-        name,
-        disabled === true,
-      );
+      let ok: boolean;
+      try {
+        ok = target.setServerDisabled(
+          scope === "project" ? "project" : "user",
+          name,
+          disabled === true,
+        );
+      } catch (error) {
+        return { ok: false, message: error instanceof Error ? error.message : String(error) };
+      }
       await target.refresh();
       return { ok, message: ok ? `MCP server ${name} ${disabled ? "disabled" : "enabled"}.` : "" };
     },
@@ -1165,7 +1184,18 @@ function registerIpcHandlers(): void {
     IPC_CHANNELS.uninstallLspExtension,
     async (_event, id: unknown): Promise<LspInstallResult> => {
       if (typeof id !== "string" || !id) throw new Error(t("error.extensionId"));
-      const removed = requireMarketplace().uninstall(id);
+      let removed;
+      try {
+        removed = requireMarketplace().uninstall(id);
+      } catch (error) {
+        // Corrupt registry: refuse with the warning instead of throwing.
+        return {
+          ok: false,
+          message: error instanceof Error ? error.message : String(error),
+          extension: null,
+          lsp: activeSession?.refreshLsp() ?? [],
+        };
+      }
       const lsp = activeSession?.refreshLsp() ?? [];
       return {
         ok: Boolean(removed),

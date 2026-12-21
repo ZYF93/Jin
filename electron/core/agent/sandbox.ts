@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { lstatSync, mkdirSync, readdirSync, readlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /**
@@ -80,10 +80,56 @@ const ENV_WHITELIST = new Set([
 ]);
 
 /**
+ * Ensure one sandbox redirect directory is a real directory inside the
+ * workspace. A symlinked `.jin`, `.jin/cache`, or `sandbox-*` directory
+ * pointing outside the root would silently redirect HOME/TMPDIR (and every
+ * cache/credential write under them) out of the workspace, defeating the
+ * redirect — refuse loudly instead. Symlinks that stay inside the root are
+ * fine. Throws on escape; the command does not run.
+ */
+function ensureSandboxDir(root: string, dir: string): void {
+  const rootReal = existsSync(root) ? realpathSync(root) : resolve(root);
+  const segments = relative(resolve(root), dir).split(sep).filter(Boolean);
+  let current = resolve(root);
+  for (const segment of segments) {
+    current = join(current, segment);
+    let stat;
+    try {
+      stat = lstatSync(current);
+    } catch {
+      mkdirSync(current, { recursive: true });
+      continue;
+    }
+    if (stat.isSymbolicLink()) {
+      let target: string;
+      try {
+        target = realpathSync(current);
+      } catch {
+        throw new Error(
+          `Sandbox directory ${current} is a broken symlink; refusing to redirect ` +
+            `HOME/TMPDIR through it. Remove the symlink and retry.`,
+        );
+      }
+      if (target !== rootReal && !target.startsWith(`${rootReal}${sep}`)) {
+        throw new Error(
+          `Sandbox directory ${current} is a symlink escaping the workspace ` +
+            `(points to ${target}); refusing to redirect HOME/TMPDIR outside the project. ` +
+            `Remove the symlink and retry.`,
+        );
+      }
+    } else if (!stat.isDirectory()) {
+      throw new Error(
+        `Sandbox directory ${current} exists but is not a directory; ` + `move it aside and retry.`,
+      );
+    }
+  }
+}
+
+/**
  * Build the sandboxed environment for a child running in `root`. Creates the
- * redirected HOME/TMPDIR under `.jin/cache/` (best effort: if creation
- * fails, the variables still point there and tools that need them fail
- * visibly rather than silently using the real HOME).
+ * redirected HOME/TMPDIR under `.jin/cache/`. Creation failure is loud, and
+ * a symlinked redirect directory escaping the workspace throws (see
+ * ensureSandboxDir) rather than silently using an outside HOME.
  */
 export function buildSandboxEnv(
   root: string,
@@ -100,12 +146,9 @@ export function buildSandboxEnv(
   const cache = join(root, ".jin", "cache");
   const home = join(cache, "sandbox-home");
   const tmp = join(cache, "sandbox-tmp");
-  try {
-    mkdirSync(home, { recursive: true });
-    mkdirSync(tmp, { recursive: true });
-  } catch {
-    // Best effort; see docstring.
-  }
+  ensureSandboxDir(root, home);
+  ensureSandboxDir(root, tmp);
+  ensureSandboxDir(root, join(cache, "sandbox-npm-cache"));
   env.HOME = home;
   env.USERPROFILE = home;
   env.TMPDIR = tmp;

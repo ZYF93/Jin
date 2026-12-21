@@ -1873,6 +1873,7 @@ export function SettingsPage({
   initialCategory?: SettingsCategory;
   onClose?: () => void;
 }) {
+  const t = useT();
   const app = useJin((state) => state.app);
   const saveSettings = useJin((state) => state.saveSettings);
   const setSettingsCategory = useJin((state) => state.setSettingsCategory);
@@ -1991,6 +1992,14 @@ export function SettingsPage({
 
       <main className="min-w-0 flex-1 overflow-y-auto px-8 py-6">
         <div className="mx-auto max-w-[920px]">
+          {settings.storageWarning ? (
+            <div className="mb-5 flex items-start gap-2 rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-4 py-3 text-[12.5px] leading-relaxed text-[var(--danger)]">
+              <AlertTriangle size={15} className="mt-0.5 shrink-0" />
+              <span className="min-w-0 break-words">
+                {t("settings.storageCorrupt", { detail: settings.storageWarning })}
+              </span>
+            </div>
+          ) : null}
           {query.trim() ? (
             <>
               <h2 className="text-[21px] font-bold">{L(lang, "搜索结果", "Search results")}</h2>

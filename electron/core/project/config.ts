@@ -57,10 +57,30 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function stringArray(value: unknown, fallback: string[]): string[] {
-  if (!Array.isArray(value)) return fallback;
-  const strings = value.filter((item): item is string => typeof item === "string");
-  return strings.length === value.length ? strings : fallback;
+/**
+ * String-array field with an explicit fallback warning: present-but-unusable
+ * values (wrong type, non-string/blank entries, empty where empty would
+ * silently change behavior) must say what was substituted instead of
+ * quietly scanning the wrong directories.
+ */
+function warnedStringArray(
+  value: unknown,
+  fallback: string[],
+  field: string,
+  warnings: string[],
+  emptyIsFallback: boolean,
+): string[] {
+  if (value === undefined) return fallback;
+  const usable =
+    Array.isArray(value) &&
+    value.every((item) => typeof item === "string" && item.trim().length > 0) &&
+    (!emptyIsFallback || value.length > 0);
+  if (usable) return value as string[];
+  warnings.push(
+    `${field} ${Array.isArray(value) && value.length === 0 ? "is empty" : "is not a list of non-empty strings"}; ` +
+      `using default [${fallback.join(", ")}] instead`,
+  );
+  return fallback;
 }
 
 function defaultScanRoots(root: string): string[] {
@@ -96,47 +116,113 @@ export function defaultConfig(
   };
 }
 
-function normalizeConfig(value: unknown, root: string): JinConfig {
+export interface ConfigLoad {
+  config: JinConfig;
+  /**
+   * Every present-but-unusable value that was replaced with a default, in
+   * `field …; using default … instead` form. Empty when the file was fully
+   * usable (missing keys are normal partial config, not warnings).
+   */
+  warnings: string[];
+}
+
+function normalizeConfigWithWarnings(value: unknown, root: string): ConfigLoad {
   const fallback = defaultConfig(root);
-  if (!isRecord(value)) return fallback;
-  const project = isRecord(value.project) ? value.project : {};
-  const scan = isRecord(value.scan) ? value.scan : {};
-  const approval = isRecord(value.approval) ? value.approval : {};
-  const ui = isRecord(value.ui) ? value.ui : {};
+  const warnings: string[] = [];
+  if (value === null || value === undefined) {
+    warnings.push(
+      `config.yaml is empty; using all defaults (project "${fallback.project.name}", ` +
+        `scan.roots [${fallback.scan.roots.join(", ")}])`,
+    );
+    return { config: fallback, warnings };
+  }
+  if (!isRecord(value)) {
+    warnings.push(
+      `config.yaml top level is ${Array.isArray(value) ? "a list" : typeof value}, not a mapping; ` +
+        `using all defaults (scan.roots [${fallback.scan.roots.join(", ")}])`,
+    );
+    return { config: fallback, warnings };
+  }
+  const section = (name: string): Record<string, unknown> => {
+    const raw = value[name];
+    if (raw === undefined) return {};
+    if (!isRecord(raw)) {
+      warnings.push(`${name} is not a mapping; using defaults for that section`);
+      return {};
+    }
+    return raw;
+  };
+  const project = section("project");
+  const scan = section("scan");
+  const approval = section("approval");
+  const ui = section("ui");
   const theme = ui.theme;
   const glass = ui.glass;
   const required = approval.required;
 
+  let name = fallback.project.name;
+  if (project.name !== undefined) {
+    if (typeof project.name === "string" && project.name.trim()) name = project.name.trim();
+    else warnings.push(`project.name is not a non-empty string; using "${name}" instead`);
+  }
+  let requiredValue = 1;
+  if (required !== undefined) {
+    if (typeof required === "number" && Number.isInteger(required) && required > 0) {
+      requiredValue = required;
+    } else {
+      warnings.push(`approval.required is not a positive integer; using ${requiredValue} instead`);
+    }
+  }
+  let themeValue = fallback.ui.theme;
+  if (theme !== undefined) {
+    if (theme === "dark" || theme === "light" || theme === "system") themeValue = theme;
+    else
+      warnings.push(
+        `ui.theme ${JSON.stringify(theme)} is not dark/light/system; using "${themeValue}" instead`,
+      );
+  }
+  let glassValue = fallback.ui.glass;
+  if (glass !== undefined) {
+    if (glass === "off" || glass === "subtle" || glass === "medium" || glass === "strong") {
+      glassValue = glass;
+    } else {
+      warnings.push(
+        `ui.glass ${JSON.stringify(glass)} is not off/subtle/medium/strong; using "${glassValue}" instead`,
+      );
+    }
+  }
+
   return {
-    version: 1,
-    project: {
-      name:
-        typeof project.name === "string" && project.name.trim()
-          ? project.name.trim()
-          : fallback.project.name,
-      languages: stringArray(project.languages, fallback.project.languages),
+    config: {
+      version: 1,
+      project: {
+        name,
+        languages: warnedStringArray(
+          project.languages,
+          fallback.project.languages,
+          "project.languages",
+          warnings,
+          true,
+        ),
+      },
+      scan: {
+        roots: warnedStringArray(scan.roots, fallback.scan.roots, "scan.roots", warnings, true),
+        ignore: warnedStringArray(
+          scan.ignore,
+          fallback.scan.ignore,
+          "scan.ignore",
+          warnings,
+          false,
+        ),
+      },
+      approval: { mode: "single", required: requiredValue },
+      ui: { theme: themeValue, glass: glassValue },
     },
-    scan: {
-      roots: stringArray(scan.roots, fallback.scan.roots),
-      ignore: stringArray(scan.ignore, fallback.scan.ignore),
-    },
-    approval: {
-      mode: "single",
-      required:
-        typeof required === "number" && Number.isInteger(required) && required > 0 ? required : 1,
-    },
-    ui: {
-      theme:
-        theme === "dark" || theme === "light" || theme === "system" ? theme : fallback.ui.theme,
-      glass:
-        glass === "off" || glass === "subtle" || glass === "medium" || glass === "strong"
-          ? glass
-          : fallback.ui.glass,
-    },
+    warnings,
   };
 }
 
-export function readConfig(root: string): JinConfig {
+export function readConfigWithWarnings(root: string): ConfigLoad {
   const path = configPath(root);
   if (!existsSync(path)) {
     throw new Error(
@@ -153,7 +239,11 @@ export function readConfig(root: string): JinConfig {
       `Jin config at ${path} is not valid YAML (${detail}). Fix the file, or delete it and reopen the project in Jin to regenerate defaults. Jin will not overwrite it.`,
     );
   }
-  return normalizeConfig(parsed, root);
+  return normalizeConfigWithWarnings(parsed, root);
+}
+
+export function readConfig(root: string): JinConfig {
+  return readConfigWithWarnings(root).config;
 }
 
 /**
@@ -162,14 +252,18 @@ export function readConfig(root: string): JinConfig {
  * the app. Missing config regenerates defaults; an existing but corrupt
  * config still fails loudly via readConfig and is never overwritten.
  */
-export function ensureConfig(root: string): JinConfig {
+export function ensureConfigWithWarnings(root: string): ConfigLoad {
   preflightProjectPaths(root);
   if (!existsSync(configPath(root))) {
     const config = defaultConfig(root);
     writeConfig(root, config);
-    return config;
+    return { config, warnings: [] };
   }
-  return readConfig(root);
+  return readConfigWithWarnings(root);
+}
+
+export function ensureConfig(root: string): JinConfig {
+  return ensureConfigWithWarnings(root).config;
 }
 
 export function writeConfig(root: string, config: JinConfig): void {

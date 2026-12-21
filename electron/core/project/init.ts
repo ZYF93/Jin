@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ensureWalFile } from "../wal/io";
+import { backupCorruptFile } from "../corrupt-backup";
 import { preflightProjectPaths } from "./preflight";
 import {
   cachePath,
@@ -8,6 +9,7 @@ import {
   defaultConfig,
   jinDir,
   readConfig,
+  readConfigWithWarnings,
   walPath,
   writeConfig,
   type InitProjectOptions,
@@ -51,6 +53,20 @@ export function initProject(root: string, options: InitProjectOptions = {}): Ini
   ensureWalFile(walPath(root));
 
   const shouldWriteConfig = options.force || !existsSync(configPath(root));
+  if (options.force && existsSync(configPath(root))) {
+    // Force refresh overwrites config.yaml: if the existing file is corrupt
+    // or has unusable values, preserve the original first so the refresh
+    // cannot silently destroy the only copy.
+    let needsBackup = false;
+    try {
+      needsBackup = readConfigWithWarnings(root).warnings.length > 0;
+    } catch {
+      needsBackup = true;
+    }
+    if (needsBackup) {
+      backupCorruptFile(configPath(root), readFileSync(configPath(root), "utf8"));
+    }
+  }
   const config = shouldWriteConfig ? defaultConfig(root, options) : readConfig(root);
   if (shouldWriteConfig) writeConfig(root, config);
 

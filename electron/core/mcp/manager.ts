@@ -10,6 +10,7 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { McpCallResult, McpServerInfo } from "../../../shared/ipc";
+import { backupCorruptFileOnce } from "../corrupt-backup";
 
 /**
  * An MCP server definition as authored in a config file. `McpManager` persists
@@ -124,19 +125,21 @@ function readConfig(root: string, scope?: McpConfigScope): ReadConfigResult {
       ],
     };
   }
+  const text = readFileSync(path, "utf8");
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
-  } catch {
-    // Unparseable JSON stays silent for now (audit batch 3 owns the
-    // backup-and-warn treatment); entry-level damage warns below.
-    return { config: {}, warnings: [] };
+    parsed = JSON.parse(text) as unknown;
+  } catch (error) {
+    // Corrupt JSON: servers must not silently vanish, and the next edit must
+    // not overwrite the original (it may hold env secrets). Back the raw
+    // file up once, warn with the backup name, and let write paths refuse.
+    return { config: {}, warnings: [corruptWarning(path, text, error)] };
   }
   if (!isRecord(parsed)) {
     return {
       config: {},
       warnings: [
-        `MCP config at ${path} was ignored: the top level must be an object with "mcpServers".`,
+        corruptWarning(path, text, new Error('the top level must be an object with "mcpServers"')),
       ],
     };
   }
@@ -145,8 +148,11 @@ function readConfig(root: string, scope?: McpConfigScope): ReadConfigResult {
     return {
       config: {},
       warnings: [
-        `MCP config at ${path} was ignored: "mcpServers" must be an object mapping ` +
-          `server names to entries.`,
+        corruptWarning(
+          path,
+          text,
+          new Error('"mcpServers" must be an object mapping server names to entries'),
+        ),
       ],
     };
   }
@@ -160,21 +166,63 @@ function readConfig(root: string, scope?: McpConfigScope): ReadConfigResult {
 }
 
 /**
+ * Warning for a corrupt mcp.json, backing the original up (once per distinct
+ * content) so the warning can name the preserved copy. The file may contain
+ * env secrets, so the backup stays next to it with the same visibility.
+ */
+function corruptWarning(path: string, text: string, error: unknown): string {
+  const detail = error instanceof Error ? error.message : String(error);
+  let backupNote: string;
+  try {
+    backupNote = `The original was backed up to ${backupCorruptFileOnce(path, text)}`;
+  } catch {
+    backupNote = "Backing it up failed, so the original is being kept untouched";
+  }
+  return (
+    `MCP config at ${path} is corrupt (${detail}); its servers are not loaded. ` +
+    `${backupNote} and Jin will not overwrite it — fix or remove the file, then refresh tools.`
+  );
+}
+
+/**
  * Raw config for write paths: invalid entries are preserved verbatim when a
  * neighbouring server is added/removed, so a save never silently deletes an
- * entry Jin merely could not use. Only an unparseable file (batch 3) or a
- * non-object "mcpServers" cannot be preserved this way.
+ * entry Jin merely could not use. A corrupt file (unparseable, non-object,
+ * or non-object "mcpServers") cannot be preserved this way, so writes
+ * refuse outright instead of overwriting the original.
  */
 function readRawConfig(root: string, scope: McpConfigScope): Record<string, unknown> {
   const dir = scope === "project" ? join(root, ".jin") : root;
   const path = join(dir, "mcp.json");
-  if (!existsSync(path) || !statSync(path).isFile()) return {};
-  try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
-    return isRecord(parsed) ? parsed : {};
-  } catch {
-    return {};
+  if (!existsSync(path)) return {};
+  if (!statSync(path).isFile()) {
+    throw new Error(
+      `MCP config at ${path} is corrupt: it must be a file but is a directory or special file. ` +
+        `Move or rename it aside before editing MCP servers; Jin will not overwrite it.`,
+    );
   }
+  const text = readFileSync(path, "utf8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch (error) {
+    throw new Error(corruptWarning(path, text, error));
+  }
+  if (!isRecord(parsed)) {
+    throw new Error(
+      corruptWarning(path, text, new Error('the top level must be an object with "mcpServers"')),
+    );
+  }
+  if (parsed.mcpServers !== undefined && !isRecord(parsed.mcpServers)) {
+    throw new Error(
+      corruptWarning(
+        path,
+        text,
+        new Error('"mcpServers" must be an object mapping server names to entries'),
+      ),
+    );
+  }
+  return parsed;
 }
 
 function rawServers(raw: Record<string, unknown>): Record<string, unknown> {

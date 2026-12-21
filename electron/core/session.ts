@@ -119,7 +119,9 @@ import {
   type ProviderTokenUsage,
   consumeToolsUnsupportedHint,
 } from "./agent/provider";
-import { ensureConfig, walPath, cachePath, type JinConfig } from "./project/config";
+import { ensureConfigWithWarnings, walPath, cachePath, type JinConfig } from "./project/config";
+import { backupCorruptFile } from "./corrupt-backup";
+import { loadHooksState } from "./agent/hooks";
 import {
   readArchProgressWithStatus,
   writeArchProgress,
@@ -208,7 +210,7 @@ import {
   buildRevisionContext,
   captureCodeBaseline,
   codeDriftPaths,
-  parseProposalFile,
+  parseProposalFileDetailed,
   restoreDecision,
   serializeProposalFile,
   type CodeBaseline,
@@ -470,6 +472,10 @@ export interface ChatCache {
   corrupt?: boolean;
   /** Backup file name when a corrupt chat.json was preserved. */
   corruptBackup?: string;
+  /** True when preserving the corrupt original failed: never overwrite it. */
+  corruptBackupFailed?: boolean;
+  /** Damaged entries/fields dropped while parsing a readable chat.json. */
+  shapeWarnings?: string[];
   /** Legacy data-URL images migrated to files during load. */
   migratedImages?: number;
 }
@@ -491,31 +497,60 @@ export function parseChatCache(text: string): ChatCache {
     // loadChat backs the file up and tells the user.
     return { ...empty, corrupt: true };
   }
+  const shapeWarnings: string[] = [];
+  const collect = (rawMessages: unknown[]): ChatMessage[] => {
+    const valid = rawMessages.filter(isChatMessage);
+    const dropped = rawMessages.length - valid.length;
+    if (dropped > 0) {
+      shapeWarnings.push(
+        `${dropped} invalid chat entr${dropped === 1 ? "y was" : "ies were"} dropped`,
+      );
+    }
+    return valid.map(normalizeChatMessage);
+  };
   if (Array.isArray(parsed)) {
-    const trimmed = trimChatMessages(parsed.filter(isChatMessage).map(normalizeChatMessage));
-    return { ...empty, messages: trimmed.messages, chatTruncatedCount: trimmed.dropped };
+    const trimmed = trimChatMessages(collect(parsed));
+    return {
+      ...empty,
+      messages: trimmed.messages,
+      chatTruncatedCount: trimmed.dropped,
+      ...(shapeWarnings.length > 0 ? { shapeWarnings } : {}),
+    };
   }
   if (typeof parsed !== "object" || parsed === null) return { ...empty, corrupt: true };
   const record = parsed as Record<string, unknown>;
-  const trimmed = trimChatMessages(
-    Array.isArray(record.messages)
-      ? record.messages.filter(isChatMessage).map(normalizeChatMessage)
-      : [],
-  );
+  // An object without a messages array is not an empty history — it is a
+  // damaged/foreign file, and treating it as empty would let the next
+  // persist overwrite whatever it actually held.
+  if (!Array.isArray(record.messages)) return { ...empty, corrupt: true };
+  const trimmed = trimChatMessages(collect(record.messages));
+  const stringField = (name: string): string => {
+    const value = record[name];
+    if (value === undefined) return "";
+    if (typeof value === "string") return value;
+    shapeWarnings.push(`${name} was not a string and was dropped`);
+    return "";
+  };
+  const countField = (name: string): number => {
+    const value = record[name];
+    if (value === undefined) return 0;
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+      return Math.floor(value);
+    }
+    if (value !== 0) shapeWarnings.push(`${name} was not a non-negative number and was dropped`);
+    return 0;
+  };
+  const conversationSummary = stringField("conversationSummary");
+  const pendingPlanFeedback = stringField("pendingPlanFeedback");
+  const compactionCount = countField("compactionCount");
+  const chatTruncatedCount = countField("chatTruncatedCount") + trimmed.dropped;
   return {
     messages: trimmed.messages,
-    chatTruncatedCount:
-      (typeof record.chatTruncatedCount === "number" && record.chatTruncatedCount > 0
-        ? Math.floor(record.chatTruncatedCount)
-        : 0) + trimmed.dropped,
-    conversationSummary:
-      typeof record.conversationSummary === "string" ? record.conversationSummary : "",
-    compactionCount:
-      typeof record.compactionCount === "number" && record.compactionCount > 0
-        ? Math.floor(record.compactionCount)
-        : 0,
-    pendingPlanFeedback:
-      typeof record.pendingPlanFeedback === "string" ? record.pendingPlanFeedback : "",
+    chatTruncatedCount,
+    conversationSummary,
+    compactionCount,
+    pendingPlanFeedback,
+    ...(shapeWarnings.length > 0 ? { shapeWarnings } : {}),
   };
 }
 
@@ -541,6 +576,18 @@ export class ProjectSession {
   private walRepair: { details: string[]; unknownType: boolean } | null = null;
   private walRepairAnnounced = false;
   private archProgressNotices = new Set<string>();
+  /** Config values replaced with defaults at open (announced in chat). */
+  private configWarnings: string[] = [];
+  /**
+   * chat.json was corrupt and its backup failed: the file on disk is the
+   * only copy, so persistChat must never overwrite it this session.
+   */
+  private chatPersistBlocked = false;
+  /**
+   * proposal.json was corrupt/old-format: preserved + announced, and
+   * persistProposal must not overwrite or delete it until the user acts.
+   */
+  private proposalPersistBlocked = false;
   private proposal: InternalProposal | null = null;
   private messages: ChatMessage[] = [];
   private scanStatus: ScanStatus;
@@ -651,7 +698,9 @@ export class ProjectSession {
     this.agentStatus = this.emptyAgentStatus();
     // Self-heal a missing config (partial init / deleted file) instead of
     // dead-ending project open; a corrupt config still throws explicitly.
-    this.config = ensureConfig(this.root);
+    const loadedConfig = ensureConfigWithWarnings(this.root);
+    this.config = loadedConfig.config;
+    this.configWarnings = loadedConfig.warnings;
     this.skills = new SkillManager(this.root);
     this.mcp = new McpManager(this.root);
     this.marketplace =
@@ -679,6 +728,7 @@ export class ProjectSession {
       skills: this.skills.list(),
       mcpServers: this.mcp.list(),
       mcpWarnings: this.mcp.warnings(),
+      lspWarnings: this.lspRegistryWarnings(),
       updatedAt: nowIso(),
     };
     this.branch = this.readGitBranch();
@@ -696,6 +746,21 @@ export class ProjectSession {
         this.t("index.cacheCorrupt", { backup: this.index.recoveredFrom }),
       );
     }
+    if (this.configWarnings.length > 0) {
+      this.addMessage(
+        "system",
+        "text",
+        this.t("config.fallbackWarning", { details: this.configWarnings.join("; ") }),
+      );
+    }
+    const hooksState = loadHooksState(this.root);
+    if (hooksState.error) {
+      this.addMessage(
+        "system",
+        "text",
+        this.t("hooks.corrupt", { backup: hooksState.backup ?? ".jin/hooks.json" }),
+      );
+    }
     // Restore a pending-review proposal left by a previous session/project
     // visit, re-validated against the current architecture + code baseline.
     this.proposal = this.loadPersistedProposal();
@@ -710,13 +775,35 @@ export class ProjectSession {
     this.compactionCount = chat.compactionCount;
     this.pendingPlanFeedback = chat.pendingPlanFeedback;
     this.chatTruncatedCount = chat.chatTruncatedCount;
-    if (chat.corruptBackup) {
+    if (chat.corruptBackupFailed) {
+      // The corrupt original could not be preserved, so it stays the only
+      // copy: block every persist this session instead of overwriting it.
+      this.chatPersistBlocked = true;
       this.messages = [
         {
           id: ulid(),
           role: "system",
           kind: "text",
-          content: this.t("chat.cacheCorrupt", { backup: chat.corruptBackup }),
+          content: this.t("chat.cacheBackupFailed"),
+          createdAt: nowIso(),
+        },
+        ...this.messages,
+      ];
+      return;
+    }
+    if (chat.corruptBackup) {
+      const shape = (chat.shapeWarnings ?? []).length > 0;
+      this.messages = [
+        {
+          id: ulid(),
+          role: "system",
+          kind: "text",
+          content: shape
+            ? this.t("chat.cacheShapeWarning", {
+                backup: chat.corruptBackup,
+                details: (chat.shapeWarnings ?? []).join("; "),
+              })
+            : this.t("chat.cacheCorrupt", { backup: chat.corruptBackup }),
           createdAt: nowIso(),
         },
         ...this.messages,
@@ -745,6 +832,9 @@ export class ProjectSession {
     state.walRepair = null;
     state.walRepairAnnounced = false;
     state.archProgressNotices = new Set();
+    state.configWarnings = [];
+    state.chatPersistBlocked = false;
+    state.proposalPersistBlocked = false;
     state.proposal = null;
     state.messages = [];
     state.index = {};
@@ -1287,15 +1377,15 @@ export class ProjectSession {
       };
     }
     const chat = parseChatCache(text);
-    if (chat.corrupt) {
-      // Preserve the corrupt file for inspection instead of silently
-      // clearing history; the constructor surfaces a notice naming it.
-      const backup = `${CHAT_FILE}.corrupt-${new Date().toISOString().replace(/[:.]/g, "-")}.bak`;
+    if (chat.corrupt || (chat.shapeWarnings ?? []).length > 0) {
+      // Preserve the original for inspection instead of silently clearing
+      // or normalizing history away; the constructor surfaces a notice
+      // naming the backup. If the backup itself fails, the original is the
+      // only copy: flag it so persistChat never overwrites it.
       try {
-        writeFileSync(join(cachePath(this.root), backup), text, "utf8");
-        chat.corruptBackup = backup;
+        chat.corruptBackup = backupCorruptFile(this.chatPath(), text);
       } catch {
-        chat.corruptBackup = CHAT_FILE;
+        chat.corruptBackupFailed = true;
       }
       return chat;
     }
@@ -1306,7 +1396,10 @@ export class ProjectSession {
       try {
         writeFileSync(`${this.chatPath()}.pre-image-migration.bak`, text, "utf8");
       } catch {
-        // Migration still proceeds; refs replace data URLs either way.
+        // Without the pre-migration backup, persisting the migrated refs
+        // could destroy the only copy of the embedded images: block it.
+        chat.corruptBackupFailed = true;
+        return chat;
       }
       const migration = migrateMessageImages(chat.messages, cachePath(this.root));
       chat.messages = migration.messages;
@@ -1317,6 +1410,12 @@ export class ProjectSession {
 
   /** Persist messages AND the compaction summary together, atomically. */
   private persistChat(): void {
+    if (this.chatPersistBlocked) {
+      // The corrupt original is the only copy. Only the user removing it
+      // (handling the problem) unblocks persistence.
+      if (existsSync(this.chatPath())) return;
+      this.chatPersistBlocked = false;
+    }
     try {
       mkdirSync(cachePath(this.root), { recursive: true });
       const path = this.chatPath();
@@ -1346,6 +1445,12 @@ export class ProjectSession {
    * proposals clear the file. Best-effort cache, like chat.json.
    */
   private persistProposal(): void {
+    if (this.proposalPersistBlocked) {
+      // Corrupt proposal cache preserved at open: never overwrite or delete
+      // it. The user fixing/removing the file unblocks persistence.
+      if (existsSync(this.proposalPath())) return;
+      this.proposalPersistBlocked = false;
+    }
     try {
       const proposal = this.proposal;
       if (!proposal || (proposal.status !== "in_review" && proposal.status !== "stale")) {
@@ -1380,13 +1485,39 @@ export class ProjectSession {
    * approvable against the wrong base.
    */
   private loadPersistedProposal(): InternalProposal | null {
-    let parsed: Record<string, unknown> | null = null;
+    let text: string;
     try {
-      parsed = parseProposalFile(readFileSync(this.proposalPath(), "utf8"));
-    } catch {
+      text = readFileSync(this.proposalPath(), "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      // Unreadable (permission, directory, …): warn and never overwrite it.
+      this.proposalPersistBlocked = true;
+      this.addMessage(
+        "system",
+        "text",
+        this.t("proposal.cacheCorrupt", { backup: ".jin/cache/proposal.json" }),
+      );
       return null;
     }
-    if (!parsed) return null;
+    const { proposal: parsed, error } = parseProposalFileDetailed(text);
+    if (!parsed) {
+      // Corrupt / old-format pending proposal: back the original up, tell
+      // the user, and refuse to overwrite or delete it — it may be the only
+      // record of a review the user still wants to recover by hand.
+      let backup = ".jin/cache/proposal.json";
+      try {
+        backup = backupCorruptFile(this.proposalPath(), text);
+      } catch {
+        // Backup failed: the original stays untouched either way.
+      }
+      this.proposalPersistBlocked = true;
+      this.addMessage(
+        "system",
+        "text",
+        `${this.t("proposal.cacheCorrupt", { backup })} (${error ?? "unknown error"})`,
+      );
+      return null;
+    }
     const proposal = parsed as unknown as InternalProposal;
     const version = this.snapshot.versions[proposal.id];
     const decision = restoreDecision({
@@ -6201,10 +6332,19 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
     return this.tools;
   }
 
+  private lspRegistryWarnings(): string[] {
+    const warning = this.marketplace.warning?.();
+    return warning ? [warning] : [];
+  }
+
   /** Re-detect system and Marketplace language servers after install changes. */
   refreshLsp(): LspStatus[] {
     const files = this.scanResult?.files.map((file) => file.path) ?? [];
     this.lsp = detectLanguageServers(files, this.marketplace.specs());
+    this.tools = {
+      ...this.tools,
+      lspWarnings: this.lspRegistryWarnings(),
+    };
     this.emitState();
     return this.lsp;
   }
@@ -6237,6 +6377,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       skills,
       mcpServers,
       mcpWarnings: this.mcp.warnings(),
+      lspWarnings: this.lspRegistryWarnings(),
       updatedAt: nowIso(),
     };
     this.emitState();

@@ -1225,7 +1225,8 @@ export async function runEkoCoder(
         args,
         signal: input.signal,
       });
-      if (post.ran.length > 0) input.onProgress?.(`hook: ${tool.name}`);
+      if (post.warning) input.onProgress?.(post.warning);
+      else if (post.ran.length > 0) input.onProgress?.(`hook: ${tool.name}`);
       return result;
     },
   }));

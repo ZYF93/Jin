@@ -235,6 +235,14 @@ export function RulesSection() {
           {path || "…"}
         </code>
       </div>
+      {content.length > 16000 ? (
+        <div className="mt-1 text-[11px] leading-relaxed text-[#f5b544]">
+          {t("settings.rulesTruncatedHint", { count: content.length })}
+        </div>
+      ) : null}
+      {content.length > 200000 ? (
+        <div className="mt-1 text-[11px] text-[var(--danger)]">{t("settings.rulesTooLong")}</div>
+      ) : null}
       {saveError ? <div className="mt-1 text-[11px] text-[var(--danger)]">{saveError}</div> : null}
       <div className="hint mt-2 flex items-start gap-1.5">
         <FileText size={9} className="mt-0.5 shrink-0" />
@@ -2067,6 +2075,14 @@ export function ToolsTab() {
         <p className="mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
           {t("settings.mcpDetail")}
         </p>
+        {(tools.lspWarnings ?? []).map((warning) => (
+          <div
+            key={warning}
+            className="mt-1.5 rounded-md border border-[var(--danger)]/30 bg-[var(--danger)]/10 px-2 py-1 text-[11px] leading-relaxed text-[var(--danger)]"
+          >
+            <span className="font-semibold">{t("settings.lspRegistryWarning")}:</span> {warning}
+          </div>
+        ))}
         {(tools.mcpWarnings ?? []).map((warning) => (
           <div
             key={warning}

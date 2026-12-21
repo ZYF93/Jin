@@ -1,4 +1,11 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 /**
@@ -11,8 +18,8 @@ import { join } from "node:path";
 export const AGENTS_MD_FILENAME = "AGENTS.md";
 
 /** Hard budget so a huge rules file cannot blow up every prompt. */
-const MAX_RULES_CHARS = 16_000;
-const MAX_STORED_CHARS = 200_000;
+export const MAX_RULES_CHARS = 16_000;
+export const MAX_STORED_CHARS = 200_000;
 
 export function globalAgentsMdPath(userDataDir: string): string {
   return join(userDataDir, AGENTS_MD_FILENAME);
@@ -35,20 +42,64 @@ function readAgentsFile(path: string): string {
   }
 }
 
+/** Prompt-facing read: clipped to the injection budget (see MAX_RULES_CHARS). */
 export function readGlobalAgentsMd(userDataDir: string): string {
   return readAgentsFile(globalAgentsMdPath(userDataDir));
+}
+
+/**
+ * Settings-editor read: the full stored file, never clipped. Feeding the
+ * editor the prompt-clipped text meant saving from Settings truncated the
+ * original file at 16k and permanently lost everything after it; only
+ * prompt injection truncates, the stored file stays whole.
+ */
+export function readGlobalAgentsMdRaw(userDataDir: string): string {
+  const path = globalAgentsMdPath(userDataDir);
+  if (!existsSync(path)) return "";
+  // Read failure / binary content must not masquerade as an empty file:
+  // the editor would show blank and a save would overwrite the original.
+  const content = readFileSync(path, "utf8");
+  if (content.includes("\0")) {
+    throw new Error(`Global AGENTS.md at ${path} contains binary data; refusing to edit it.`);
+  }
+  return content;
 }
 
 export function readProjectAgentsMd(root: string): string {
   return readAgentsFile(projectAgentsMdPath(root));
 }
 
-/** Overwrite the global rules file; returns the absolute path written. */
+/**
+ * Overwrite the global rules file; returns the absolute path written.
+ * Content over the storage cap is refused, never silently sliced — the
+ * user shortens it explicitly instead of losing the tail unknowingly.
+ * Writes are atomic (tmp + rename).
+ */
 export function writeGlobalAgentsMd(userDataDir: string, content: string): string {
+  if (content.length > MAX_STORED_CHARS) {
+    throw new Error(
+      `Global AGENTS.md is ${content.length} characters, over the ${MAX_STORED_CHARS}-character ` +
+        `storage limit; shorten it and save again. Nothing was written.`,
+    );
+  }
   const path = globalAgentsMdPath(userDataDir);
-  const clean = content.length > MAX_STORED_CHARS ? content.slice(0, MAX_STORED_CHARS) : content;
   mkdirSync(userDataDir, { recursive: true });
-  writeFileSync(path, clean.endsWith("\n") || clean === "" ? clean : `${clean}\n`, "utf8");
+  const temp = `${path}.${process.pid}.tmp`;
+  try {
+    writeFileSync(
+      temp,
+      content.endsWith("\n") || content === "" ? content : `${content}\n`,
+      "utf8",
+    );
+    renameSync(temp, path);
+  } catch (error) {
+    try {
+      unlinkSync(temp);
+    } catch {
+      // best effort
+    }
+    throw error;
+  }
   return path;
 }
 

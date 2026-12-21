@@ -1240,6 +1240,23 @@ const en = {
     "Chat history keeps the latest {max} messages; {count} older message(s) were trimmed and are no longer shown.",
   "chat.cacheCorrupt":
     "The saved chat file was corrupt, so it was backed up to {backup} and history starts empty. The architecture ledger (WAL) is untouched.",
+  "chat.cacheShapeWarning":
+    "The saved chat file (chat.json) had damaged entries ({details}), so the original was backed up to {backup} and the readable history was kept. Fix or delete the backup once you no longer need it.",
+  "chat.cacheBackupFailed":
+    "The saved chat file (chat.json) is corrupt and backing it up failed, so Jin will not overwrite it: new messages stay in memory only until you fix or remove .jin/cache/chat.json and reopen the project.",
+  "proposal.cacheCorrupt":
+    "The pending-review proposal file (proposal.json) was corrupt or in an old format, so no proposal was restored. The original was preserved as {backup} and Jin will not overwrite it; fix or remove .jin/cache/proposal.json, then re-describe the change if you still want it.",
+  "hooks.corrupt":
+    "The hooks file (.jin/hooks.json) is corrupt, so the original was backed up to {backup} and tool calls are blocked (fail-closed) until it is fixed: a safety hook must never silently stop applying.",
+  "config.fallbackWarning":
+    "The project config (.jin/config.yaml) had values Jin could not use, so defaults were substituted: {details}. The file was not modified; fix it and reopen the project to apply your values.",
+  "settings.storageCorrupt":
+    "Stored settings are corrupt and were not overwritten. Defaults are shown in memory only; saving is refused until you fix the stored value or reset settings to defaults. Detail: {detail}",
+  "settings.rulesTruncatedHint":
+    "This file is {count} characters. It is stored in full, but only the first 16000 characters are injected into prompts.",
+  "settings.rulesTooLong":
+    "Rules are limited to 200000 characters; shorten the text and save again. Nothing was written.",
+  "settings.lspRegistryWarning": "Language-server registry problem",
   "index.cacheCorrupt":
     "The project index cache (.jin/cache/index.db) was corrupt, so the bad file was preserved as {backup} and the index was rebuilt from the WAL. No architecture data was lost.",
   "startup.dbRecovered":
@@ -2816,6 +2833,22 @@ const zh: Record<MessageKey, string> = {
     "聊天记录只保留最近 {max} 条；已有 {count} 条更早的消息被截断，不再显示。",
   "chat.cacheCorrupt":
     "保存的聊天文件已损坏，已备份为 {backup}，历史从空开始。架构账本（WAL）未受影响。",
+  "chat.cacheShapeWarning":
+    "保存的聊天文件（chat.json）有损坏的条目（{details}），原文已备份为 {backup}，可读的历史已保留。不再需要时可修复或删除该备份。",
+  "chat.cacheBackupFailed":
+    "保存的聊天文件（chat.json）已损坏且备份失败，因此 Jin 不会覆盖它：在你修复或删除 .jin/cache/chat.json 并重新打开项目之前，新消息只保存在内存中。",
+  "proposal.cacheCorrupt":
+    "待审提案文件（proposal.json）已损坏或为旧格式，因此没有恢复任何提案。原文已保留为 {backup}，Jin 不会覆盖它；请修复或删除 .jin/cache/proposal.json，如仍需要该变更请重新描述。",
+  "hooks.corrupt":
+    "hooks 文件（.jin/hooks.json）已损坏，原文已备份为 {backup}，在修复之前工具调用会被阻断（fail-closed）：安全 hook 绝不能静默失效。",
+  "config.fallbackWarning":
+    "项目配置（.jin/config.yaml）中有 Jin 无法使用的值，已用默认值替代：{details}。该文件未被修改；修复后重新打开项目即可应用你的值。",
+  "settings.storageCorrupt":
+    "已存设置已损坏，未被覆盖。当前仅在内存中显示默认值；在你修复已存值或将设置重置为默认值之前，保存会被拒绝。详情：{detail}",
+  "settings.rulesTruncatedHint":
+    "该文件共 {count} 个字符。全文会完整保存，但只有前 16000 个字符会注入提示词。",
+  "settings.rulesTooLong": "规则上限为 200000 个字符；请缩短后重新保存。本次未写入任何内容。",
+  "settings.lspRegistryWarning": "语言服务器注册表问题",
   "index.cacheCorrupt":
     "项目索引缓存（.jin/cache/index.db）已损坏，坏文件已保留为 {backup}，索引已从 WAL 重建。架构数据没有丢失。",
   "startup.dbRecovered":

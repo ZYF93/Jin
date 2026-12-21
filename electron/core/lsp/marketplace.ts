@@ -12,6 +12,7 @@ import {
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { MarketplaceExtension, MarketplaceSearchResult } from "../../../shared/ipc";
 import type { LanguageServerSpec } from "./registry";
+import { backupCorruptFileOnce } from "../corrupt-backup";
 import { extractZip } from "./zip";
 
 const GALLERY_URL = "https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery";
@@ -558,48 +559,123 @@ export class LspMarketplace {
     return join(this.root, REGISTRY_FILE);
   }
 
-  private records(): InstalledLspRecord[] {
+  /**
+   * Load the installed-extension registry with its health: a missing file is
+   * an empty registry, but a corrupt file (unparseable, non-array, or with
+   * malformed entries that would be dropped) is backed up and reported via
+   * `warning()` — installed extensions must not silently vanish, and the
+   * next install must not overwrite the record and orphan their directories.
+   */
+  private loadRecords(): { records: InstalledLspRecord[]; warning: string | null } {
+    const path = this.registryPath();
+    let text: string;
     try {
-      const parsed = JSON.parse(readFileSync(this.registryPath(), "utf8")) as unknown;
-      if (!Array.isArray(parsed)) return [];
-      return parsed
-        .map((item) => {
-          const record = asRecord(item);
-          if (!record) return null;
-          const id = stringValue(record.id);
-          const version = stringValue(record.version);
-          const directory = stringValue(record.directory);
-          const entry = stringValue(record.entry);
-          if (!id || !version || !directory || !entry) return null;
-          return {
-            id,
-            publisher: stringValue(record.publisher),
-            name: stringValue(record.name),
-            displayName: stringValue(record.displayName) || id,
-            version,
-            installedAt: stringValue(record.installedAt),
-            directory,
-            kind: record.kind === "node" ? "node" : "binary",
-            entry,
-            args: Array.isArray(record.args)
-              ? record.args.filter((arg): arg is string => typeof arg === "string")
-              : [],
-            language: stringValue(record.language) || "Language",
-            extensions: Array.isArray(record.extensions)
-              ? record.extensions.filter(
-                  (extension): extension is string => typeof extension === "string",
-                )
-              : [],
-            ...(typeof record.iconUrl === "string" ? { iconUrl: record.iconUrl } : {}),
-          } satisfies InstalledLspRecord;
-        })
-        .filter((record): record is InstalledLspRecord => record !== null);
-    } catch {
-      return [];
+      text = readFileSync(path, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return { records: [], warning: null };
+      }
+      return {
+        records: [],
+        warning:
+          `LSP extension registry at ${path} is corrupt: it could not be read ` +
+          `(${error instanceof Error ? error.message : String(error)}). Installed extensions ` +
+          `are not loaded and Jin will not overwrite it; fix or remove the file.`,
+      };
     }
+    const corrupt = (detail: string): { records: InstalledLspRecord[]; warning: string } => {
+      let backupNote: string;
+      try {
+        backupNote = `The original was backed up to ${backupCorruptFileOnce(path, text)}`;
+      } catch {
+        backupNote = "Backing it up failed, so the original is being kept untouched";
+      }
+      return {
+        records: [],
+        warning:
+          `LSP extension registry at ${path} is corrupt (${detail}); installed extensions ` +
+          `are not loaded. ${backupNote} and Jin will not overwrite it — fix or remove the ` +
+          `file before installing or uninstalling extensions. Extension directories on disk ` +
+          `are left in place.`,
+      };
+    };
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text) as unknown;
+    } catch (error) {
+      return corrupt(error instanceof Error ? error.message : String(error));
+    }
+    if (!Array.isArray(parsed)) return corrupt("the top level must be an array of records");
+    const records: InstalledLspRecord[] = [];
+    let dropped = 0;
+    for (const item of parsed) {
+      const record = asRecord(item);
+      const id = record ? stringValue(record.id) : "";
+      const version = record ? stringValue(record.version) : "";
+      const directory = record ? stringValue(record.directory) : "";
+      const entry = record ? stringValue(record.entry) : "";
+      if (!record || !id || !version || !directory || !entry) {
+        dropped += 1;
+        continue;
+      }
+      records.push({
+        id,
+        publisher: stringValue(record.publisher),
+        name: stringValue(record.name),
+        displayName: stringValue(record.displayName) || id,
+        version,
+        installedAt: stringValue(record.installedAt),
+        directory,
+        kind: record.kind === "node" ? "node" : "binary",
+        entry,
+        args: Array.isArray(record.args)
+          ? record.args.filter((arg): arg is string => typeof arg === "string")
+          : [],
+        language: stringValue(record.language) || "Language",
+        extensions: Array.isArray(record.extensions)
+          ? record.extensions.filter(
+              (extension): extension is string => typeof extension === "string",
+            )
+          : [],
+        ...(typeof record.iconUrl === "string" ? { iconUrl: record.iconUrl } : {}),
+      });
+    }
+    if (dropped > 0) {
+      let backupNote: string;
+      try {
+        backupNote = `The original was backed up to ${backupCorruptFileOnce(path, text)}`;
+      } catch {
+        backupNote = "Backing it up failed, so the original is being kept untouched";
+      }
+      return {
+        records,
+        warning:
+          `LSP extension registry at ${path} contained ${dropped} malformed ` +
+          `entr${dropped === 1 ? "y" : "ies"} that were dropped from the loaded list. ` +
+          `${backupNote} and Jin will not rewrite the registry until it is fixed, so the ` +
+          `dropped records (and their extension directories) are not silently orphaned.`,
+      };
+    }
+    return { records, warning: null };
+  }
+
+  private records(): InstalledLspRecord[] {
+    return this.loadRecords().records;
+  }
+
+  /** Registry corruption warning for Settings display; null when healthy. */
+  warning(): string | null {
+    return this.loadRecords().warning;
+  }
+
+  /** Refuse registry writes while the current file is corrupt. */
+  private assertRegistryWritable(): void {
+    const { warning } = this.loadRecords();
+    if (warning) throw new Error(warning);
   }
 
   private writeRecords(records: readonly InstalledLspRecord[]): void {
+    this.assertRegistryWritable();
     mkdirSync(this.root, { recursive: true });
     const temp = `${this.registryPath()}.${process.pid}.tmp`;
     writeFileSync(temp, JSON.stringify(records, null, 2), "utf8");
@@ -721,6 +797,9 @@ export class LspMarketplace {
   }
 
   async install(id: string): Promise<InstallOutcome> {
+    // A corrupt registry blocks install before any download or directory
+    // surgery: proceeding would overwrite the record and orphan extensions.
+    this.assertRegistryWritable();
     if (!/^[a-z0-9][a-z0-9._-]*\.[a-z0-9][a-z0-9._-]*$/i.test(id)) {
       throw new Error("Extension id must look like publisher.extension.");
     }
@@ -833,6 +912,7 @@ export class LspMarketplace {
   }
 
   uninstall(id: string): InstalledLspRecord | null {
+    this.assertRegistryWritable();
     const records = this.records();
     const record = records.find((candidate) => candidate.id.toLowerCase() === id.toLowerCase());
     if (!record) return null;

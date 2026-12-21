@@ -194,6 +194,12 @@ export interface AppSettings {
     /** Generic provider feed URL. Empty means use electron-builder's app-update.yml. */
     feedUrl: string;
   };
+  /**
+   * Non-null when the stored settings value is corrupt: defaults are shown
+   * in memory, the raw value was backed up under a `.corrupt-<ts>` key, and
+   * saves are refused until the user fixes it or resets to defaults.
+   */
+  storageWarning?: string | null;
 }
 
 export interface SettingsPatch {
@@ -532,6 +538,8 @@ export interface ToolsInfo {
   mcpServers: McpServerInfo[];
   /** Skipped invalid mcp.json entries / wrong shapes, for Settings display. */
   mcpWarnings?: string[];
+  /** Corrupt LSP extension registry (installed.json), for Settings display. */
+  lspWarnings?: string[];
   updatedAt: string;
 }
 
