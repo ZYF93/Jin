@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { preflightProjectPaths } from "./preflight";
 
 export type GlassStrength = "off" | "subtle" | "medium" | "strong";
 export type ThemeMode = "dark" | "light" | "system";
@@ -162,6 +163,7 @@ export function readConfig(root: string): JinConfig {
  * config still fails loudly via readConfig and is never overwritten.
  */
 export function ensureConfig(root: string): JinConfig {
+  preflightProjectPaths(root);
   if (!existsSync(configPath(root))) {
     const config = defaultConfig(root);
     writeConfig(root, config);

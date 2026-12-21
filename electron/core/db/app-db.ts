@@ -1,12 +1,14 @@
-import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { openDatabaseWithRecovery } from "./recover";
 
 export const APP_SCHEMA_VERSION = 1;
 
 export interface AppDatabase {
   path: string;
   db: DatabaseSync;
+  /** Set when a corrupt jin.db was preserved aside and rebuilt at open. */
+  recoveredFrom?: string;
+  recoveryError?: string;
 }
 
 /**
@@ -25,9 +27,16 @@ function ensureOpen(app: AppDatabase): DatabaseSync {
     app.db.prepare("SELECT 1").get();
     return app.db;
   } catch {
-    const db = openAppDatabase(app.path).db;
-    app.db = db;
-    return db;
+    const reopened = openAppDatabase(app.path);
+    app.db = reopened.db;
+    if (reopened.recoveredFrom) {
+      app.recoveredFrom = reopened.recoveredFrom;
+      app.recoveryError = reopened.recoveryError;
+      console.error(
+        `Jin app database was corrupt and was preserved as ${reopened.recoveredFrom}; a fresh database was created.`,
+      );
+    }
+    return reopened.db;
   }
 }
 
@@ -46,11 +55,13 @@ export interface RecentProject {
  * The caller supplies the path so this module is testable without Electron.
  */
 export function openAppDatabase(path: string): AppDatabase {
-  mkdirSync(dirname(path), { recursive: true });
-  const db = new DatabaseSync(path);
-  db.exec("PRAGMA journal_mode = WAL;");
-  db.exec("PRAGMA synchronous = NORMAL;");
-  db.exec(`
+  // A corrupt/unwritable jin.db must not dead-end startup with no window:
+  // the bad file is preserved as jin.db.corrupt-<ts> and rebuilt, and the
+  // caller (main) tells the user. Unrecoverable shapes throw descriptively.
+  const opened = openDatabaseWithRecovery(path, "Jin app database (jin.db)", (db) => {
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA synchronous = NORMAL;");
+    db.exec(`
     CREATE TABLE IF NOT EXISTS app_meta (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -66,11 +77,18 @@ export function openAppDatabase(path: string): AppDatabase {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
-  `);
-  db.prepare("INSERT OR IGNORE INTO app_meta(key, value) VALUES('schema_version', ?)").run(
-    String(APP_SCHEMA_VERSION),
-  );
-  return { path, db };
+    `);
+    db.prepare("INSERT OR IGNORE INTO app_meta(key, value) VALUES('schema_version', ?)").run(
+      String(APP_SCHEMA_VERSION),
+    );
+  });
+  return {
+    path,
+    db: opened.db,
+    ...(opened.recoveredFrom
+      ? { recoveredFrom: opened.recoveredFrom, recoveryError: opened.recoveryError }
+      : {}),
+  };
 }
 
 export function closeAppDatabase(app: AppDatabase): void {

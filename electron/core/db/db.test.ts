@@ -1,4 +1,12 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
@@ -233,6 +241,84 @@ describe("app database", () => {
       } catch {
         /* already closed */
       }
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("corrupt database recovery (dead-end audit batch 2)", () => {
+  it("jin.db garbage: renamed aside preserved, fresh db works, recovery reported", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-app-db-corrupt-"));
+    try {
+      const path = join(root, "jin.db");
+      writeFileSync(path, "not a sqlite database at all", "utf8");
+      const app = openAppDatabase(path);
+      try {
+        expect(app.recoveredFrom).toBeTruthy();
+        expect(existsSync(app.recoveredFrom as string)).toBe(true);
+        expect(readFileSync(app.recoveredFrom as string, "utf8")).toBe(
+          "not a sqlite database at all",
+        );
+        expect(app.recoveredFrom as string).toContain("jin.db.corrupt-");
+        setSetting(app, "theme", "dark");
+        expect(getSetting(app, "theme")).toBe("dark");
+        expect(listRecentProjects(app)).toEqual([]);
+      } finally {
+        closeAppDatabase(app);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("jin.db is a directory: descriptive error with path and remedy, dir untouched", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-app-db-dir-"));
+    try {
+      const path = join(root, "jin.db");
+      mkdirSync(path);
+      expect(() => openAppDatabase(path)).toThrow(path);
+      expect(() => openAppDatabase(path)).toThrow(/directory|目录/);
+      expect(existsSync(path)).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("index.db garbage: isolated aside, rebuilt from WAL, recovery reported", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-index-corrupt-"));
+    try {
+      initProject(root, { name: "Corrupt Index" });
+      const first = addNodeVersion("ChatPanel");
+      writeWalAtomic(walPath(root), first.records);
+      const cache = join(root, ".jin", "cache");
+      writeFileSync(join(cache, "index.db"), "garbage bytes, not sqlite", "utf8");
+      const index = openJinIndex(root);
+      try {
+        expect(index.recoveredFrom).toBeTruthy();
+        expect(readFileSync(index.recoveredFrom as string, "utf8")).toBe(
+          "garbage bytes, not sqlite",
+        );
+        const folded = index.rebuildFromWal();
+        expect(folded.snapshot.nodes[first.nodeId]?.name).toBe("ChatPanel");
+        expect(index.meta().recordCount).toBe(3);
+        expect(readdirSync(cache).some((n) => n.startsWith("index.db.corrupt-"))).toBe(true);
+      } finally {
+        index.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("index.db is a directory: descriptive error, not bare sqlite, dir untouched", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-index-dir-"));
+    try {
+      initProject(root, { name: "Index Dir" });
+      const path = join(root, ".jin", "cache", "index.db");
+      mkdirSync(path);
+      expect(() => openJinIndex(root)).toThrow(path);
+      expect(existsSync(path)).toBe(true);
+    } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });

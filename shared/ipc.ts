@@ -530,6 +530,8 @@ export interface ToolsInfo {
   builtin: string[];
   skills: SkillInfo[];
   mcpServers: McpServerInfo[];
+  /** Skipped invalid mcp.json entries / wrong shapes, for Settings display. */
+  mcpWarnings?: string[];
   updatedAt: string;
 }
 
@@ -1059,7 +1061,7 @@ export interface JinBridge {
   updateConstraintProposal(id: string, draft: ConstraintRuleDraft): Promise<AppState>;
   /** Dry-run a draft rule against current code without enabling or executing it. */
   previewConstraintRule(draft: ConstraintRuleDraft): Promise<ConstraintPreview>;
-  /** Delete scan checkpoint + metrics/usage cache; WAL and constraints untouched. */
+  /** Delete all rebuildable cache (index.db, checkpoint/manifest, metrics/usage); WAL, constraints and chat untouched. */
   clearProjectCache(): Promise<{ removed: string[] }>;
   /** Recent shell tool-call audit rows (.jin/cache/shell-audit.jsonl), newest first. */
   toolAudit(limit?: number): Promise<ToolAuditEntry[]>;

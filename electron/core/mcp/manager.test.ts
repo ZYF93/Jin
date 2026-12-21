@@ -209,3 +209,68 @@ process.exit(1);
     );
   });
 });
+
+describe("McpManager invalid entries (dead-end audit batch 2)", () => {
+  it("project null/string/array entries are skipped with warnings, valid kept", () => {
+    const root = project({
+      mcpServers: {
+        broken: null,
+        text: "npx foo",
+        list: [1, 2],
+        badfield: { command: 42 },
+        good: { command: "node", args: ["server.js"] },
+      },
+    });
+    const manager = isolatedManager(root);
+    expect(manager.list().map((s) => s.name)).toEqual(["good"]);
+    const warnings = manager.warnings().join("\n");
+    expect(warnings).toContain("broken");
+    expect(warnings).toContain("badfield");
+    expect(warnings).toContain(join(root, ".jin", "mcp.json"));
+    // configured()/refresh paths must not throw either.
+    expect(manager.configured().map((s) => s.name)).toEqual(["good"]);
+  });
+
+  it("user-scope null entry does not crash construction (startup path)", () => {
+    const userRoot = emptyUserRoot();
+    writeFileSync(
+      join(userRoot, "mcp.json"),
+      JSON.stringify({ mcpServers: { x: null, ok: { url: "https://example.test/mcp" } } }),
+      "utf8",
+    );
+    const root = project({ mcpServers: {} });
+    const manager = new McpManager(userRoot, userRoot);
+    expect(manager.list().map((s) => s.name)).toEqual(["ok"]);
+    expect(manager.warnings().join("\n")).toContain('"x"');
+    const projectManager = new McpManager(root, userRoot);
+    expect(projectManager.list().map((s) => s.name)).toEqual(["ok"]);
+  });
+
+  it("mcpServers itself wrong shape and mcp.json a directory warn instead of crash", () => {
+    const root = project({ mcpServers: [null] });
+    const manager = isolatedManager(root);
+    expect(manager.list()).toEqual([]);
+    expect(manager.warnings().length).toBeGreaterThan(0);
+
+    const root2 = mkdtempSync(join(tmpdir(), "jin-mcp-dir-"));
+    roots.push(root2);
+    mkdirSync(join(root2, ".jin", "mcp.json"), { recursive: true });
+    const manager2 = isolatedManager(root2);
+    expect(manager2.list()).toEqual([]);
+    expect(manager2.warnings().join("\n")).toContain(join(root2, ".jin", "mcp.json"));
+  });
+
+  it("readLayer/upsert/remove survive a null entry in the file", () => {
+    const root = project({ mcpServers: { broken: null, good: { command: "node" } } });
+    const manager = isolatedManager(root);
+    expect(manager.readLayer("project").map((r) => r.name)).toEqual(["good"]);
+    expect(manager.setServerDisabled("project", "broken", true)).toBe(false);
+    manager.upsertServer("project", "added", { command: "node" });
+    expect(
+      manager
+        .list()
+        .map((s) => s.name)
+        .sort(),
+    ).toEqual(["added", "good"]);
+  });
+});

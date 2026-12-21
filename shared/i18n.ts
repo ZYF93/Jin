@@ -1240,6 +1240,12 @@ const en = {
     "Chat history keeps the latest {max} messages; {count} older message(s) were trimmed and are no longer shown.",
   "chat.cacheCorrupt":
     "The saved chat file was corrupt, so it was backed up to {backup} and history starts empty. The architecture ledger (WAL) is untouched.",
+  "index.cacheCorrupt":
+    "The project index cache (.jin/cache/index.db) was corrupt, so the bad file was preserved as {backup} and the index was rebuilt from the WAL. No architecture data was lost.",
+  "startup.dbRecovered":
+    "The Jin app database (jin.db) was corrupt, so the bad file was preserved as {backup} and a fresh database was created. Settings and recent projects start empty; project files are untouched.",
+  "startup.initFailed":
+    "Jin could not finish starting up, so it will quit instead of running half-initialized.",
   "chat.checkpointMissingNoRollback":
     "History was withdrawn, but no pre-implementation checkpoint exists in this session (checkpoints live in memory and do not survive a restart), so the code was NOT rolled back. Review the working tree and revert manually if needed.",
   "chat.mentionReadsContent": "Content is read and sent with the turn",
@@ -2810,6 +2816,11 @@ const zh: Record<MessageKey, string> = {
     "聊天记录只保留最近 {max} 条；已有 {count} 条更早的消息被截断，不再显示。",
   "chat.cacheCorrupt":
     "保存的聊天文件已损坏，已备份为 {backup}，历史从空开始。架构账本（WAL）未受影响。",
+  "index.cacheCorrupt":
+    "项目索引缓存（.jin/cache/index.db）已损坏，坏文件已保留为 {backup}，索引已从 WAL 重建。架构数据没有丢失。",
+  "startup.dbRecovered":
+    "Jin 应用数据库（jin.db）已损坏，坏文件已保留为 {backup}，已创建新数据库。设置与最近项目从空开始；项目文件未受影响。",
+  "startup.initFailed": "Jin 启动未能完成，将退出而不是半初始化运行。",
   "chat.checkpointMissingNoRollback":
     "历史已撤回，但本会话没有实现前检查点（检查点只在内存中，重启后不保留），所以代码没有回滚。请检查工作区，必要时手动还原。",
   "chat.mentionReadsContent": "文件内容会随本轮一起发送",

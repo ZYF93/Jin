@@ -2,7 +2,16 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
-import { configPath, ensureConfig, locateProject, readConfig, walPath } from "./config";
+import {
+  cachePath,
+  configPath,
+  ensureConfig,
+  jinDir,
+  locateProject,
+  readConfig,
+  walPath,
+} from "./config";
+import { preflightProjectPaths } from "./preflight";
 import { initProject } from "./init";
 
 describe("project init", () => {
@@ -114,6 +123,71 @@ describe("project init", () => {
       expect(() => readConfig(root)).toThrow(/not valid YAML/);
       expect(() => ensureConfig(root)).toThrow(/not valid YAML/);
       expect(readFileSync(configPath(root), "utf8")).toBe(corrupt);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("project path preflight (dead-end audit batch 2)", () => {
+  function expectShapeError(root: string, path: string, expected: RegExp): void {
+    let message = "";
+    try {
+      preflightProjectPaths(root);
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain(path);
+    expect(message).toMatch(expected);
+    // Remedy, not a bare errno.
+    expect(message).toMatch(/move|rename|remove|fix|permission|移|重命名|删除|权限/i);
+    expect(message).not.toMatch(/^E(EXIST|ISDIR|NOTDIR|ACCES)/);
+  }
+
+  it(".jin is a file", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-preflight-"));
+    try {
+      writeFileSync(jinDir(root), "oops", "utf8");
+      expectShapeError(root, jinDir(root), /directory|目录/);
+      expect(() => initProject(root)).toThrow(jinDir(root));
+      expect(readFileSync(jinDir(root), "utf8")).toBe("oops");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("config.yaml and wal.jsonl are directories", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-preflight-"));
+    try {
+      mkdirSync(configPath(root), { recursive: true });
+      expectShapeError(root, configPath(root), /file|文件/);
+      expect(() => ensureConfig(root)).toThrow(configPath(root));
+      rmSync(configPath(root), { recursive: true, force: true });
+      mkdirSync(walPath(root), { recursive: true });
+      expectShapeError(root, walPath(root), /file|文件/);
+      expect(() => initProject(root)).toThrow(walPath(root));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it(".jin/cache is a file", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-preflight-"));
+    try {
+      mkdirSync(jinDir(root), { recursive: true });
+      writeFileSync(cachePath(root), "oops", "utf8");
+      expectShapeError(root, cachePath(root), /directory|目录/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("healthy and missing paths pass", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-preflight-"));
+    try {
+      expect(() => preflightProjectPaths(root)).not.toThrow();
+      initProject(root);
+      expect(() => preflightProjectPaths(root)).not.toThrow();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

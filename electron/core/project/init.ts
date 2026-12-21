@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ensureWalFile } from "../wal/io";
+import { preflightProjectPaths } from "./preflight";
 import {
   cachePath,
   configPath,
@@ -28,6 +29,7 @@ const JIN_GITIGNORE = "cache/\n*.tmp\n";
  * the WAL or deletes the cache: history is the one thing init must not destroy.
  */
 export function initProject(root: string, options: InitProjectOptions = {}): InitProjectResult {
+  preflightProjectPaths(root);
   const dir = jinDir(root);
   // `created` means this call created/completed the scaffold: an existing but
   // empty or partial `.jin/` (no config/WAL/cache/.gitignore) still counts,

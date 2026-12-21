@@ -59,6 +59,7 @@ import {
 } from "./core/db/app-db";
 import { initProject } from "./core/project/init";
 import { cachePath, configPath, jinDir, locateProject } from "./core/project/config";
+import { preflightProjectPaths } from "./core/project/preflight";
 import { resolveChatImagePath } from "./core/session/chat-input";
 import { ProjectSession } from "./core/session";
 import {
@@ -133,6 +134,7 @@ let settingsStore: SettingsStore | null = null;
 let lspMarketplace: LspMarketplace | null = null;
 let updateService: UpdateService | null = null;
 let activeSession: ProjectSession | null = null;
+let applicationInitialized = false;
 /** Monotonic sequence stamped on every project event sent to the renderer. */
 let eventSeq = 0;
 /**
@@ -151,6 +153,7 @@ function globalToolsInfo(): ToolsInfo {
     builtin: BUILTIN_TOOLS,
     skills,
     mcpServers,
+    mcpWarnings: globalMcp?.warnings() ?? [],
     updatedAt: nowIso(),
   };
 }
@@ -379,6 +382,10 @@ async function openProjectPath(
 
   const located = locateProject(selected);
   const root = located?.root ?? selected;
+  // Shape/permission preflight: .jin-as-file, config/wal-as-directory and
+  // read-only projects fail here with path + remedy, not a bare errno from
+  // deep inside init/session construction.
+  preflightProjectPaths(root);
 
   if (activeSession?.root === root) {
     await activeSession.refresh();
@@ -1452,6 +1459,16 @@ function initializeApplication(): void {
   registerIpcHandlers();
   rebuildApplicationMenu();
   const win = createWindow();
+  applicationInitialized = true;
+  if (appDatabase.recoveredFrom) {
+    void showMessage({
+      type: "warning",
+      title: t("startup.failed"),
+      message: t("startup.dbRecovered", { backup: appDatabase.recoveredFrom }),
+      buttons: [t("dialog.ok")],
+      noLink: true,
+    });
+  }
   if (process.env.JIN_SMOKE_TEST === "1") {
     runPackagedSmoke(win);
     return;
@@ -1463,6 +1480,25 @@ function initializeApplication(): void {
     }, 4_000);
     timer.unref?.();
   });
+}
+
+/**
+ * Startup must never dead-end as a process with no window and no message
+ * (dead-end audit item 4): any initialization failure is shown in a native
+ * dialog and the app quits instead of running half-initialized with IPC
+ * unregistered. A corrupt jin.db does not reach here — it is quarantined
+ * and rebuilt in openAppDatabase, then reported above.
+ */
+function initializeApplicationOrReport(): boolean {
+  try {
+    initializeApplication();
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    dialog.showErrorBox(t("startup.failed"), `${t("startup.initFailed")}\n\n${message}`);
+    app.quit();
+    return false;
+  }
 }
 
 // Chat images live as files under the project's .jin/cache/images and are
@@ -1478,6 +1514,10 @@ if (!hasLock) {
   app.quit();
 } else {
   app.on("second-instance", () => {
+    if (!applicationInitialized) {
+      initializeApplicationOrReport();
+      return;
+    }
     if (!mainWindow) {
       createWindow();
       return;
@@ -1502,10 +1542,16 @@ if (!hasLock) {
       if (!absolute || !existsSync(absolute)) return new Response("not found", { status: 404 });
       return net.fetch(pathToFileURL(absolute).toString());
     });
-    initializeApplication();
+    initializeApplicationOrReport();
   });
 
   app.on("activate", () => {
+    // Dock click after a failed init retries initialization instead of
+    // opening a window whose IPC handlers were never registered.
+    if (!applicationInitialized) {
+      initializeApplicationOrReport();
+      return;
+    }
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 

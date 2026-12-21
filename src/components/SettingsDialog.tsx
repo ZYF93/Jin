@@ -2067,6 +2067,14 @@ export function ToolsTab() {
         <p className="mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
           {t("settings.mcpDetail")}
         </p>
+        {(tools.mcpWarnings ?? []).map((warning) => (
+          <div
+            key={warning}
+            className="mt-1.5 rounded-md border border-[var(--danger)]/30 bg-[var(--danger)]/10 px-2 py-1 text-[11px] leading-relaxed text-[var(--danger)]"
+          >
+            {warning}
+          </div>
+        ))}
 
         {/* Import panel: source picker + preview. */}
         {importOpen ? (

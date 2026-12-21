@@ -1,5 +1,12 @@
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { McpCallResult, McpServerInfo } from "../../../shared/ipc";
@@ -38,22 +45,141 @@ interface JsonRpcResponse {
   error?: { code?: number; message?: string; data?: unknown };
 }
 
-function readConfig(root: string, scope?: McpConfigScope): McpConfig {
+interface ReadConfigResult {
+  config: McpConfig;
+  warnings: string[];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Validate one mcp.json server entry. A null/string/array entry (or a known
+ * field with the wrong type) used to crash `configured()` in the manager
+ * constructor — user scope took down app startup, project scope took down
+ * project open. Invalid entries are now skipped with a warning naming the
+ * server and file; valid neighbours keep working.
+ */
+function validateServerEntry(
+  name: string,
+  raw: unknown,
+  path: string,
+  warnings: string[],
+): McpServerConfig | null {
+  if (!isRecord(raw)) {
+    warnings.push(
+      `MCP server "${name}" in ${path} was skipped: its entry must be an object ` +
+        `(got ${raw === null ? "null" : Array.isArray(raw) ? "an array" : typeof raw}). ` +
+        `Fix or remove that entry to re-enable it.`,
+    );
+    return null;
+  }
+  const invalid = (field: string, expected: string): null => {
+    warnings.push(
+      `MCP server "${name}" in ${path} was skipped: "${field}" must be ${expected}. ` +
+        `Fix or remove that entry to re-enable it.`,
+    );
+    return null;
+  };
+  if (raw.command !== undefined && typeof raw.command !== "string")
+    return invalid("command", "a string");
+  if (raw.url !== undefined && typeof raw.url !== "string") return invalid("url", "a string");
+  if (
+    raw.transport !== undefined &&
+    raw.transport !== "stdio" &&
+    raw.transport !== "http" &&
+    raw.transport !== "sse"
+  )
+    return invalid("transport", '"stdio", "http" or "sse"');
+  if (
+    raw.args !== undefined &&
+    (!Array.isArray(raw.args) || raw.args.some((item) => typeof item !== "string"))
+  )
+    return invalid("args", "an array of strings");
+  if (
+    raw.env !== undefined &&
+    (!isRecord(raw.env) || Object.values(raw.env).some((value) => typeof value !== "string"))
+  )
+    return invalid("env", "an object of string values");
+  if (raw.disabled !== undefined && typeof raw.disabled !== "boolean")
+    return invalid("disabled", "a boolean");
+  // Preserve unknown fields verbatim; known fields are type-checked above.
+  return raw as McpServerConfig;
+}
+
+function readConfig(root: string, scope?: McpConfigScope): ReadConfigResult {
   // Project scope: <root>/.jin/mcp.json. User scope: <root>/mcp.json, where
   // root is ~/.config/jin when no project is open. The two scopes share one
   // file format; a project-level record overrides a same-named user record.
   const dir = scope === "project" ? join(root, ".jin") : root;
   const path = join(dir, "mcp.json");
-  if (!existsSync(path)) return {};
+  if (!existsSync(path)) return { config: {}, warnings: [] };
+  if (!statSync(path).isFile()) {
+    return {
+      config: {},
+      warnings: [
+        `MCP config at ${path} was ignored: it must be a file but is a directory or special file. ` +
+          `Move or rename it aside, then refresh tools.`,
+      ],
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+  } catch {
+    // Unparseable JSON stays silent for now (audit batch 3 owns the
+    // backup-and-warn treatment); entry-level damage warns below.
+    return { config: {}, warnings: [] };
+  }
+  if (!isRecord(parsed)) {
+    return {
+      config: {},
+      warnings: [
+        `MCP config at ${path} was ignored: the top level must be an object with "mcpServers".`,
+      ],
+    };
+  }
+  if (parsed.mcpServers === undefined) return { config: {}, warnings: [] };
+  if (!isRecord(parsed.mcpServers)) {
+    return {
+      config: {},
+      warnings: [
+        `MCP config at ${path} was ignored: "mcpServers" must be an object mapping ` +
+          `server names to entries.`,
+      ],
+    };
+  }
+  const warnings: string[] = [];
+  const servers: Record<string, McpServerConfig> = {};
+  for (const [name, raw] of Object.entries(parsed.mcpServers)) {
+    const entry = validateServerEntry(name, raw, path, warnings);
+    if (entry) servers[name] = entry;
+  }
+  return { config: { mcpServers: servers }, warnings };
+}
+
+/**
+ * Raw config for write paths: invalid entries are preserved verbatim when a
+ * neighbouring server is added/removed, so a save never silently deletes an
+ * entry Jin merely could not use. Only an unparseable file (batch 3) or a
+ * non-object "mcpServers" cannot be preserved this way.
+ */
+function readRawConfig(root: string, scope: McpConfigScope): Record<string, unknown> {
+  const dir = scope === "project" ? join(root, ".jin") : root;
+  const path = join(dir, "mcp.json");
+  if (!existsSync(path) || !statSync(path).isFile()) return {};
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      return parsed as McpConfig;
-    }
+    return isRecord(parsed) ? parsed : {};
   } catch {
     return {};
   }
-  return {};
+}
+
+function rawServers(raw: Record<string, unknown>): Record<string, unknown> {
+  if (!isRecord(raw.mcpServers)) raw.mcpServers = {};
+  return raw.mcpServers as Record<string, unknown>;
 }
 
 /**
@@ -125,7 +251,7 @@ export function parseCodexToml(text: string): Record<string, McpServerConfig> {
   return result;
 }
 
-function writeConfig(root: string, scope: McpConfigScope, config: McpConfig): void {
+function writeConfig(root: string, scope: McpConfigScope, config: Record<string, unknown>): void {
   const dir = scope === "project" ? join(root, ".jin") : root;
   mkdirSync(dir, { recursive: true });
   const path = join(dir, "mcp.json");
@@ -137,14 +263,17 @@ function writeConfig(root: string, scope: McpConfigScope, config: McpConfig): vo
  * servers override same-named entries. This is the two-layer model — the
  * user level applies to every project, the project level wins on collision.
  */
-function mergedConfig(root: string, userRoot: string): McpConfig {
+function mergedConfig(root: string, userRoot: string): ReadConfigResult {
   const user = readConfig(userRoot, "user");
   const project = readConfig(root, "project");
-  const merged: Record<string, McpServerConfig> = { ...user.mcpServers };
-  for (const [name, server] of Object.entries(project.mcpServers ?? {})) {
+  const merged: Record<string, McpServerConfig> = { ...user.config.mcpServers };
+  for (const [name, server] of Object.entries(project.config.mcpServers ?? {})) {
     merged[name] = { ...merged[name], ...server };
   }
-  return { mcpServers: merged };
+  return {
+    config: { mcpServers: merged },
+    warnings: [...new Set([...user.warnings, ...project.warnings])],
+  };
 }
 
 function transportFor(config: McpServerConfig): McpServerInfo["transport"] {
@@ -560,9 +689,9 @@ export class McpManager {
         : incoming;
     const target =
       scope === "project"
-        ? { ...readConfig(this.root, "project") }
-        : { ...readConfig(this.userRoot, "user") };
-    target.mcpServers = { ...target.mcpServers, ...selected };
+        ? readRawConfig(this.root, "project")
+        : readRawConfig(this.userRoot, "user");
+    Object.assign(rawServers(target), selected);
     writeConfig(scope === "project" ? this.root : this.userRoot, scope, target);
     audit(this.root, {
       server: id,
@@ -577,7 +706,7 @@ export class McpManager {
   /** Read one config layer as editable records. */
   readLayer(scope: McpConfigScope): Array<{ name: string; config: McpServerConfig }> {
     const root = scope === "project" ? this.root : this.userRoot;
-    const record = readConfig(root, scope).mcpServers ?? {};
+    const record = readConfig(root, scope).config.mcpServers ?? {};
     return Object.entries(record).map(([name, config]) => ({ name, config }));
   }
 
@@ -587,24 +716,25 @@ export class McpManager {
   upsertServer(scope: McpConfigScope, name: string, config: McpServerConfig): McpConfig {
     const target =
       scope === "project"
-        ? { ...readConfig(this.root, "project") }
-        : { ...readConfig(this.userRoot, "user") };
-    target.mcpServers = target.mcpServers ?? {};
-    target.mcpServers[name] = config;
+        ? readRawConfig(this.root, "project")
+        : readRawConfig(this.userRoot, "user");
+    rawServers(target)[name] = config;
     const dir = scope === "project" ? this.root : this.userRoot;
     writeConfig(dir, scope, target);
     audit(this.root, { server: name, action: "upsert", scope });
     this.cache = this.configured();
-    return target;
+    return readConfig(dir, scope).config;
   }
 
   /** Remove one server from a config layer. */
   removeServer(scope: McpConfigScope, name: string): boolean {
     const root = scope === "project" ? this.root : this.userRoot;
-    const config = readConfig(root, scope);
-    if (!config.mcpServers || !(name in config.mcpServers)) return false;
-    delete config.mcpServers[name];
-    writeConfig(root, scope, config);
+    const raw = readRawConfig(root, scope);
+    const servers = rawServers(raw);
+    // Raw lookup: even an invalid (skipped) entry can be removed this way.
+    if (!(name in servers)) return false;
+    delete servers[name];
+    writeConfig(root, scope, raw);
     audit(this.root, { server: name, action: "remove", scope });
     this.cache = this.configured();
     return true;
@@ -613,19 +743,29 @@ export class McpManager {
   /** Toggle the `disabled` flag on one server in a config layer. */
   setServerDisabled(scope: McpConfigScope, name: string, disabled: boolean): boolean {
     const root = scope === "project" ? this.root : this.userRoot;
-    const config = readConfig(root, scope);
-    const server = config.mcpServers?.[name];
-    if (!server) return false;
+    const raw = readRawConfig(root, scope);
+    const servers = rawServers(raw);
+    const server = servers[name];
+    if (!isRecord(server)) return false;
     server.disabled = disabled;
-    writeConfig(root, scope, config);
+    writeConfig(root, scope, raw);
     audit(this.root, { server: name, action: disabled ? "disable" : "enable", scope });
     this.cache = this.configured();
     return true;
   }
 
+  /**
+   * Entry-level config problems (skipped servers, wrong shapes) from both
+   * scopes, read live so fixing the file clears them on the next refresh.
+   * Surfaced in ToolsInfo for Settings; never throws.
+   */
+  warnings(): string[] {
+    return mergedConfig(this.root, this.userRoot).warnings;
+  }
+
   /** The merged config the manager actually connects to. */
   configured(): McpServerInfo[] {
-    const config = mergedConfig(this.root, this.userRoot);
+    const { config } = mergedConfig(this.root, this.userRoot);
     return Object.entries(config.mcpServers ?? {}).map(([name, server]) => ({
       name,
       transport: transportFor(server),
@@ -641,7 +781,7 @@ export class McpManager {
   }
 
   async refresh(): Promise<McpServerInfo[]> {
-    const config = mergedConfig(this.root, this.userRoot);
+    const { config } = mergedConfig(this.root, this.userRoot);
     const entries = Object.entries(config.mcpServers ?? {});
     const results: McpServerInfo[] = [];
     for (const [name, server] of entries) {
@@ -697,7 +837,7 @@ export class McpManager {
     timeoutMs = 30_000,
     signal?: AbortSignal,
   ): Promise<McpCallResult> {
-    const config = mergedConfig(this.root, this.userRoot).mcpServers?.[serverName];
+    const config = mergedConfig(this.root, this.userRoot).config.mcpServers?.[serverName];
     if (!config) throw new Error(`Unknown MCP server: ${serverName}`);
     if (config.disabled) throw new Error(`MCP server is disabled: ${serverName}`);
     const started = Date.now();

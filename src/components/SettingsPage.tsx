@@ -1803,8 +1803,8 @@ function DataSection({ settings, lang, save, saveAsync }: SectionProps) {
           title={L(lang, "清理缓存", "Clear cache")}
           desc={L(
             lang,
-            "删扫描 checkpoint/清单与度量/用量缓存，度量与用量清零。WAL 里的语义节点保留，下次扫描在此基础上续跑补齐，不是从零重扫。WAL、约束、聊天记录不受影响。",
-            "Delete scan checkpoint/manifest and metrics/usage cache; metrics and usage reset to zero. Semantic nodes in the WAL are kept, so the next scan resumes from them instead of starting over. WAL, constraints and chat are untouched.",
+            "删全部可重建缓存：索引库 index.db、扫描 checkpoint/清单与度量/用量缓存，度量与用量清零，索引随即从 WAL 重建。WAL 里的语义节点保留，下次扫描在此基础上续跑补齐，不是从零重扫。WAL、约束、聊天记录不受影响。",
+            "Delete all rebuildable cache: the index database (index.db), scan checkpoint/manifest and metrics/usage cache; metrics and usage reset to zero and the index is rebuilt from the WAL immediately. Semantic nodes in the WAL are kept, so the next scan resumes from them instead of starting over. WAL, constraints and chat are untouched.",
           )}
         >
           {confirmClear ? (

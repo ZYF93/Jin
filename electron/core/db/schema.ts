@@ -1,6 +1,5 @@
-import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { openDatabaseWithRecovery, type RecoveredDatabase } from "./recover";
 import type { ArchSnapshot } from "../../../shared/ledger/types";
 import { hashSnapshot } from "../arch/snapshot";
 
@@ -18,14 +17,20 @@ export interface IndexMeta {
  * Open the disposable project index. Everything in it can be rebuilt from
  * `.jin/wal.jsonl`; it is never the source of truth.
  */
+export function openSqliteWithRecovery(path: string): RecoveredDatabase {
+  // Disposable cache: a corrupt index.db is quarantined aside (preserved,
+  // not deleted) and rebuilt empty; the caller rebuilds it from the WAL
+  // and tells the user. It must never make the project unopenable.
+  return openDatabaseWithRecovery(path, "Jin index cache (index.db)", (db) => {
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA foreign_keys = ON;");
+    db.exec("PRAGMA synchronous = NORMAL;");
+    initializeSchema(db);
+  });
+}
+
 export function openSqlite(path: string): DatabaseSync {
-  mkdirSync(dirname(path), { recursive: true });
-  const db = new DatabaseSync(path);
-  db.exec("PRAGMA journal_mode = WAL;");
-  db.exec("PRAGMA foreign_keys = ON;");
-  db.exec("PRAGMA synchronous = NORMAL;");
-  initializeSchema(db);
-  return db;
+  return openSqliteWithRecovery(path).db;
 }
 
 export function initializeSchema(db: DatabaseSync): void {

@@ -5,6 +5,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   unlinkSync,
   watch,
   writeFileSync,
@@ -544,7 +545,7 @@ export class ProjectSession {
   private messages: ChatMessage[] = [];
   private scanStatus: ScanStatus;
   private lsp: LspStatus[] = [];
-  private readonly lspStore: LspStore;
+  private lspStore: LspStore;
   private lastLspFacts: LspFacts | null = null;
   private scanResult: ScanResult | null = null;
   private rag: RagService;
@@ -677,6 +678,7 @@ export class ProjectSession {
       ],
       skills: this.skills.list(),
       mcpServers: this.mcp.list(),
+      mcpWarnings: this.mcp.warnings(),
       updatedAt: nowIso(),
     };
     this.branch = this.readGitBranch();
@@ -685,6 +687,15 @@ export class ProjectSession {
     this.lspStore = new LspStore(this.index.db);
     this.loadWalIntoState();
     this.applyLoadedChat(this.loadChat());
+    if (this.index.recoveredFrom) {
+      // One-time recovery event: tell the user in chat (persisted, like the
+      // chat-cache corruption notice) instead of silently rebuilding.
+      this.addMessage(
+        "system",
+        "text",
+        this.t("index.cacheCorrupt", { backup: this.index.recoveredFrom }),
+      );
+    }
     // Restore a pending-review proposal left by a previous session/project
     // visit, re-validated against the current architecture + code baseline.
     this.proposal = this.loadPersistedProposal();
@@ -6103,9 +6114,12 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
   }
 
   /**
-   * Clear rebuildable project cache (scan checkpoint/manifest, metrics and
-   * usage ledgers). WAL, constraints, chat history and proposals are NOT
-   * touched — those are records, not cache.
+   * Clear every rebuildable project cache item: the index database
+   * (index.db + sidecars + quarantined corrupt copies), scan
+   * checkpoint/manifest, and the metrics/usage ledgers. The index is
+   * reopened and rebuilt from the WAL so the session keeps working. WAL,
+   * constraints, chat history, proposals and audit logs are NOT touched —
+   * those are records, not cache.
    */
   clearProjectCache(): { removed: string[] } {
     const dir = cachePath(this.root);
@@ -6113,9 +6127,16 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
     for (const name of ["arch-progress.json", "scan-manifest.json"]) {
       const path = join(dir, name);
       if (existsSync(path)) {
-        unlinkSync(path);
+        rmSync(path, { recursive: true, force: true });
         removed.push(name);
       }
+    }
+    if (typeof this.index.clearAndReopen === "function") {
+      removed.push(...this.index.clearAndReopen());
+      // RagStore/LspStore captured the old db handle; rebind to the fresh one.
+      this.rag = new RagService(new RagStore(this.index.db));
+      this.lspStore = new LspStore(this.index.db);
+      if (!this.walRepair) this.index.rebuild(this.records);
     }
     // The ledgers hold their entries in memory and re-persist the whole
     // list on the next record(); deleting only their files would resurrect
@@ -6215,6 +6236,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       builtin: this.tools.builtin,
       skills,
       mcpServers,
+      mcpWarnings: this.mcp.warnings(),
       updatedAt: nowIso(),
     };
     this.emitState();
