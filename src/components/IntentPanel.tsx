@@ -697,6 +697,12 @@ function ProjectHealth() {
 
       <DeliveryMetrics />
 
+      {app.wal.repairMode ? (
+        <div className="rounded-lg border border-[var(--danger)]/30 bg-[var(--danger)]/[0.06] p-2.5 text-[11.5px] leading-relaxed text-[var(--muted)]">
+          <strong className="font-semibold text-[var(--danger)]">{t("scan.walParseErrors")}</strong>{" "}
+          — {t("intent.walRepairNote")}
+        </div>
+      ) : null}
       {conflicts.length > 0 ? (
         <div className="rounded-lg border border-[var(--danger)]/30 bg-[var(--danger)]/[0.06] p-2.5">
           <button
@@ -711,7 +717,7 @@ function ProjectHealth() {
               — {t("intent.walConflictsNote")}
             </span>
           </button>
-          {app.proposal?.status !== "in_review" ? (
+          {app.proposal?.status !== "in_review" && !app.wal.repairMode ? (
             <button
               className="btn mt-2 h-7 w-full text-[11px]"
               disabled={Boolean(busy)}

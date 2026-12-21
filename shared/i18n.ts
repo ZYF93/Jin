@@ -200,6 +200,8 @@ const en = {
   "intent.walRecords": "WAL records",
   "intent.walConflicts": "{count} WAL conflict|{count} WAL conflicts",
   "intent.walConflictsNote": "Review the merge state before continuing.",
+  "intent.walRepairNote":
+    "Read-only repair mode: fix or restore .jin/wal.jsonl from Git, then reopen the project. Merge is unavailable until the WAL is readable.",
   "intent.createMergeIntent": "Create merge intent",
   "intent.walWarnings": "{count} WAL warning|{count} WAL warnings",
   "intent.lspMissing": "{count} language server missing|{count} language servers missing",
@@ -1185,6 +1187,17 @@ const en = {
   "scan.refreshing": "Refreshing source facts…",
   "scan.designing": "Designing the architecture with the model…",
   "scan.walParseErrors": "WAL has parse errors",
+  "scan.walRepairMode":
+    "WAL is damaged, so Jin is in read-only repair mode: no scan, chat, merge, or WAL append will run, and the original file is left untouched. Fix the lines below (or restore .jin/wal.jsonl from Git), then reopen the project. Details: {details}",
+  "scan.walRepairUnknownType":
+    "A WAL record type is unknown to this Jin version — the ledger was likely written by a newer Jin. Upgrade Jin instead of editing the WAL by hand.",
+  "scan.walRepairRecovered": "WAL is readable again; read-only repair mode is off.",
+  "error.walRepairMode":
+    "WAL is damaged and Jin is in read-only repair mode. Fix or restore .jin/wal.jsonl from Git, then reopen the project.",
+  "scan.archProgressDiscarded":
+    "Saved scan progress was discarded ({reason}), so the next scan may redo work already paid for. Reason: {detail}",
+  "scan.archProgressWriteFailed":
+    "Scan progress could not be saved ({message}); the design continues, but an interruption may redo finished batches.",
   "scan.summary": "{files} files, {symbols} symbols, {nodes} nodes.",
   "scan.summaryWarnings": "{files} files, {nodes} nodes. {warnings}",
   "scan.lsp": "{base} LSP {servers}.",
@@ -1821,6 +1834,8 @@ const zh: Record<MessageKey, string> = {
   "intent.walRecords": "WAL 记录",
   "intent.walConflicts": "{count} 个 WAL 冲突|{count} 个 WAL 冲突",
   "intent.walConflictsNote": "继续前请检查合并状态。",
+  "intent.walRepairNote":
+    "只读修复模式：请修复或从 Git 恢复 .jin/wal.jsonl，然后重新打开项目。WAL 恢复可读前合并不可用。",
   "intent.createMergeIntent": "创建合并意图",
   "intent.walWarnings": "{count} 条 WAL 警告|{count} 条 WAL 警告",
   "intent.lspMissing": "缺失 {count} 个语言服务器|缺失 {count} 个语言服务器",
@@ -2746,6 +2761,17 @@ const zh: Record<MessageKey, string> = {
   "scan.refreshing": "正在刷新源码事实…",
   "scan.designing": "正在用模型设计架构…",
   "scan.walParseErrors": "WAL 存在解析错误",
+  "scan.walRepairMode":
+    "WAL 已损坏，Jin 进入只读修复模式：不会扫描、聊天、合并或追加 WAL，原文保持不动。请修复下列行（或从 Git 恢复 .jin/wal.jsonl），然后重新打开项目。详情：{details}",
+  "scan.walRepairUnknownType":
+    "WAL 中有当前版本不认识的记录类型——账本很可能由更新的 Jin 写入。请升级 Jin，不要手工改 WAL。",
+  "scan.walRepairRecovered": "WAL 已恢复可读，只读修复模式已关闭。",
+  "error.walRepairMode":
+    "WAL 已损坏，Jin 处于只读修复模式。请修复或从 Git 恢复 .jin/wal.jsonl，然后重新打开项目。",
+  "scan.archProgressDiscarded":
+    "已保存的扫描进度被丢弃（{reason}），下次扫描可能重做已付费的工作。原因：{detail}",
+  "scan.archProgressWriteFailed":
+    "扫描进度无法保存（{message}）；设计继续进行，但中断后可能重做已完成的批次。",
   "scan.summary": "{files} 个文件，{symbols} 个符号，{nodes} 个节点。",
   "scan.summaryWarnings": "{files} 个文件，{nodes} 个节点。{warnings}",
   "scan.lsp": "{base} LSP {servers}。",

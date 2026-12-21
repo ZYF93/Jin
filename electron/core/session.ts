@@ -119,7 +119,11 @@ import {
   consumeToolsUnsupportedHint,
 } from "./agent/provider";
 import { ensureConfig, walPath, cachePath, type JinConfig } from "./project/config";
-import { readArchProgress, writeArchProgress } from "./scan/arch-progress";
+import {
+  readArchProgressWithStatus,
+  writeArchProgress,
+  type ArchProgressState,
+} from "./scan/arch-progress";
 import { loadWal, appendRecord, appendRecords } from "./wal/io";
 import { foldWal } from "./wal/fold";
 import { replayVersion as replayWalVersion } from "./wal/replay";
@@ -527,6 +531,15 @@ export class ProjectSession {
   private snapshot: ArchSnapshot = emptySnapshot();
   private conflicts: WalConflict[] = [];
   private warnings: string[] = [];
+  /**
+   * WAL damaged (parse errors) or structurally fatal (duplicate-id /
+   * missing-parent / cycle): read-only repair mode. No scan, chat, merge,
+   * or append may run — appending orphan records after bad lines or
+   * rescanning as an "empty project" burns tokens and pollutes the ledger.
+   */
+  private walRepair: { details: string[]; unknownType: boolean } | null = null;
+  private walRepairAnnounced = false;
+  private archProgressNotices = new Set<string>();
   private proposal: InternalProposal | null = null;
   private messages: ChatMessage[] = [];
   private scanStatus: ScanStatus;
@@ -718,6 +731,9 @@ export class ProjectSession {
     state.snapshot = emptySnapshot();
     state.conflicts = [];
     state.warnings = [];
+    state.walRepair = null;
+    state.walRepairAnnounced = false;
+    state.archProgressNotices = new Set();
     state.proposal = null;
     state.messages = [];
     state.index = {};
@@ -815,6 +831,11 @@ export class ProjectSession {
   }
 
   async initialize(): Promise<void> {
+    if (this.walRepair) {
+      this.announceWalRepair();
+      this.emitState();
+      return;
+    }
     if (this.records.length === 0) {
       if (this.messages.length === 0) {
         this.addMessage(
@@ -858,7 +879,7 @@ export class ProjectSession {
           // Restart / switch-back: an incomplete design's pending queue is
           // persisted in the checkpoint — restore the retry entry instead
           // of silently dropping it (the in-memory pending set is gone).
-          const checkpoint = readArchProgress(cachePath(this.root), this.root);
+          const checkpoint = this.readCheckpoint();
           if (
             checkpoint.pending.l1Files.length > 0 ||
             checkpoint.pending.facetEntities.length > 0
@@ -986,47 +1007,81 @@ export class ProjectSession {
     }
   }
 
-  private loadWalIntoState(): void {
-    const loaded = loadWal(walPath(this.root));
+  private assertWalWritable(): void {
+    if (this.walRepair) throw new Error(this.t("error.walRepairMode"));
+  }
+
+  private announceWalRepair(): void {
+    if (!this.walRepair || this.walRepairAnnounced) return;
+    this.walRepairAnnounced = true;
+    const lines = [this.t("scan.walRepairMode", { details: this.walRepair.details.join("; ") })];
+    if (this.walRepair.unknownType) lines.push(this.t("scan.walRepairUnknownType"));
+    const text = lines.join("\n");
+    // Persisted chat survives reopen; do not stack the same banner each open.
+    if (!this.messages.some((message) => message.content === text)) {
+      this.addMessage("system", "error", text);
+    }
+  }
+
+  /** Checkpoint read that surfaces a discarded resume state instead of silence. */
+  private readCheckpoint(): ArchProgressState {
+    const read = readArchProgressWithStatus(cachePath(this.root), this.root);
+    if (read.discarded) {
+      const key = `${read.discarded.reason}:${read.discarded.detail}`;
+      if (!this.archProgressNotices.has(key)) {
+        this.archProgressNotices.add(key);
+        this.addMessage(
+          "system",
+          "error",
+          this.t("scan.archProgressDiscarded", {
+            reason: read.discarded.reason,
+            detail: read.discarded.detail,
+          }),
+        );
+      }
+    }
+    return read.state;
+  }
+
+  /** Checkpoint write that degrades to a warning instead of killing the design. */
+  private writeCheckpoint(
+    nodes: Parameters<typeof writeArchProgress>[2],
+    extra: Parameters<typeof writeArchProgress>[3],
+  ): void {
+    try {
+      writeArchProgress(cachePath(this.root), this.root, nodes, extra);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const key = `write:${message}`;
+      if (!this.archProgressNotices.has(key)) {
+        this.archProgressNotices.add(key);
+        this.addMessage("system", "error", this.t("scan.archProgressWriteFailed", { message }));
+      }
+    }
+  }
+
+  /**
+   * Apply a WAL load. Parse errors or fatal structural conflicts enter
+   * read-only repair mode (records kept for inspection, snapshot empty,
+   * original file untouched); returns false in repair mode.
+   */
+  private applyWalLoad(loaded: ReturnType<typeof loadWal>): boolean {
     if (loaded.errors.length > 0) {
+      this.records = loaded.records;
+      this.snapshot = emptySnapshot();
+      this.conflicts = [];
       this.warnings = loaded.errors.map((error) =>
         this.t("scan.walLine", { line: error.line, message: error.message }),
       );
+      this.walRepair = {
+        details: this.warnings,
+        unknownType: loaded.errors.some((error) => error.message.includes("unknown record type")),
+      };
       this.scanStatus = {
         ...this.scanStatus,
         phase: "failed",
         message: this.t("scan.walParseErrors"),
       };
-      return;
-    }
-    const folded = foldWal(loaded.records);
-    this.records = loaded.records;
-    this.snapshot = folded.snapshot;
-    this.conflicts = folded.conflicts;
-    this.warnings = folded.warnings;
-    const max = latestHlc(loaded.records);
-    if (max) this.clock.receive(max);
-    try {
-      this.index.rebuild(loaded.records);
-    } catch (error) {
-      this.warnings = [
-        ...this.warnings,
-        this.t("scan.indexRebuild", {
-          message: error instanceof Error ? error.message : String(error),
-        }),
-      ];
-    }
-  }
-
-  private refreshFromWal(announce = false): boolean {
-    const previous = this.records;
-    const previousIds = new Set(previous.map((record) => record.id));
-    const loaded = loadWal(walPath(this.root));
-    if (loaded.errors.length > 0) {
-      this.warnings = loaded.errors.map((error) =>
-        this.t("scan.walLine", { line: error.line, message: error.message }),
-      );
-      this.emitState();
       return false;
     }
     const folded = foldWal(loaded.records);
@@ -1034,6 +1089,23 @@ export class ProjectSession {
     this.snapshot = folded.snapshot;
     this.conflicts = folded.conflicts;
     this.warnings = folded.warnings;
+    const fatal = folded.conflicts.filter((conflict) => FATAL_WAL_CONFLICTS.has(conflict.code));
+    if (fatal.length > 0) {
+      this.walRepair = {
+        details: fatal.map((conflict) => `${conflict.code}: ${conflict.message}`),
+        unknownType: false,
+      };
+      this.warnings = [...this.warnings, ...this.walRepair.details];
+      this.scanStatus = {
+        ...this.scanStatus,
+        phase: "failed",
+        message: this.t("scan.walParseErrors"),
+      };
+      return false;
+    }
+    const wasRepair = this.walRepair !== null;
+    this.walRepair = null;
+    this.walRepairAnnounced = false;
     const max = latestHlc(loaded.records);
     if (max) this.clock.receive(max);
     try {
@@ -1045,6 +1117,25 @@ export class ProjectSession {
           message: error instanceof Error ? error.message : String(error),
         }),
       ];
+    }
+    if (wasRepair && !this.closed) {
+      this.addMessage("system", "text", this.t("scan.walRepairRecovered"));
+    }
+    return true;
+  }
+
+  private loadWalIntoState(): void {
+    this.applyWalLoad(loadWal(walPath(this.root)));
+  }
+
+  private refreshFromWal(announce = false): boolean {
+    const previous = this.records;
+    const previousIds = new Set(previous.map((record) => record.id));
+    const loaded = loadWal(walPath(this.root));
+    if (!this.applyWalLoad(loaded)) {
+      this.announceWalRepair();
+      this.emitState();
+      return false;
     }
     if (
       this.proposal?.status === "in_review" &&
@@ -2181,6 +2272,7 @@ export class ProjectSession {
     // that swallowed the attachments with no error.
     const request = trimmed || (images.length ? this.t("chat.imageOnlyTurn") : "");
     if (!request) return this.getState();
+    this.assertWalWritable();
     if (!this.scanStatus.firstScanComplete) {
       throw new Error(this.t("error.firstScanRequired"));
     }
@@ -2735,6 +2827,7 @@ export class ProjectSession {
   }
 
   async scan(options: { amendmentOf?: string; within?: OperationHandle } = {}): Promise<AppState> {
+    this.assertWalWritable();
     // A stale proposal blocks rescanning too: scan must not silently
     // overwrite it. Re-plan or reject it first.
     this.assertNoPendingProposal("error.rescanBlocked");
@@ -3202,7 +3295,7 @@ export class ProjectSession {
     // restarting from L0 every time. Source: semantic nodes already in the
     // committed WAL snapshot, PLUS a checkpoint from a scan that crashed before
     // its single version commit (L0/partial L1 designed but not yet committed).
-    const checkpoint = readArchProgress(cachePath(this.root), this.root);
+    const checkpoint = this.readCheckpoint();
     const seenIds = new Set<string>();
     const existingNodes: ArchNodeDraft[] = [];
     for (const node of [...Object.values(this.snapshot.nodes), ...checkpoint.nodes]) {
@@ -3261,7 +3354,7 @@ export class ProjectSession {
     // only the attempted record (answered batches must not be re-offered on
     // the next rescan); incomplete keeps the designed nodes too, so a
     // restart resumes instead of restarting.
-    writeArchProgress(cachePath(this.root), this.root, result.complete ? [] : result.designed, {
+    this.writeCheckpoint(result.complete ? [] : result.designed, {
       pending: result.pending ?? { l1Files: [], facetEntities: [] },
       attempted: result.attempted ?? checkpoint.attempted,
     });
@@ -3301,7 +3394,7 @@ export class ProjectSession {
     // Final WAL version is committed by the caller; the checkpoint keeps
     // only the attempted record then. Mid-design it keeps designed nodes +
     // pending + attempted so any interruption resumes from this batch.
-    writeArchProgress(cachePath(this.root), this.root, progress.complete ? [] : progress.designed, {
+    this.writeCheckpoint(progress.complete ? [] : progress.designed, {
       pending: progress.pending ?? { l1Files: [], facetEntities: [] },
       attempted: progress.attempted ?? { l1Files: {}, facetEntities: {} },
     });
@@ -3319,6 +3412,7 @@ export class ProjectSession {
    * presented as a finished scan — and retry resumes the pending queue.
    */
   async acceptPartialScan(): Promise<AppState> {
+    this.assertWalWritable();
     this.assertOperationIdle("scan");
     const scan = this.scanResult;
     if (!scan || this.scanStatus.firstScanComplete || !this.pendingSemanticUnrefined) {
@@ -3374,11 +3468,12 @@ export class ProjectSession {
   }
 
   async retrySemantic(): Promise<AppState> {
+    this.assertWalWritable();
     // After a restart the in-memory pending set is gone, but an incomplete
     // first scan still needs its retry entry: delegate to a full scan,
     // which resumes from the checkpoint instead of no-oping.
     if (!this.pendingSemanticUnrefined && !this.operations.busy) {
-      const checkpoint = readArchProgress(cachePath(this.root), this.root);
+      const checkpoint = this.readCheckpoint();
       if (checkpoint.pending.l1Files.length > 0 || checkpoint.pending.facetEntities.length > 0) {
         // Pending survived in the checkpoint (restart / switch-back /
         // accepted partial): revive the entry and resume only that work.
@@ -3686,6 +3781,7 @@ export class ProjectSession {
    * one branch's target never silently reverts the other branch's changes.
    */
   async mergeIntent(): Promise<AppState> {
+    this.assertWalWritable();
     this.assertOperationIdle("merge");
     this.assertNoPendingProposal("error.mergeWhileReviewing");
     const conflicts = this.openConflicts();
@@ -3817,6 +3913,7 @@ export class ProjectSession {
     const records: WalRecord[] = [intentRecord, ...opRecords, ...touchRecords, decisionRecord];
     // One fsync for the whole bundle instead of one per op. A 2,000-node import
     // otherwise blocks the main process for tens of seconds.
+    this.assertWalWritable();
     appendRecords(walPath(this.root), records);
     for (const record of records) this.localWrites.add(record.id);
     proposal.opRecordIds = opRecords.map((record) => record.id);
@@ -3824,6 +3921,7 @@ export class ProjectSession {
   }
 
   async approveProposal(id: string, note = ""): Promise<AppState> {
+    this.assertWalWritable();
     // Approving starts an implementation; it must never abort or overwrite
     // an operation that is already running (the old code aborted whatever
     // the single controller slot pointed at).
@@ -3931,6 +4029,7 @@ export class ProjectSession {
   }
 
   async rejectProposal(id: string, note = ""): Promise<AppState> {
+    this.assertWalWritable();
     this.assertOperationIdle("reject");
     const proposal = this.proposal;
     if (!proposal || proposal.id !== id) throw new Error(this.t("error.noMatchingProposal"));
@@ -5169,6 +5268,7 @@ Rules:
         this.recordBase(proposal.id, walHeads(this.records)),
         implementation,
       );
+      this.assertWalWritable();
       appendRecord(walPath(this.root), record);
       walRecorded = true;
       // The attempt has landed and is recorded in the WAL: count it by its
@@ -5407,6 +5507,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
    * is a silent no-op: the UI may still have recalled the message itself.
    */
   async undoLastImplementation(versionId?: string): Promise<AppState> {
+    this.assertWalWritable();
     const operation = this.acquireOperation("undo");
     try {
       const targetVersion = versionId ?? this.lastCheckpointVersionId;
@@ -5633,6 +5734,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
         detail,
         createdAt: nowIso(),
       });
+      this.assertWalWritable();
       appendRecord(walPath(this.root), record);
       this.localWrites.add(record.id);
       this.refreshFromWal();
@@ -5702,6 +5804,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
    * already-enabled one.
    */
   async proposeConstraint(correctionText: string, source = "manual"): Promise<AppState> {
+    this.assertWalWritable();
     const text = correctionText.trim();
     if (!text) throw new Error(this.t("error.constraintTextRequired"));
     const provider = this.deps.settings.providerConfig();
@@ -5799,6 +5902,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
   }
 
   async approveConstraintProposal(id: string): Promise<AppState> {
+    this.assertWalWritable();
     // A proposal may carry a file draft (invariant property template). It
     // lands only now, on approval — and never overwrites a differing
     // existing file: that refusal keeps the proposal pending so the user
@@ -5849,6 +5953,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
   }
 
   async rejectConstraintProposal(id: string): Promise<AppState> {
+    this.assertWalWritable();
     let rejected: ConstraintRule | null = null;
     mutateConstraints(this.root, (file) => {
       const index = file.proposals.findIndex((proposal) => proposal.id === id);
@@ -5863,6 +5968,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
   }
 
   async toggleConstraint(id: string, enabled: boolean, reason?: string): Promise<AppState> {
+    this.assertWalWritable();
     let toggled: ConstraintRule | null = null;
     mutateConstraints(this.root, (file) => {
       const rule = file.rules.find((candidate) => candidate.id === id);
@@ -5888,6 +5994,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
   }
 
   async deleteConstraint(id: string): Promise<AppState> {
+    this.assertWalWritable();
     let deleted: ConstraintRule | null = null;
     mutateConstraints(this.root, (file) => {
       const index = file.rules.findIndex((candidate) => candidate.id === id);
@@ -5937,6 +6044,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
 
   /** Manually add a standing rule from the settings library; enabled now, audited. */
   async addConstraintRule(draft: ConstraintRuleDraft): Promise<AppState> {
+    this.assertWalWritable();
     const rule = {
       ...this.ruleFromDraft(draft, true),
       approvedBy: this.deps.settings.get().identity.name,
@@ -5955,6 +6063,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
 
   /** Edit a pending proposal's rule before approval (改后再批); stays pending. */
   async updateConstraintProposal(id: string, draft: ConstraintRuleDraft): Promise<AppState> {
+    this.assertWalWritable();
     let edited: ConstraintRule | null = null;
     mutateConstraints(this.root, (file) => {
       const proposal = file.proposals.find((candidate) => candidate.id === id);
@@ -6165,6 +6274,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       conflicts: this.openConflicts(),
       warnings: this.warnings,
       lastRecordId: this.snapshot.lastRecordId,
+      ...(this.walRepair ? { repairMode: true } : {}),
     };
     return {
       project,

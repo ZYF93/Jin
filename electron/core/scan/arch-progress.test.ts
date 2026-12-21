@@ -2,7 +2,12 @@ import { describe, expect, it } from "vite-plus/test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { clearArchProgress, readArchProgress, writeArchProgress } from "./arch-progress";
+import {
+  clearArchProgress,
+  readArchProgress,
+  readArchProgressWithStatus,
+  writeArchProgress,
+} from "./arch-progress";
 import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join as joinPath } from "node:path";
 
@@ -83,6 +88,21 @@ describe("arch progress checkpoint", () => {
     expect(readArchProgress(d, "/proj").nodes).toEqual([]);
     writeFileSync(joinPath(d, "arch-progress.json"), "{not json", "utf8");
     expect(readArchProgress(d, "/proj").nodes).toEqual([]);
+    rmSync(d, { recursive: true, force: true });
+  });
+});
+
+describe("arch progress discard reporting", () => {
+  it("reports corrupt, root-mismatch, and invalid-shape discards", () => {
+    const d = dir();
+    writeFileSync(joinPath(d, "arch-progress.json"), "{broken", "utf8");
+    expect(readArchProgressWithStatus(d, "/proj").discarded?.reason).toBe("corrupt");
+    writeArchProgress(d, "/proj", [l0Node]);
+    const mismatch = readArchProgressWithStatus(d, "/other");
+    expect(mismatch.discarded?.reason).toBe("root-mismatch");
+    expect(mismatch.state.nodes).toEqual([]);
+    writeFileSync(joinPath(d, "arch-progress.json"), JSON.stringify({ root: "/proj" }), "utf8");
+    expect(readArchProgressWithStatus(d, "/proj").discarded?.reason).toBe("invalid-shape");
     rmSync(d, { recursive: true, force: true });
   });
 });

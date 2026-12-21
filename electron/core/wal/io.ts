@@ -65,9 +65,16 @@ export function appendRecords(path: string, records: readonly WalRecord[]): void
     }
   }
   mkdirSync(dirname(path), { recursive: true });
+  // A WAL without a trailing newline (hand edit, truncated copy) must not
+  // glue the next record onto the last line and corrupt both.
+  let prefix = "";
+  if (existsSync(path)) {
+    const existing = readFileSync(path, "utf8");
+    if (existing.length > 0 && !existing.endsWith("\n")) prefix = "\n";
+  }
   const fd = openSync(path, "a", 0o644);
   try {
-    writeSync(fd, serializeWal(records));
+    writeSync(fd, prefix + serializeWal(records));
     fsyncSync(fd);
   } finally {
     closeSync(fd);

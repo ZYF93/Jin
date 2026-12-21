@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
@@ -668,6 +668,27 @@ describe("WAL IO", () => {
       const invalid = { ...op, hash: "sha256:not-the-record-hash" };
       expect(() => appendRecords(badPath, [intentRec, invalid])).toThrow(/invalid WAL record/);
       expect(existsSync(badPath)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("appending to a WAL without trailing newline does not glue records", () => {
+    const dir = mkdtempSync(join(tmpdir(), "jin-wal-nonl-"));
+    const path = join(dir, ".jin", "wal.jsonl");
+    try {
+      const versionId = nextId();
+      const intentRec = intentRecord(makeIntent(versionId, "NoNL"));
+      const op = opRecord(versionId, { op: "node.add", node: makeNode(nextId(), "NoNLNode") }, [
+        intentRec.id,
+      ]);
+      appendRecord(path, intentRec);
+      // Simulate a hand edit / truncated copy stripping the trailing newline.
+      writeFileSync(path, readFileSync(path, "utf8").replace(/\n$/, ""), "utf8");
+      appendRecord(path, op);
+      const loaded = loadWal(path);
+      expect(loaded.errors).toEqual([]);
+      expect(loaded.records).toHaveLength(2);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -538,6 +538,8 @@ export interface WalInfo {
   conflicts: WalConflict[];
   warnings: string[];
   lastRecordId: string | null;
+  /** WAL damaged/fatal: read-only repair mode, no scan/chat/merge/append. */
+  repairMode?: boolean;
 }
 
 /** Intent creation → first approval decision. Rejected turns are excluded. */

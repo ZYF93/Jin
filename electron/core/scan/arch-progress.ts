@@ -108,27 +108,60 @@ export function writeArchProgress(
   renameSync(tmp, target);
 }
 
-/** Read a prior checkpoint for this root, or an empty state when there is none. */
-export function readArchProgress(cacheDir: string, root: string): ArchProgressState {
+export interface ArchProgressRead {
+  state: ArchProgressState;
+  /** Set when a checkpoint existed but was discarded; callers must surface it. */
+  discarded?: { reason: "corrupt" | "root-mismatch" | "invalid-shape"; detail: string };
+}
+
+/** Read a prior checkpoint, reporting when an existing one was discarded. */
+export function readArchProgressWithStatus(cacheDir: string, root: string): ArchProgressRead {
   const path = progressPath(cacheDir);
-  if (!existsSync(path)) return structuredClone(EMPTY_STATE);
+  if (!existsSync(path)) return { state: structuredClone(EMPTY_STATE) };
   try {
     const raw = JSON.parse(readFileSync(path, "utf8")) as ArchProgressFile;
-    if (raw.root !== root || !Array.isArray(raw.nodes)) return structuredClone(EMPTY_STATE);
+    if (!raw || typeof raw !== "object" || !Array.isArray(raw.nodes)) {
+      return {
+        state: structuredClone(EMPTY_STATE),
+        discarded: { reason: "invalid-shape", detail: "checkpoint has no nodes array" },
+      };
+    }
+    if (raw.root !== root) {
+      return {
+        state: structuredClone(EMPTY_STATE),
+        discarded: {
+          reason: "root-mismatch",
+          detail: `checkpoint belongs to ${String(raw.root)}, not ${root} (project moved/copied or opened via another path)`,
+        },
+      };
+    }
     return {
-      nodes: raw.nodes,
-      pending: {
-        l1Files: stringList(raw.pending?.l1Files),
-        facetEntities: stringList(raw.pending?.facetEntities),
-      },
-      attempted: {
-        l1Files: stringRecord(raw.attempted?.l1Files),
-        facetEntities: stringRecord(raw.attempted?.facetEntities),
+      state: {
+        nodes: raw.nodes,
+        pending: {
+          l1Files: stringList(raw.pending?.l1Files),
+          facetEntities: stringList(raw.pending?.facetEntities),
+        },
+        attempted: {
+          l1Files: stringRecord(raw.attempted?.l1Files),
+          facetEntities: stringRecord(raw.attempted?.facetEntities),
+        },
       },
     };
-  } catch {
-    return structuredClone(EMPTY_STATE);
+  } catch (error) {
+    return {
+      state: structuredClone(EMPTY_STATE),
+      discarded: {
+        reason: "corrupt",
+        detail: error instanceof Error ? error.message : String(error),
+      },
+    };
   }
+}
+
+/** Read a prior checkpoint for this root, or an empty state when there is none. */
+export function readArchProgress(cacheDir: string, root: string): ArchProgressState {
+  return readArchProgressWithStatus(cacheDir, root).state;
 }
 
 /** Clear the checkpoint. */
