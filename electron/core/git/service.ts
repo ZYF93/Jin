@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { isValidBranchName } from "../../../shared/git";
 import type {
   GitActionResult,
@@ -8,6 +10,7 @@ import type {
   GitCommit,
   GitCommitDetail,
   GitDirtyCheckoutAction,
+  GitErrorKind,
   GitStatus,
 } from "../../../shared/ipc";
 
@@ -23,7 +26,38 @@ interface RunResult {
   stdout: string;
   stderr: string;
   code: number;
+  /** Spawn errno (ENOENT when git is not installed), when the process never ran. */
+  spawnCode: string | null;
 }
+
+/**
+ * Classify a failed `git rev-parse` (P2 audit): a corrupt `.git`, dubious
+ * ownership, and a missing git binary must not all read as "not a Git
+ * repository" — each has a different remedy, and only not-repo may be
+ * offered `git init`.
+ */
+export function classifyGitFailure(
+  stderr: string,
+  spawnCode: string | null,
+  hasGitDir: boolean,
+): GitErrorKind {
+  if (spawnCode === "ENOENT") return "git-missing";
+  if (/dubious ownership/i.test(stderr)) return "ownership";
+  if (/not a git repository/i.test(stderr)) return hasGitDir ? "corrupt" : "not-repo";
+  return hasGitDir ? "corrupt" : "error";
+}
+
+const GIT_FAILURE_MESSAGES: Record<GitErrorKind, string> = {
+  "not-repo": "This folder is not a Git repository.",
+  "git-missing": "Git is not installed or not on PATH. Install Git, then refresh.",
+  ownership:
+    "Git refuses this repository because its owner differs (dubious ownership). " +
+    "Fix the folder ownership or add it to git's safe.directory, then refresh. Jin will not change that for you.",
+  corrupt:
+    "A .git directory exists but Git cannot read it (corrupt or incomplete repository). " +
+    "Repair or restore .git from a backup; Jin will not reinitialize over it.",
+  error: "Git failed to read this folder.",
+};
 
 export class GitError extends Error {
   constructor(message: string) {
@@ -54,10 +88,12 @@ function run(
         },
       },
       (error, stdout, stderr) => {
-        const result = {
+        const rawCode = error ? (error as { code?: number | string }).code : undefined;
+        const result: RunResult = {
           stdout: String(stdout ?? ""),
           stderr: String(stderr ?? ""),
-          code: error ? Number((error as { code?: number }).code ?? 1) : 0,
+          code: error ? (typeof rawCode === "number" ? rawCode : 1) : 0,
+          spawnCode: typeof rawCode === "string" ? rawCode : null,
         };
         if (error && !options.allowFailure) {
           const detail = result.stderr.trim() || result.stdout.trim() || error.message;
@@ -135,7 +171,7 @@ function parseBranchLine(line: string | undefined): {
 function parsePorcelain(
   output: string,
   branch: ReturnType<typeof parseBranchLine>,
-): Omit<GitStatus, "root" | "remotes" | "message" | "isRepo"> {
+): Omit<GitStatus, "root" | "remotes" | "message" | "isRepo" | "errorKind"> {
   const staged: GitChange[] = [];
   const unstaged: GitChange[] = [];
   const untracked: GitChange[] = [];
@@ -193,8 +229,14 @@ export async function gitStatus(projectRoot: string): Promise<GitStatus> {
     allowFailure: true,
   });
   if (top.code !== 0 || !top.stdout.trim()) {
+    const errorKind = classifyGitFailure(
+      top.stderr,
+      top.spawnCode,
+      existsSync(join(projectRoot, ".git")),
+    );
     return {
       isRepo: false,
+      errorKind,
       root: projectRoot,
       branch: null,
       detached: false,
@@ -207,7 +249,7 @@ export async function gitStatus(projectRoot: string): Promise<GitStatus> {
       untracked: [],
       conflicted: [],
       remotes: [],
-      message: top.stderr.trim() || "This folder is not a Git repository.",
+      message: `${GIT_FAILURE_MESSAGES[errorKind]}${top.stderr.trim() ? ` (${top.stderr.trim()})` : ""}`,
     };
   }
   const root = top.stdout.trim();
@@ -224,6 +266,7 @@ export async function gitStatus(projectRoot: string): Promise<GitStatus> {
   const remotes = await run(root, ["remote"], { allowFailure: true });
   return {
     isRepo: true,
+    errorKind: null,
     root,
     ...parsePorcelain(status.stdout, branch),
     remotes: remotes.stdout
@@ -232,6 +275,24 @@ export async function gitStatus(projectRoot: string): Promise<GitStatus> {
       .filter(Boolean),
     message: null,
   };
+}
+
+/**
+ * In-app `git init` for a plain folder (P2: the not-repo hint said
+ * "initialize a repository" but no such action existed). Refuses for every
+ * other failure kind — initializing over a corrupt repo or past an
+ * ownership refusal would destroy the evidence the user needs.
+ */
+export async function gitInit(projectRoot: string): Promise<GitActionResult> {
+  const before = await gitStatus(projectRoot);
+  if (before.isRepo) return { status: before, message: "Already a Git repository." };
+  if (before.errorKind !== "not-repo") {
+    throw new GitError(
+      `Refusing to run git init: ${before.message ?? before.errorKind ?? "unknown Git failure"}`,
+    );
+  }
+  await run(projectRoot, ["init"]);
+  return { status: await gitStatus(projectRoot), message: "Initialized Git repository." };
 }
 
 async function hasHead(root: string): Promise<boolean> {

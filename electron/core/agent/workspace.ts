@@ -6,6 +6,7 @@ import {
   openSync,
   readFileSync,
   statSync,
+  utimesSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -106,23 +107,62 @@ function wait(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function removeStaleLock(lockPath: string): void {
+const LOCK_STALE_MS = 120_000;
+const LOCK_CORRUPT_STALE_MS = 30_000;
+
+interface LockOwner {
+  pid: number | null;
+  corrupt: boolean;
+  ageMs: number;
+}
+
+function readLockOwner(lockPath: string): LockOwner | null {
   try {
-    const raw = readFileSync(lockPath, "utf8");
-    const owner = JSON.parse(raw) as { pid?: unknown };
-    if (typeof owner.pid === "number" && Number.isInteger(owner.pid)) {
-      try {
-        process.kill(owner.pid, 0);
-        return;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") return;
-      }
-    } else if (Date.now() - statSync(lockPath).mtimeMs < 120_000) {
-      return;
+    const ageMs = Date.now() - statSync(lockPath).mtimeMs;
+    try {
+      const owner = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
+      return {
+        pid: typeof owner.pid === "number" && Number.isInteger(owner.pid) ? owner.pid : null,
+        corrupt: false,
+        ageMs,
+      };
+    } catch {
+      return { pid: null, corrupt: true, ageMs };
     }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Stale-lock clearing (P2 audit). The holder heartbeats the lock mtime, so
+ * age is the liveness signal: a lock untouched for LOCK_STALE_MS is stale
+ * even when its pid is alive (pid reuse after a crash used to block the
+ * full deadline, then error without naming path or pid). A corrupt lock
+ * (crash mid-write) clears after a shorter grace period. A fresh lock with
+ * a live pid is never touched.
+ */
+function removeStaleLock(lockPath: string): void {
+  const owner = readLockOwner(lockPath);
+  if (!owner) return;
+  const stale = owner.corrupt
+    ? owner.ageMs >= LOCK_CORRUPT_STALE_MS
+    : owner.ageMs >= LOCK_STALE_MS || (owner.pid !== null && !pidAlive(owner.pid));
+  if (!stale) return;
+  try {
     unlinkSync(lockPath);
   } catch {
-    // Another process may have removed the stale lock while it was inspected.
+    // Another process may have removed it while it was inspected.
+  }
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // ESRCH = gone; EPERM = alive but not ours.
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
   }
 }
 
@@ -145,12 +185,13 @@ export async function withProjectWriteLock<T>(
   projectRoot: string,
   signal: AbortSignal,
   operation: () => T | Promise<T>,
+  options: { timeoutMs?: number } = {},
 ): Promise<T> {
   const cache = join(projectRoot, ".jin", "cache");
   mkdirSync(cache, { recursive: true });
   const lockPath = join(cache, "implementation-write.lock");
   const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
-  const deadline = Date.now() + 120_000;
+  const deadline = Date.now() + (options.timeoutMs ?? LOCK_STALE_MS);
   let descriptor: number | null = null;
   while (descriptor === null) {
     if (signal.aborted) throw new Error("Implementation cancelled");
@@ -168,16 +209,38 @@ export async function withProjectWriteLock<T>(
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       removeStaleLock(lockPath);
       if (Date.now() >= deadline) {
-        throw new Error("Timed out waiting for another implementation to finish integrating.");
+        const owner = readLockOwner(lockPath);
+        throw new Error(
+          `Timed out waiting for another implementation to finish integrating. ` +
+            `Write lock: ${lockPath}` +
+            (owner?.pid
+              ? `, held by pid ${owner.pid}`
+              : owner?.corrupt
+                ? ", lock file is corrupt"
+                : "") +
+            (owner ? `, untouched for ${Math.round(owner.ageMs / 1000)}s` : "") +
+            `. If no other Jin process is integrating this project, delete that lock file and retry.`,
+        );
       }
       await wait(100, signal);
     }
   }
   closeSync(descriptor);
+  // Heartbeat: a long integration must not look stale (and be stolen).
+  const heartbeat = setInterval(() => {
+    try {
+      const now = new Date();
+      utimesSync(lockPath, now, now);
+    } catch {
+      // Lock removed externally; cleanup below handles the rest.
+    }
+  }, 30_000);
+  heartbeat.unref?.();
   try {
     if (signal.aborted) throw new Error("Implementation cancelled");
     return await operation();
   } finally {
+    clearInterval(heartbeat);
     try {
       const lock = JSON.parse(readFileSync(lockPath, "utf8")) as { token?: string };
       if (lock.token === token) unlinkSync(lockPath);

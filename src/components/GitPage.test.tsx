@@ -98,6 +98,7 @@ function commit(partial: Partial<GitCommit> & { subject: string }): GitCommit {
 function statusWith(partial: Partial<GitStatus>): GitStatus {
   return {
     isRepo: true,
+    errorKind: null,
     root: "/repo",
     branch: "main",
     detached: false,

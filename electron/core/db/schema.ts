@@ -202,9 +202,22 @@ export function initializeSchema(db: DatabaseSync): void {
     }
   }
 
-  db.prepare("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)").run(
-    String(INDEX_SCHEMA_VERSION),
-  );
+  // Read the stamp, don't just write it (P2): a newer index was written by
+  // a newer Jin — it is a disposable cache, so fail initialization here and
+  // let recovery quarantine + rebuild it from the WAL with a warning,
+  // instead of silently misreading it. Older stamps upgrade in place.
+  const row = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as unknown as
+    | { value: string }
+    | undefined;
+  const found = row ? Number(row.value) : null;
+  if (found !== null && Number.isFinite(found) && found > INDEX_SCHEMA_VERSION) {
+    throw new Error(
+      `index.db schema version ${found} is newer than this Jin supports (${INDEX_SCHEMA_VERSION}); rebuilding the disposable index from the WAL.`,
+    );
+  }
+  db.prepare(
+    "INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+  ).run(String(INDEX_SCHEMA_VERSION));
 }
 
 function intentTextByNode(snapshot: ArchSnapshot): Map<string, string[]> {

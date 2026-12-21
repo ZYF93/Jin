@@ -5,6 +5,7 @@ import {
   FolderPlus,
   Network,
   Settings,
+  X,
   ShieldCheck,
   TreeDeciduous,
 } from "lucide-react";
@@ -44,6 +45,7 @@ export function WelcomeScreen() {
   const openProject = useJin((state) => state.openProject);
   const createProject = useJin((state) => state.createProject);
   const openSettings = useJin((state) => state.openSettings);
+  const removeRecentProject = useJin((state) => state.removeRecentProject);
 
   const recents = app?.recentProjects ?? [];
   const provider = app?.settings.provider;
@@ -211,35 +213,45 @@ export function WelcomeScreen() {
               ) : (
                 <div className="flex flex-col divide-y divide-[var(--border)] overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--panel-strong)]">
                   {recents.slice(0, 6).map((project, index) => (
-                    <button
-                      key={project.path}
-                      className={`hover-row flex w-full items-center justify-between px-3.5 py-2.5 text-left ${
-                        index < Math.min(recents.length, 6) - 1 ? "" : ""
-                      }`}
-                      disabled={Boolean(busy)}
-                      onClick={() => void openProject(project.path)}
-                      title={project.path}
-                    >
-                      <div className="flex min-w-0 items-center gap-3">
-                        <Folder
-                          size={14}
-                          className={`shrink-0 ${
-                            index === 0 ? "text-[var(--accent)]" : "text-[var(--muted)]"
-                          }`}
-                        />
-                        <div className="min-w-0">
-                          <div className="truncate text-[13px] font-medium text-[var(--text)]">
-                            {project.name}
-                          </div>
-                          <div className="font-mono-ui truncate text-[11px] text-[var(--faint)]">
-                            {project.path}
+                    <div key={project.path} className="group relative">
+                      <button
+                        className={`hover-row flex w-full items-center justify-between px-3.5 py-2.5 text-left ${
+                          index < Math.min(recents.length, 6) - 1 ? "" : ""
+                        }`}
+                        disabled={Boolean(busy)}
+                        onClick={() => void openProject(project.path)}
+                        title={project.path}
+                      >
+                        <div className="flex min-w-0 items-center gap-3">
+                          <Folder
+                            size={14}
+                            className={`shrink-0 ${
+                              index === 0 ? "text-[var(--accent)]" : "text-[var(--muted)]"
+                            }`}
+                          />
+                          <div className="min-w-0">
+                            <div className="truncate text-[13px] font-medium text-[var(--text)]">
+                              {project.name}
+                            </div>
+                            <div className="font-mono-ui truncate text-[11px] text-[var(--faint)]">
+                              {project.path}
+                            </div>
                           </div>
                         </div>
-                      </div>
-                      <span className="shrink-0 font-mono-ui text-[11px] text-[var(--faint)]">
-                        {formatRelative(project.lastOpenedAt)}
-                      </span>
-                    </button>
+                        <span className="shrink-0 pr-6 font-mono-ui text-[11px] text-[var(--faint)]">
+                          {formatRelative(project.lastOpenedAt)}
+                        </span>
+                      </button>
+                      <button
+                        className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-[var(--faint)] opacity-0 transition-opacity group-hover:opacity-100 hover:text-[var(--danger)] focus:opacity-100"
+                        title={t("welcome.removeRecent")}
+                        aria-label={`${t("welcome.removeRecent")}: ${project.name}`}
+                        disabled={Boolean(busy)}
+                        onClick={() => void removeRecentProject(project.path)}
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
                   ))}
                 </div>
               )}

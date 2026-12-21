@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
@@ -9,6 +18,7 @@ import {
   jinDir,
   locateProject,
   readConfig,
+  resetCorruptConfig,
   walPath,
 } from "./config";
 import { preflightProjectPaths } from "./preflight";
@@ -123,6 +133,63 @@ describe("project init", () => {
       expect(() => readConfig(root)).toThrow(/not valid YAML/);
       expect(() => ensureConfig(root)).toThrow(/not valid YAML/);
       expect(readFileSync(configPath(root), "utf8")).toBe(corrupt);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("locateProject boundaries (P2)", () => {
+  it("does not cross a nested git repo into the parent Jin project", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-project-"));
+    try {
+      initProject(root);
+      const nested = join(root, "vendor", "inner");
+      mkdirSync(join(nested, ".git"), { recursive: true });
+      mkdirSync(join(nested, "src"), { recursive: true });
+      expect(locateProject(join(nested, "src"))).toEqual({
+        root: realpathSync(nested),
+        initialized: false,
+      });
+      // Plain subdir of the Jin project still resolves to the project.
+      mkdirSync(join(root, "src"), { recursive: true });
+      expect(locateProject(join(root, "src"))).toEqual({
+        root: realpathSync(root),
+        initialized: true,
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("canonicalizes symlink aliases to one project root", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-project-"));
+    const link = `${root}-link`;
+    try {
+      initProject(root);
+      mkdirSync(join(root, "src"), { recursive: true });
+      symlinkSync(root, link, "dir");
+      expect(locateProject(join(link, "src"))).toEqual({
+        root: realpathSync(root),
+        initialized: true,
+      });
+    } finally {
+      rmSync(link, { force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("resetCorruptConfig backs up the original and writes defaults", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-project-"));
+    try {
+      mkdirSync(join(root, ".jin"), { recursive: true });
+      const corrupt = "project: [unclosed\n";
+      writeFileSync(configPath(root), corrupt, "utf8");
+      const result = resetCorruptConfig(root);
+      expect(readFileSync(join(root, ".jin", result.backup), "utf8")).toBe(corrupt);
+      expect(readConfig(root).project.name).toBeTruthy();
+      // A valid config must not be reset through this path.
+      expect(() => resetCorruptConfig(root)).toThrow(/not corrupt/i);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

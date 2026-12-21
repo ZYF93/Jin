@@ -333,8 +333,12 @@ export interface GitChange {
   staged: boolean;
 }
 
+export type GitErrorKind = "not-repo" | "git-missing" | "ownership" | "corrupt" | "error";
+
 export interface GitStatus {
   isRepo: boolean;
+  /** Why isRepo is false; null when it is a repo. Never collapse these. */
+  errorKind: GitErrorKind | null;
   /** Repository top level; the project may be a subdirectory. */
   root: string;
   branch: string | null;
@@ -974,6 +978,8 @@ export const IPC_CHANNELS = {
   undoImplementation: "jin:undo-implementation",
   deleteChatMessage: "jin:delete-chat-message",
   gitStatus: "jin:git-status",
+  gitInit: "jin:git-init",
+  removeRecentProject: "jin:remove-recent-project",
   gitBranches: "jin:git-branches",
   gitCheckout: "jin:git-checkout",
   gitLog: "jin:git-log",
@@ -1133,6 +1139,8 @@ export interface JinBridge {
    */
   deleteChatMessage(id: string): Promise<AppState>;
   gitStatus(): Promise<GitStatus>;
+  gitInit(): Promise<GitActionResult>;
+  removeRecentProject(path: string): Promise<AppState>;
   gitBranches(): Promise<GitBranchList>;
   /** Switch branches; remote names create a local tracking branch on first use. */
   gitCheckout(

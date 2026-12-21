@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { backupCorruptFile } from "../corrupt-backup";
 import { basename, dirname, join, resolve } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { preflightProjectPaths } from "./preflight";
@@ -222,6 +223,38 @@ function normalizeConfigWithWarnings(value: unknown, root: string): ConfigLoad {
   };
 }
 
+/** Corrupt config.yaml: main catches this to offer open-file / backup+reset. */
+export class ConfigCorruptError extends Error {
+  readonly configFile: string;
+  constructor(path: string, detail: string) {
+    super(
+      `Jin config at ${path} is not valid YAML (${detail}). Fix the file, or back it up and reset to defaults. Jin will not overwrite it silently.`,
+    );
+    this.name = "ConfigCorruptError";
+    this.configFile = path;
+  }
+}
+
+/**
+ * Explicit user-chosen reset of a corrupt config (P2: the error named the
+ * remedy but the app offered no button). Original bytes are preserved in a
+ * `.corrupt-<ts>.bak` sibling first; a valid config is refused so this path
+ * can never wipe good settings.
+ */
+export function resetCorruptConfig(root: string): { backup: string; config: JinConfig } {
+  const path = configPath(root);
+  const text = readFileSync(path, "utf8");
+  try {
+    parseYaml(text);
+  } catch {
+    const backup = backupCorruptFile(path, text);
+    const config = defaultConfig(root);
+    writeConfig(root, config);
+    return { backup, config };
+  }
+  throw new Error(`Jin config at ${path} is not corrupt; refusing to reset it.`);
+}
+
 export function readConfigWithWarnings(root: string): ConfigLoad {
   const path = configPath(root);
   if (!existsSync(path)) {
@@ -235,9 +268,7 @@ export function readConfigWithWarnings(root: string): ConfigLoad {
     parsed = parseYaml(text);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(
-      `Jin config at ${path} is not valid YAML (${detail}). Fix the file, or delete it and reopen the project in Jin to regenerate defaults. Jin will not overwrite it.`,
-    );
+    throw new ConfigCorruptError(path, detail);
   }
   return normalizeConfigWithWarnings(parsed, root);
 }
@@ -279,19 +310,30 @@ export function writeConfig(root: string, config: JinConfig): void {
  * A `.jin/` without `config.yaml` (partial init, deleted config) is still the
  * project root but not initialized: opening it re-runs init to self-heal
  * instead of failing in the session constructor.
+ *
+ * Boundaries (P2 audit): the walk must not cross a nested git repository
+ * into a parent Jin project — opening `parent/vendor/inner/src` where inner
+ * is its own repo used to silently open the parent (scan/WAL/cache all the
+ * parent's). The first `.git` met is the boundary: only a `.jin` at that
+ * same level counts. Symlink aliases are canonicalized so one project is
+ * not two "different" projects.
  */
 export function locateProject(start: string): ProjectLocation | null {
   let current = resolve(start);
-  let gitRoot: string | null = null;
+  try {
+    current = realpathSync(current);
+  } catch {
+    // Non-existent start: keep the resolved path; callers check existence.
+  }
   for (;;) {
     if (existsSync(jinDir(current))) {
       return { root: current, initialized: existsSync(configPath(current)) };
     }
-    if (!gitRoot && existsSync(join(current, ".git"))) gitRoot = current;
-    const parent = dirname(current);
-    if (parent === current) {
-      return gitRoot ? { root: gitRoot, initialized: false } : null;
+    if (existsSync(join(current, ".git"))) {
+      return { root: current, initialized: false };
     }
+    const parent = dirname(current);
+    if (parent === current) return null;
     current = parent;
   }
 }

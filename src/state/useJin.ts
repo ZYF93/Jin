@@ -244,6 +244,8 @@ interface JinStore {
   pushGit: () => Promise<boolean>;
   pullGit: () => Promise<boolean>;
   fetchGit: () => Promise<boolean>;
+  initGit: () => Promise<boolean>;
+  removeRecentProject: (path: string) => Promise<void>;
   setIntentsCollapsed: (collapsed: boolean) => void;
   toggleIntents: () => void;
   setExpandedL0: (id: string, expanded: boolean) => void;
@@ -1255,6 +1257,21 @@ export const useJin = create<JinStore>((set, get) => {
       // Fetch can create/update remote branches; refresh the branch list.
       if (ok) await get().loadGitBranches();
       return ok;
+    },
+
+    initGit: async () => {
+      const ok = await runGit(t("git.init"), () => window.jin.gitInit());
+      if (ok) await get().loadGitBranches();
+      return ok;
+    },
+
+    removeRecentProject: async (path) => {
+      try {
+        const app = await window.jin.removeRecentProject(path);
+        set({ app });
+      } catch (error) {
+        notify("error", errorMessage(error));
+      }
     },
 
     setIntentsCollapsed: (collapsed) => set({ intentsCollapsed: collapsed }),

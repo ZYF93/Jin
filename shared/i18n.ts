@@ -1166,7 +1166,18 @@ const en = {
   "git.error": "Git error",
   "git.actionDone": "{action} completed.",
   "git.retry": "Retry",
-  "git.notRepoHint": "Initialize a repository or open a project inside one.",
+  "git.notRepoHint": "Initialize a repository here, or open a project inside one.",
+  "git.init": "Initialize Git repository",
+  "git.unavailable": "Git unavailable",
+  "welcome.removeRecent": "Remove from recent projects",
+  "dialog.configCorruptTitle": "Project config is corrupt",
+  "dialog.configCorruptMessage":
+    "config.yaml is not valid YAML, so the project cannot open. Jin has not overwritten it.",
+  "dialog.configCorruptDetail":
+    "Back up and reset writes defaults and preserves the original as a .corrupt backup next to it. Or open the file and fix it yourself.",
+  "dialog.configBackupReset": "Back up and reset",
+  "dialog.configOpenFile": "Open config file",
+  "startup.schemaNewer": "Database from a newer Jin: {warning}",
   "error.providerRequired":
     "Configure an AI provider first. Open Settings → AI Provider, then choose a provider, base URL, and model.",
   "error.providerRateLimit":
@@ -2766,6 +2777,16 @@ const zh: Record<MessageKey, string> = {
   "git.actionDone": "{action} 完成。",
   "git.retry": "重试",
   "git.notRepoHint": "初始化一个仓库，或打开位于仓库中的项目。",
+  "git.init": "初始化 Git 仓库",
+  "git.unavailable": "Git 不可用",
+  "welcome.removeRecent": "从最近项目中移除",
+  "dialog.configCorruptTitle": "项目配置已损坏",
+  "dialog.configCorruptMessage": "config.yaml 不是合法 YAML，项目无法打开。Jin 没有覆盖它。",
+  "dialog.configCorruptDetail":
+    "备份并重置会写入默认配置，并把原文保留为同目录的 .corrupt 备份；也可以打开文件自己修。",
+  "dialog.configBackupReset": "备份并重置",
+  "dialog.configOpenFile": "打开配置文件",
+  "startup.schemaNewer": "数据库来自更新版本的 Jin：{warning}",
   "error.providerRequired":
     "请先配置 AI Provider。打开 设置 → AI Provider，选择 Provider、填写 Base URL 与模型。",
   "error.providerRateLimit": "上游模型服务触发了限流（429），请稍后重试。",
@@ -3186,7 +3207,7 @@ const zh: Record<MessageKey, string> = {
   "verify.invalidPackage": "package.json 不是有效的 JSON。",
   "verify.passed": "通过",
 
-  "merge.notGit": "此项目不是 Git 仓库。请先初始化 Git，再安装团队合并驱动。",
+  "merge.notGit": "此项目不是 Git 仓库。请先在 Git 页初始化，再安装团队合并驱动。",
   "merge.driverMissing":
     "缺少 Jin WAL 合并驱动。请重新安装 Jin，或从包含 scripts/merge-wal.ts 的源码检出运行。",
   "merge.installed":

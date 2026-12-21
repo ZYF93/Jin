@@ -52,7 +52,10 @@ export interface RestoreResult {
  * it deliberately. Files created after the checkpoint are not deleted.
  */
 export async function restoreCheckpoint(root: string, hash: string): Promise<RestoreResult> {
-  if (!(await isRepository(root))) throw new Error("This project is not a Git repository.");
+  if (!(await isRepository(root)))
+    throw new Error(
+      "Git repository is unavailable (missing, corrupt, or ownership refused); checkpoint cannot be restored. See the Git page for the specific cause.",
+    );
   if (!/^[0-9a-f]{7,40}$/i.test(hash)) throw new Error("Invalid checkpoint id.");
   const warnings: string[] = [];
   const list = (await git(root, ["diff-tree", "--no-commit-id", "--name-only", "-r", hash])).trim();

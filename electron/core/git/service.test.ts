@@ -7,7 +7,9 @@ import {
   gitBranches,
   gitCheckout,
   gitCommit,
+  classifyGitFailure,
   gitFetch,
+  gitInit,
   gitLog,
   gitPull,
   gitPush,
@@ -65,8 +67,43 @@ describe("gitStatus", () => {
       const root = tempRoot();
       const status = await gitStatus(root);
       expect(status.isRepo).toBe(false);
+      expect(status.errorKind).toBe("not-repo");
       expect(status.clean).toBe(true);
       expect(status.message).toBeTruthy();
+    },
+    GIT_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "classifies corrupt .git, ownership, and missing git instead of not-repo (P2)",
+    async () => {
+      const root = tempRoot();
+      mkdirSync(join(root, ".git"), { recursive: true });
+      const status = await gitStatus(root);
+      expect(status.isRepo).toBe(false);
+      expect(status.errorKind).toBe("corrupt");
+      expect(
+        classifyGitFailure("fatal: detected dubious ownership in repository at '/x'", null, true),
+      ).toBe("ownership");
+      expect(classifyGitFailure("spawn git ENOENT", "ENOENT", false)).toBe("git-missing");
+      expect(classifyGitFailure("fatal: not a git repository", null, false)).toBe("not-repo");
+      // git init must refuse to paper over a corrupt repo.
+      await expect(gitInit(root)).rejects.toThrow(/corrupt|ownership|missing/i);
+    },
+    GIT_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "gitInit initializes a plain folder in-app (P2)",
+    async () => {
+      const root = tempRoot();
+      writeFileSync(join(root, "a.txt"), "hi\n");
+      const result = await gitInit(root);
+      expect(result.status.isRepo).toBe(true);
+      expect(result.status.errorKind).toBeNull();
+      expect(result.status.untracked.map((c) => c.path)).toContain("a.txt");
+      const again = await gitInit(root);
+      expect(again.status.isRepo).toBe(true);
     },
     GIT_TEST_TIMEOUT_MS,
   );

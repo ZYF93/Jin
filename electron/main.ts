@@ -55,10 +55,18 @@ import {
   listRecentProjects,
   openAppDatabase,
   recordRecentProject,
+  removeRecentProject,
   type AppDatabase,
 } from "./core/db/app-db";
 import { initProject } from "./core/project/init";
-import { cachePath, configPath, jinDir, locateProject } from "./core/project/config";
+import {
+  cachePath,
+  configPath,
+  ConfigCorruptError,
+  jinDir,
+  locateProject,
+  resetCorruptConfig,
+} from "./core/project/config";
 import { preflightProjectPaths } from "./core/project/preflight";
 import { resolveChatImagePath } from "./core/session/chat-input";
 import { ProjectSession } from "./core/session";
@@ -86,6 +94,7 @@ import {
   gitCheckout,
   gitCommit,
   gitFetch,
+  gitInit,
   gitLog,
   gitPull,
   gitPush,
@@ -372,7 +381,7 @@ async function confirmInitialize(root: string): Promise<boolean> {
 
 async function openProjectPath(
   inputPath: string,
-  options: { initialize?: boolean } = {},
+  options: { initialize?: boolean; configResetTried?: boolean } = {},
 ): Promise<AppState> {
   const selected = resolve(inputPath);
   if (!existsSync(selected)) {
@@ -407,19 +416,47 @@ async function openProjectPath(
   }
 
   const previous = activeSession;
-  const next: ProjectSession = new ProjectSession(root, {
-    settings: requireSettings(),
-    recentProjects,
-    // Seal the previous session's emit the moment a new session becomes
-    // active: only the active session may paint the UI, so a cancelled
-    // implementation in the old project cannot stream/state over the new
-    // one. (The session also seals itself on close().)
-    emit: (event) => {
-      if (activeSession === next) sendEvent(event);
-    },
-    globalRules: () => readGlobalAgentsMd(app.getPath("userData")),
-    marketplace: requireMarketplace(),
-  });
+  let next: ProjectSession;
+  try {
+    next = new ProjectSession(root, {
+      settings: requireSettings(),
+      recentProjects,
+      // Seal the previous session's emit the moment a new session becomes
+      // active: only the active session may paint the UI, so a cancelled
+      // implementation in the old project cannot stream/state over the new
+      // one. (The session also seals itself on close().)
+      emit: (event) => {
+        if (activeSession === next) sendEvent(event);
+      },
+      globalRules: () => readGlobalAgentsMd(app.getPath("userData")),
+      marketplace: requireMarketplace(),
+    });
+  } catch (error) {
+    // Corrupt config.yaml (P2): the error named the remedy but the app
+    // offered no button. Offer the exits here — back up + reset, open the
+    // file to fix it, or cancel — instead of a dead-end toast.
+    if (error instanceof ConfigCorruptError && !options.configResetTried) {
+      const choice = await showMessage({
+        type: "warning",
+        title: t("dialog.configCorruptTitle"),
+        message: t("dialog.configCorruptMessage"),
+        detail: `${error.message}\n\n${t("dialog.configCorruptDetail")}`,
+        buttons: [t("dialog.configBackupReset"), t("dialog.configOpenFile"), t("common.cancel")],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true,
+      });
+      if (choice.response === 0) {
+        resetCorruptConfig(root);
+        return openProjectPath(inputPath, { ...options, configResetTried: true });
+      }
+      if (choice.response === 1) {
+        await shell.openPath(error.configFile);
+      }
+      return sessionState();
+    }
+    throw error;
+  }
 
   activeSession = next;
   try {
@@ -1297,6 +1334,16 @@ function registerIpcHandlers(): void {
     gitStatus(requireSession().root),
   );
 
+  ipcMain.handle(IPC_CHANNELS.gitInit, () => gitInit(requireSession().root));
+
+  ipcMain.handle(IPC_CHANNELS.removeRecentProject, (_event, path: unknown): AppState => {
+    if (typeof path !== "string" || !path) throw new Error(t("error.folderMissing", { path: "" }));
+    removeRecentProject(requireDatabase(), path);
+    rebuildApplicationMenu();
+    broadcastState();
+    return sessionState();
+  });
+
   ipcMain.handle(IPC_CHANNELS.gitBranches, (): Promise<GitBranchList> =>
     gitBranches(requireSession().root),
   );
@@ -1490,6 +1537,15 @@ function initializeApplication(): void {
   rebuildApplicationMenu();
   const win = createWindow();
   applicationInitialized = true;
+  if (appDatabase.schemaWarning) {
+    void showMessage({
+      type: "warning",
+      title: t("startup.failed"),
+      message: t("startup.schemaNewer", { warning: appDatabase.schemaWarning }),
+      buttons: [t("dialog.ok")],
+      noLink: true,
+    });
+  }
   if (appDatabase.recoveredFrom) {
     void showMessage({
       type: "warning",

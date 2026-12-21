@@ -9,6 +9,8 @@ export interface AppDatabase {
   /** Set when a corrupt jin.db was preserved aside and rebuilt at open. */
   recoveredFrom?: string;
   recoveryError?: string;
+  /** Set when jin.db was written by a newer Jin (schema downgrade). */
+  schemaWarning?: string;
 }
 
 /**
@@ -29,6 +31,7 @@ function ensureOpen(app: AppDatabase): DatabaseSync {
   } catch {
     const reopened = openAppDatabase(app.path);
     app.db = reopened.db;
+    if (reopened.schemaWarning) app.schemaWarning = reopened.schemaWarning;
     if (reopened.recoveredFrom) {
       app.recoveredFrom = reopened.recoveredFrom;
       app.recoveryError = reopened.recoveryError;
@@ -58,6 +61,7 @@ export function openAppDatabase(path: string): AppDatabase {
   // A corrupt/unwritable jin.db must not dead-end startup with no window:
   // the bad file is preserved as jin.db.corrupt-<ts> and rebuilt, and the
   // caller (main) tells the user. Unrecoverable shapes throw descriptively.
+  let schemaWarning: string | undefined;
   const opened = openDatabaseWithRecovery(path, "Jin app database (jin.db)", (db) => {
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec("PRAGMA synchronous = NORMAL;");
@@ -78,9 +82,23 @@ export function openAppDatabase(path: string): AppDatabase {
       value TEXT NOT NULL
     );
     `);
-    db.prepare("INSERT OR IGNORE INTO app_meta(key, value) VALUES('schema_version', ?)").run(
-      String(APP_SCHEMA_VERSION),
-    );
+    // Schema version is read, not just written (P2): a newer stamp means a
+    // newer Jin wrote this database; opening it silently in an older Jin
+    // could misread settings. Warn loudly, keep the data, never restamp
+    // down. An older stamp is upgraded in place.
+    const row = db
+      .prepare("SELECT value FROM app_meta WHERE key = 'schema_version'")
+      .get() as unknown as { value: string } | undefined;
+    const found = row ? Number(row.value) : null;
+    if (found !== null && Number.isFinite(found) && found > APP_SCHEMA_VERSION) {
+      schemaWarning =
+        `jin.db schema version ${found} is newer than this Jin supports (${APP_SCHEMA_VERSION}). ` +
+        `Settings and recent projects were opened read-as-is; upgrade Jin to avoid misreading newer data.`;
+    } else {
+      db.prepare(
+        "INSERT INTO app_meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      ).run(String(APP_SCHEMA_VERSION));
+    }
   });
   return {
     path,
@@ -88,6 +106,7 @@ export function openAppDatabase(path: string): AppDatabase {
     ...(opened.recoveredFrom
       ? { recoveredFrom: opened.recoveredFrom, recoveryError: opened.recoveryError }
       : {}),
+    ...(schemaWarning ? { schemaWarning } : {}),
   };
 }
 

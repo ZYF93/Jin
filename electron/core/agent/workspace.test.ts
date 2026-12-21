@@ -5,6 +5,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -84,6 +85,26 @@ describe("implementation workspace", () => {
     });
     await Promise.all([first, second]);
     expect(order).toEqual([1, 2, 3]);
+  });
+
+  it("clears corrupt and pid-reused stale locks, and names lock+pid on timeout (P2)", async () => {
+    const root = fixture();
+    const lockPath = join(root, ".jin", "cache", "implementation-write.lock");
+    const signal = new AbortController().signal;
+    const old = new Date(Date.now() - 10 * 60_000);
+    // Corrupt lock content, old mtime: must not wait out the full deadline.
+    writeFileSync(lockPath, "not json{");
+    utimesSync(lockPath, old, old);
+    await expect(withProjectWriteLock(root, signal, () => "ok")).resolves.toBe("ok");
+    // Pid reuse: owner pid is alive (this process) but lock is long stale.
+    writeFileSync(lockPath, JSON.stringify({ token: "x", pid: process.pid }));
+    utimesSync(lockPath, old, old);
+    await expect(withProjectWriteLock(root, signal, () => "ok2")).resolves.toBe("ok2");
+    // Fresh lock held by a live pid: timeout error names path and pid.
+    writeFileSync(lockPath, JSON.stringify({ token: "y", pid: process.pid }));
+    await expect(
+      withProjectWriteLock(root, signal, () => "never", { timeoutMs: 300 }),
+    ).rejects.toThrow(new RegExp(`implementation-write\\.lock.*${process.pid}`, "s"));
   });
 
   it("rejects stale file baselines instead of overwriting another agent", () => {

@@ -392,6 +392,7 @@ export function GitPage() {
   const pushGit = useJin((state) => state.pushGit);
   const pullGit = useJin((state) => state.pullGit);
   const fetchGit = useJin((state) => state.fetchGit);
+  const initGit = useJin((state) => state.initGit);
   const undoImplementation = useJin((state) => state.undoImplementation);
 
   const language = app?.settings.language ?? fallbackLanguage;
@@ -653,7 +654,9 @@ export function GitPage() {
                 }
                 label={
                   !isRepo
-                    ? t("git.notRepo")
+                    ? status.errorKind === "not-repo"
+                      ? t("git.notRepo")
+                      : t("git.unavailable")
                     : status.upstream
                       ? L(
                           `当前分支 · 跟踪 ${status.upstream}`,
@@ -706,13 +709,24 @@ export function GitPage() {
             {!isRepo ? (
               <div className="glass mt-3.5 rounded-xl px-5 py-6 text-center">
                 <CircleAlert size={18} className="mx-auto text-[var(--warning)]" />
-                <div className="mt-2 text-[13.5px] font-semibold">{t("git.notRepo")}</div>
+                <div className="mt-2 text-[13.5px] font-semibold">
+                  {status.errorKind === "not-repo" ? t("git.notRepo") : t("git.unavailable")}
+                </div>
                 <div className="mx-auto mt-1 max-w-[520px] text-[12px] leading-relaxed text-[var(--faint)]">
-                  {t("git.notRepoHint")}
+                  {status.errorKind === "not-repo" ? t("git.notRepoHint") : null}
                   {status.message ? (
                     <span className="mt-1 block font-mono-ui break-words">{status.message}</span>
                   ) : null}
                 </div>
+                {status.errorKind === "not-repo" ? (
+                  <button
+                    className="btn btn-primary mt-3 h-8 px-3"
+                    disabled={Boolean(action)}
+                    onClick={() => void initGit()}
+                  >
+                    {t("git.init")}
+                  </button>
+                ) : null}
               </div>
             ) : null}
 
@@ -825,7 +839,9 @@ export function GitPage() {
                     ) : null}
                   </div>
                   {!isRepo ? (
-                    <p className="mt-2.5 text-[12.5px] text-[var(--muted)]">{t("git.notRepo")}</p>
+                    <p className="mt-2.5 text-[12.5px] text-[var(--muted)]">
+                      {status.errorKind === "not-repo" ? t("git.notRepo") : t("git.unavailable")}
+                    </p>
                   ) : working.length === 0 ? (
                     <p className="mt-2.5 flex items-center gap-1.5 text-[12.5px] text-[var(--muted)]">
                       <Check size={13} className="text-[var(--success)]" />
@@ -910,7 +926,9 @@ export function GitPage() {
                   ) : null}
                 </div>
                 {!isRepo ? (
-                  <p className="mt-2.5 text-[12.5px] text-[var(--muted)]">{t("git.notRepo")}</p>
+                  <p className="mt-2.5 text-[12.5px] text-[var(--muted)]">
+                    {status.errorKind === "not-repo" ? t("git.notRepo") : t("git.unavailable")}
+                  </p>
                 ) : detailHash ? (
                   <div className="mt-2.5">
                     <GitCommitDetailView />

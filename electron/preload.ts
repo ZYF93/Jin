@@ -146,6 +146,9 @@ const bridge: JinBridge = {
   deleteChatMessage: (id: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.deleteChatMessage, id) as Promise<AppState>,
   gitStatus: () => ipcRenderer.invoke(IPC_CHANNELS.gitStatus) as Promise<GitStatus>,
+  gitInit: () => ipcRenderer.invoke(IPC_CHANNELS.gitInit) as Promise<GitActionResult>,
+  removeRecentProject: (path: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.removeRecentProject, path) as Promise<AppState>,
   gitBranches: () => ipcRenderer.invoke(IPC_CHANNELS.gitBranches) as Promise<GitBranchList>,
   gitCheckout: (name: string, create?: boolean, dirtyAction?: "carry" | "stash") =>
     ipcRenderer.invoke(

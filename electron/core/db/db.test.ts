@@ -24,10 +24,11 @@ import {
   listRecentProjects,
   openAppDatabase,
   recordRecentProject,
+  removeRecentProject,
   setSetting,
 } from "./app-db";
 import { openJinIndex } from "./jin-index";
-import { INDEX_SCHEMA_VERSION } from "./schema";
+import { INDEX_SCHEMA_VERSION, openSqliteWithRecovery, readIndexMeta } from "./schema";
 
 const ACTOR: Actor = { id: "user:test", kind: "user", name: "Test" };
 const BASE_TIME = 1_700_000_000_000;
@@ -319,6 +320,76 @@ describe("corrupt database recovery (dead-end audit batch 2)", () => {
       expect(() => openJinIndex(root)).toThrow(path);
       expect(existsSync(path)).toBe(true);
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("schema version + recent removal (P2)", () => {
+  it("warns when jin.db schema is newer than this Jin, without wiping settings", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-app-db-schema-"));
+    try {
+      const path = join(root, "jin.db");
+      const app = openAppDatabase(path);
+      setSetting(app, "theme", "dark");
+      app.db.prepare("UPDATE app_meta SET value='999' WHERE key='schema_version'").run();
+      closeAppDatabase(app);
+      const reopened = openAppDatabase(path);
+      try {
+        expect(reopened.schemaWarning).toMatch(/999/);
+        expect(reopened.schemaWarning).toMatch(/newer|upgrade/i);
+        expect(getSetting(reopened, "theme")).toBe("dark");
+        expect(reopened.recoveredFrom).toBeUndefined();
+      } finally {
+        closeAppDatabase(reopened);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("quarantines a newer-schema index.db and rebuilds at current version", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-index-schema-"));
+    try {
+      const path = join(root, "index.db");
+      const first = openSqliteWithRecovery(path);
+      first.db.prepare("UPDATE meta SET value='999' WHERE key='schema_version'").run();
+      first.db.close();
+      const second = openSqliteWithRecovery(path);
+      try {
+        expect(second.recoveredFrom).toBeTruthy();
+        expect(existsSync(second.recoveredFrom as string)).toBe(true);
+        expect(second.recoveryError).toMatch(/999|newer/i);
+        expect(readIndexMeta(second.db).schemaVersion).toBe(INDEX_SCHEMA_VERSION);
+      } finally {
+        second.db.close();
+      }
+      // Older stamp is upgraded in place, not left stale.
+      const third = openSqliteWithRecovery(path);
+      third.db.prepare("UPDATE meta SET value='1' WHERE key='schema_version'").run();
+      third.db.close();
+      const fourth = openSqliteWithRecovery(path);
+      try {
+        expect(fourth.recoveredFrom).toBeUndefined();
+        expect(readIndexMeta(fourth.db).schemaVersion).toBe(INDEX_SCHEMA_VERSION);
+      } finally {
+        fourth.db.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("removes a recent project entry", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-app-db-recent-"));
+    const app = openAppDatabase(join(root, "jin.db"));
+    try {
+      recordRecentProject(app, { path: "/gone", name: "Gone" });
+      recordRecentProject(app, { path: "/here", name: "Here" });
+      removeRecentProject(app, "/gone");
+      expect(listRecentProjects(app).map((r) => r.path)).toEqual(["/here"]);
+    } finally {
+      closeAppDatabase(app);
       rmSync(root, { recursive: true, force: true });
     }
   });
