@@ -660,11 +660,37 @@ export type ChatRole = "user" | "assistant" | "system" | "tool";
 
 export type ChatMessageKind = "text" | "proposal" | "implementation" | "scan" | "error";
 
+/** Structured tool call event: one card per call, paired start/result. */
+export interface ChatToolEvent {
+  id: string;
+  tool: string;
+  worker?: string;
+  status: "running" | "success" | "error";
+  /** One-line argument preview for the collapsed card. */
+  argsPreview: string;
+  /** Redacted, capped JSON of full arguments (raw-record layer). */
+  argsJson?: string;
+  /** Redacted, capped result text (diff / terminal / hits / error). */
+  resultText?: string;
+  resultTruncated?: boolean;
+  isError?: boolean;
+  /** Human-readable error category key, e.g. scope/timeout/provider. */
+  errorCategory?: string;
+  startedAt: string;
+  endedAt?: string;
+  durationMs?: number;
+}
+
 export interface ChatMessage {
   id: string;
   role: ChatRole;
   kind: ChatMessageKind;
   content: string;
+  /** Structured tool events for this turn (new data; legacy messages lack it). */
+  toolEvents?: ChatToolEvent[];
+  /** Full reasoning text for this turn, capped, when available. */
+  reasoning?: string;
+  reasoningMs?: number;
   /** Images attached to the turn: project-relative paths or data URLs. */
   images?: string[];
   createdAt: string;
@@ -702,6 +728,9 @@ export interface ChatStream {
   phase: "thinking" | "responding";
   /** Tool calls and errors observed so far in this turn (open, OpenCode-style). */
   activity: ChatStreamActivity[];
+  /** Structured paired tool events (cards); activity kept for legacy rows. */
+  toolEvents?: ChatToolEvent[];
+  reasoningStartedAt?: string;
   createdAt: string;
   versionId?: string;
   /** Per-worker draft sections; parallel workers never overwrite each other. */

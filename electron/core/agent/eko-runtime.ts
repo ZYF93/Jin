@@ -25,6 +25,7 @@ import { grepFiles, globFiles } from "./code-search";
 import { TodoList } from "./todo";
 import { fetchPage, searchWeb } from "./web";
 import { runHooks } from "./hooks";
+import type { ToolActivityInput } from "../chat/tool-events";
 
 export { normalizeProjectPath } from "./path-safety";
 
@@ -403,8 +404,14 @@ export interface EkoCoderInput {
   onText?: (text: string, done: boolean) => void;
   /** Cumulative thinking text from reasoning models, forwarded separately. */
   onThinking?: (text: string, done: boolean) => void;
-  /** One visible tool call / result / error row for the chat activity feed. */
-  onActivity?: (entry: { tool: string; detail: string; isError?: boolean }) => void;
+  /** Worker lane label echoed on activity entries so parallel workers' tool cards never mix. */
+  worker?: string;
+  /**
+   * One visible tool call / result / error observation. `detail` keeps the
+   * legacy one-line preview; phase + full params/result feed the structured
+   * tool-event cards (redaction/capping happen in chat/tool-events).
+   */
+  onActivity?: (entry: ToolActivityInput) => void;
   /** Todo list snapshot, emitted whenever the agent rewrites it. */
   onTodos?: (summary: string, list: string) => void;
   /** Per-LLM-call token telemetry from Eko's stream finish events. */
@@ -1289,21 +1296,29 @@ export async function runEkoCoder(
             input.onActivity?.({
               tool: message.toolName,
               detail: toolArgsPreview(message.params),
+              phase: "start",
+              params: message.params,
+              ...(input.worker ? { worker: input.worker } : {}),
             });
           } else if (message.type === "tool_result" && typeof message.toolName === "string") {
             input.onActivity?.({
               tool: message.toolName,
               detail: toolResultPreview(message.toolResult),
               isError: Boolean((message.toolResult as { isError?: unknown } | undefined)?.isError),
+              phase: "result",
+              result: message.toolResult,
+              ...(input.worker ? { worker: input.worker } : {}),
             });
           } else if (message.type === "error") {
+            const errorText =
+              message.error instanceof Error ? message.error.message : String(message.error);
             input.onActivity?.({
               tool: "error",
-              detail: clip(
-                message.error instanceof Error ? message.error.message : String(message.error),
-                220,
-              ),
+              detail: clip(errorText, 220),
               isError: true,
+              phase: "error",
+              result: errorText,
+              ...(input.worker ? { worker: input.worker } : {}),
             });
           } else if (message.type === "agent_start") {
             input.onProgress?.("Eko: agent started");

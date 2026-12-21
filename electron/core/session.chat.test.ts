@@ -578,6 +578,64 @@ describe("compaction + proposal persistence (mid-change 15/16)", () => {
     expect(parseChatCache("{broken").messages).toEqual([]);
   });
 
+  it("parseChatCache keeps structured tool events/reasoning and tolerates legacy messages", () => {
+    const parsed = parseChatCache(
+      JSON.stringify({
+        version: 2,
+        messages: [
+          { id: "old", role: "assistant", kind: "text", content: "legacy", createdAt: "x" },
+          {
+            id: "new",
+            role: "assistant",
+            kind: "implementation",
+            content: "done",
+            createdAt: "x",
+            toolEvents: [
+              {
+                id: "e1",
+                tool: "run_shell",
+                worker: "[1/2] A",
+                status: "success",
+                argsPreview: "pnpm test",
+                resultText: "all green",
+                startedAt: "2026-12-21T00:00:00.000Z",
+                endedAt: "2026-12-21T00:00:02.000Z",
+                durationMs: 2000,
+              },
+              { id: "bad", tool: "x", status: "nope", startedAt: "x" },
+            ],
+            reasoning: "thought about it",
+            reasoningMs: 1500,
+          },
+          {
+            id: "junk",
+            role: "assistant",
+            kind: "text",
+            content: "junk fields",
+            createdAt: "x",
+            toolEvents: "not-an-array",
+            reasoning: 42,
+            reasoningMs: -5,
+          },
+        ],
+      }),
+    );
+    expect(parsed.messages).toHaveLength(3);
+    expect(parsed.messages[0]?.toolEvents).toBeUndefined();
+    expect(parsed.messages[0]?.reasoning).toBeUndefined();
+    expect(parsed.messages[1]?.toolEvents).toHaveLength(1);
+    expect(parsed.messages[1]?.toolEvents?.[0]).toMatchObject({
+      tool: "run_shell",
+      worker: "[1/2] A",
+      durationMs: 2000,
+    });
+    expect(parsed.messages[1]?.reasoning).toBe("thought about it");
+    expect(parsed.messages[1]?.reasoningMs).toBe(1500);
+    expect(parsed.messages[2]?.toolEvents).toBeUndefined();
+    expect(parsed.messages[2]?.reasoning).toBeUndefined();
+    expect(parsed.messages[2]?.reasoningMs).toBeUndefined();
+  });
+
   async function sessionWithProposal(): Promise<{ session: ProjectSession; proposalId: string }> {
     mkdirSync(join(tmpDir, "src"), { recursive: true });
     writeFileSync(join(tmpDir, "src", "a.ts"), "export const a = 1;\n", "utf8");

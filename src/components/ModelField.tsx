@@ -1,8 +1,8 @@
 import { useId, useMemo, useState, type ReactNode } from "react";
-import { ChevronDown, RefreshCw, Search } from "lucide-react";
+import { Check, ChevronDown, RefreshCw, Search } from "lucide-react";
 import type { ProviderModel } from "../../shared/ipc";
 import { useT } from "../lib/i18n";
-import { isImeComposing } from "../lib/utils";
+import { formatCount, isImeComposing } from "../lib/utils";
 
 /** Searchable remote model picker that always accepts a custom model id. */
 export function ModelField({
@@ -183,8 +183,13 @@ export function ModelField({
                         </span>
                       ) : null}
                     </span>
+                    {model.contextWindow ? (
+                      <span className="mt-0.5 shrink-0 font-mono-ui text-[10.5px] text-[var(--faint)]">
+                        {formatCount(model.contextWindow)}
+                      </span>
+                    ) : null}
                     {model.id === value ? (
-                      <span className="mt-0.5 text-[10.5px] text-[var(--accent)]">✓</span>
+                      <Check size={12} className="mt-0.5 shrink-0 text-[var(--accent)]" />
                     ) : null}
                   </button>
                 ))

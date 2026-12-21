@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AtSign,
   Check,
   ChevronDown,
   CornerDownLeft,
@@ -84,6 +85,7 @@ function ComposerConfig({ open, onClose }: { open: boolean; onClose: () => void 
   const t = useT();
   const app = useJin((state) => state.app);
   const saveSettings = useJin((state) => state.saveSettings);
+  const openSettings = useJin((state) => state.openSettings);
   const settings = app?.settings;
   const [draft, setDraft] = useState<ConfigDraft | null>(null);
   const [saving, setSaving] = useState(false);
@@ -192,6 +194,58 @@ function ComposerConfig({ open, onClose }: { open: boolean; onClose: () => void 
         </div>
       </div>
 
+      {settings && settings.providerProfiles.length > 0 ? (
+        <div className="mt-3">
+          <div className="label label-row">
+            <span>{t("chat.profiles")}</span>
+            <button
+              type="button"
+              className="text-[10.5px] font-normal text-[var(--accent)] hover:underline"
+              onClick={() => {
+                onClose();
+                openSettings("provider");
+              }}
+            >
+              {t("chat.profilesManage")}
+            </button>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {settings.providerProfiles.map((profile) => {
+              const current =
+                settings.provider.kind === profile.kind &&
+                settings.provider.baseUrl === profile.baseUrl &&
+                settings.provider.model === profile.model;
+              return (
+                <button
+                  key={profile.id}
+                  type="button"
+                  className={`chip h-[23px] max-w-full px-2 text-[11px] ${current ? "chip-success" : ""}`}
+                  title={`${profile.kind} · ${profile.baseUrl} · ${profile.model}`}
+                  onClick={() => {
+                    // Same semantics as the settings page: kind/baseUrl/
+                    // model/effort/context switch, the stored key does not.
+                    void saveSettings({
+                      providerKind: profile.kind,
+                      providerBaseUrl: profile.baseUrl,
+                      providerModel: profile.model,
+                      providerReasoningEffort: profile.reasoningEffort,
+                      ...(profile.contextWindow
+                        ? { providerContextWindow: profile.contextWindow }
+                        : {}),
+                    }).then((ok) => {
+                      if (ok) onClose();
+                    });
+                  }}
+                >
+                  <span className="truncate">{profile.name}</span>
+                  {current ? <Check size={10} className="shrink-0" /> : null}
+                </button>
+              );
+            })}
+          </div>
+          <div className="hint mt-1">{t("chat.profilesHint")}</div>
+        </div>
+      ) : null}
       <div className="mt-3">
         <div className="label label-row">
           <span>{t("chat.model")}</span>
@@ -442,6 +496,23 @@ export function ChatComposer({
       if (!textarea) return;
       textarea.focus();
       textarea.setSelectionRange(caret, caret);
+    });
+  };
+
+  /** The @ button: insert "@" at the caret and open the file menu. */
+  const insertAtSign = (): void => {
+    const textarea = textareaRef.current;
+    const caret = textarea?.selectionStart ?? text.length;
+    const needsSpace = caret > 0 && !/\s/.test(text[caret - 1] ?? "");
+    const inserted = needsSpace ? " @" : "@";
+    const next = `${text.slice(0, caret)}${inserted}${text.slice(caret)}`;
+    setText(next);
+    syncMention(next, caret + inserted.length);
+    window.requestAnimationFrame(() => {
+      const element = textareaRef.current;
+      if (!element) return;
+      element.focus();
+      element.setSelectionRange(caret + inserted.length, caret + inserted.length);
     });
   };
 
@@ -711,51 +782,24 @@ export function ChatComposer({
             ))}
           </div>
         ) : null}
-        <div className="mt-1 flex items-center gap-2 px-0.5 pt-1">
-          <div className="min-w-0 flex-1">
-            <div className="relative h-1 overflow-hidden rounded-full bg-[var(--border)]">
-              <div
-                className={`absolute inset-y-0 left-0 rounded-full ${
-                  used >= compactAt ? "bg-[var(--warning)]" : "bg-[var(--accent)]"
-                }`}
-                style={{ width: `${percent}%` }}
-              />
-              <div
-                className="absolute inset-y-0 w-px bg-[var(--faint)]"
-                style={{ left: `${compactPercent}%` }}
-              />
-            </div>
-            <div className="mt-1 flex items-center gap-1 text-[10.5px] text-[var(--faint)]">
-              <span>{t("chat.context")}</span>
-              <span>·</span>
-              <span className="truncate">
-                {t("chat.contextCompact", {
-                  ratio: compactPercent,
-                  tokens: formatCount(compactAt),
-                })}
-              </span>
-              {app?.context.compacted ? (
-                <>
-                  <span>·</span>
-                  <span className="shrink-0 text-[var(--accent)]">
-                    {t("chat.contextCompacted", { count: app.context.compactionCount })}
-                  </span>
-                </>
-              ) : null}
-              {app?.context.truncated ? (
-                <>
-                  <span>·</span>
-                  <span className="shrink-0 text-[var(--warning)]">
-                    {t("chat.contextTruncated")}
-                  </span>
-                </>
-              ) : null}
-            </div>
+        {/* Row 3: mode, attachments, @ reference, shortcut hint, send/stop.
+            Read-only Q&A is a design addition with no backend flow yet, so
+            it renders disabled and labelled instead of as a fake switch. */}
+        <div className="mt-1 flex items-center gap-1.5 px-0.5 pt-1">
+          <div className="segmented shrink-0" role="group" aria-label={t("chat.modeChange")}>
+            <button type="button" className="active px-2" aria-pressed="true">
+              {t("chat.modeChange")}
+            </button>
+            <button
+              type="button"
+              className="px-2 opacity-45"
+              disabled
+              title={t("chat.modeReadonlyPending")}
+              aria-disabled="true"
+            >
+              {t("chat.modeReadonly")}
+            </button>
           </div>
-          <CornerDownLeft size={10} className="shrink-0 text-[var(--faint)]" />
-          <span className="hidden max-w-[110px] truncate text-[10.5px] text-[var(--faint)] xl:inline">
-            {t("chat.enterHint")}
-          </span>
           <input
             ref={fileInputRef}
             type="file"
@@ -777,10 +821,23 @@ export function ChatComposer({
             <ImageIcon size={15} />
           </button>
           <button
+            className="btn h-8 w-8 shrink-0 !p-0"
+            disabled={disabled}
+            onClick={insertAtSign}
+            title={t("chat.mentionButton")}
+            aria-label={t("chat.mentionButton")}
+          >
+            <AtSign size={15} />
+          </button>
+          <span className="ml-auto hidden min-w-0 items-center gap-1 truncate text-[10.5px] text-[var(--faint)] xl:flex">
+            <CornerDownLeft size={10} className="shrink-0" />
+            <span className="truncate">{t("chat.enterHint")}</span>
+          </span>
+          <button
             className={
               working
-                ? "btn ml-auto h-8 w-8 shrink-0 !p-0 border-[var(--danger)]/40 bg-[var(--danger)]/10 text-[var(--danger)] transition-colors hover:bg-[var(--danger)]/20"
-                : "btn btn-primary ml-auto h-8 w-8 shrink-0 !p-0"
+                ? "btn ml-auto h-8 w-8 shrink-0 !p-0 border-[var(--danger)]/40 bg-[var(--danger)]/10 text-[var(--danger)] transition-colors hover:bg-[var(--danger)]/20 xl:ml-0"
+                : "btn btn-primary ml-auto h-8 w-8 shrink-0 !p-0 xl:ml-0"
             }
             disabled={
               working
@@ -813,6 +870,46 @@ export function ChatComposer({
               <Send size={14} />
             )}
           </button>
+        </div>
+        {/* Context meter strip: usage bar, compaction threshold tick and
+            compaction/truncation state, full width under the input. */}
+        <div className="mt-1.5 px-0.5">
+          <div className="relative h-1 overflow-hidden rounded-full bg-[var(--border)]">
+            <div
+              className={`absolute inset-y-0 left-0 rounded-full ${
+                used >= compactAt ? "bg-[var(--warning)]" : "bg-[var(--accent)]"
+              }`}
+              style={{ width: `${percent}%` }}
+            />
+            <div
+              className="absolute inset-y-0 w-px bg-[var(--faint)]"
+              style={{ left: `${compactPercent}%` }}
+            />
+          </div>
+          <div className="mt-1 flex items-center gap-1 text-[10.5px] text-[var(--faint)]">
+            <span>{t("chat.context")}</span>
+            <span>·</span>
+            <span className="truncate">
+              {t("chat.contextCompact", {
+                ratio: compactPercent,
+                tokens: formatCount(compactAt),
+              })}
+            </span>
+            {app?.context.compacted ? (
+              <>
+                <span>·</span>
+                <span className="shrink-0 text-[var(--accent)]">
+                  {t("chat.contextCompacted", { count: app.context.compactionCount })}
+                </span>
+              </>
+            ) : null}
+            {app?.context.truncated ? (
+              <>
+                <span>·</span>
+                <span className="shrink-0 text-[var(--warning)]">{t("chat.contextTruncated")}</span>
+              </>
+            ) : null}
+          </div>
         </div>
       </div>
     </div>

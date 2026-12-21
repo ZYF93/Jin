@@ -219,6 +219,14 @@ import {
   type WorkerStreamSection,
 } from "../../shared/wait-progress";
 import { mentionContext, migrateMessageImages, prepareChatImages } from "./session/chat-input";
+import {
+  applyToolActivity,
+  capReasoning,
+  finalizeToolEvents,
+  redactSecrets,
+  sanitizeToolEvents,
+  type ToolActivityInput,
+} from "./chat/tool-events";
 import { StatePushCoalescer } from "./session/state-push";
 import { diffProposalRevision, type ProposalRevisionDiff } from "../../shared/plan-revision-diff";
 
@@ -408,6 +416,35 @@ function isChatMessage(value: unknown): value is ChatMessage {
   );
 }
 
+/**
+ * Normalize a persisted message's structured turn data on load: legacy
+ * messages have no toolEvents/reasoning and pass through untouched; new
+ * fields are validated, re-capped and re-redacted so a hand-edited or
+ * oversized chat.json cannot bloat state broadcasts. Invalid fields drop
+ * instead of rejecting the whole message.
+ */
+function normalizeChatMessage(message: ChatMessage): ChatMessage {
+  const normalized: ChatMessage = { ...message };
+  const toolEvents = sanitizeToolEvents(message.toolEvents);
+  if (toolEvents) normalized.toolEvents = toolEvents;
+  else delete normalized.toolEvents;
+  if (typeof message.reasoning === "string" && message.reasoning) {
+    normalized.reasoning = capReasoning(message.reasoning);
+  } else {
+    delete normalized.reasoning;
+  }
+  if (
+    typeof message.reasoningMs === "number" &&
+    Number.isFinite(message.reasoningMs) &&
+    message.reasoningMs >= 0
+  ) {
+    normalized.reasoningMs = Math.floor(message.reasoningMs);
+  } else {
+    delete normalized.reasoningMs;
+  }
+  return normalized;
+}
+
 export interface ChatCache {
   messages: ChatMessage[];
   /** Handoff summary of compacted older turns; persisted with the messages
@@ -450,13 +487,15 @@ export function parseChatCache(text: string): ChatCache {
     return { ...empty, corrupt: true };
   }
   if (Array.isArray(parsed)) {
-    const trimmed = trimChatMessages(parsed.filter(isChatMessage));
+    const trimmed = trimChatMessages(parsed.filter(isChatMessage).map(normalizeChatMessage));
     return { ...empty, messages: trimmed.messages, chatTruncatedCount: trimmed.dropped };
   }
   if (typeof parsed !== "object" || parsed === null) return { ...empty, corrupt: true };
   const record = parsed as Record<string, unknown>;
   const trimmed = trimChatMessages(
-    Array.isArray(record.messages) ? record.messages.filter(isChatMessage) : [],
+    Array.isArray(record.messages)
+      ? record.messages.filter(isChatMessage).map(normalizeChatMessage)
+      : [],
   );
   return {
     messages: trimmed.messages,
@@ -546,6 +585,10 @@ export class ProjectSession {
   );
   private stream: ChatStream | null = null;
   private streamTimer: NodeJS.Timeout | null = null;
+  /** Reasoning wall-clock span for the live stream (first→last change). */
+  private streamReasoningStartedAtMs: number | null = null;
+  private streamReasoningEndedAtMs: number | null = null;
+  private streamReasoningRaw = "";
   private readonly streamId = ulid();
   /** Handoff summary of compacted older turns, injected into planner prompts. */
   private conversationSummary = "";
@@ -1320,15 +1363,27 @@ export class ProjectSession {
     role: ChatMessage["role"],
     kind: ChatMessage["kind"],
     content: string,
-    extra: Pick<ChatMessage, "proposalId" | "details" | "images" | "action"> = {},
+    extra: Pick<
+      ChatMessage,
+      "proposalId" | "details" | "images" | "action" | "toolEvents" | "reasoning" | "reasoningMs"
+    > = {},
   ): ChatMessage {
+    // Structured turn data is re-validated/capped here so every persisted
+    // message respects the chat.json volume budget, whoever built it.
+    const { toolEvents, reasoning, reasoningMs, ...rest } = extra;
+    const sanitizedEvents = sanitizeToolEvents(toolEvents);
     const message: ChatMessage = {
       id: ulid(),
       role,
       kind,
       content,
       createdAt: nowIso(),
-      ...extra,
+      ...rest,
+      ...(sanitizedEvents ? { toolEvents: sanitizedEvents } : {}),
+      ...(reasoning?.trim() ? { reasoning: capReasoning(reasoning) } : {}),
+      ...(reasoningMs !== undefined && reasoningMs >= 0
+        ? { reasoningMs: Math.floor(reasoningMs) }
+        : {}),
     };
     this.messages.push(message);
     const trimmed = trimChatMessages(this.messages);
@@ -1453,6 +1508,9 @@ export class ProjectSession {
       clearTimeout(this.streamTimer);
       this.streamTimer = null;
     }
+    this.streamReasoningStartedAtMs = null;
+    this.streamReasoningEndedAtMs = null;
+    this.streamReasoningRaw = "";
     this.stream = {
       id: this.streamId,
       label,
@@ -1460,6 +1518,7 @@ export class ProjectSession {
       reasoning: "",
       phase: "thinking",
       activity: [],
+      toolEvents: [],
       createdAt: nowIso(),
       ...(versionId ? { versionId } : {}),
       progress: this.agentStatus.progress ?? null,
@@ -1478,17 +1537,24 @@ export class ProjectSession {
     } = {},
   ): void {
     if (!this.stream) return;
+    // Reasoning timing: first non-empty text starts the clock, each change
+    // extends it. Callers re-publish the same rendered reasoning on label/
+    // content ticks, so compare against the raw text, not the capped copy.
+    let reasoningStartedAt = this.stream.reasoningStartedAt;
+    if (options.reasoning && options.reasoning !== this.streamReasoningRaw) {
+      const now = Date.now();
+      if (this.streamReasoningStartedAtMs === null) {
+        this.streamReasoningStartedAtMs = now;
+        reasoningStartedAt = new Date(now).toISOString();
+      }
+      this.streamReasoningEndedAtMs = now;
+      this.streamReasoningRaw = options.reasoning;
+    }
     this.stream = {
       ...this.stream,
       content: content.length > 12_000 ? content.slice(-12_000) : content,
-      ...(options.reasoning !== undefined
-        ? {
-            reasoning:
-              options.reasoning.length > 8_000
-                ? `…${options.reasoning.slice(-8_000)}`
-                : options.reasoning,
-          }
-        : {}),
+      ...(options.reasoning !== undefined ? { reasoning: capReasoning(options.reasoning) } : {}),
+      ...(reasoningStartedAt ? { reasoningStartedAt } : {}),
       label: options.label ?? this.stream.label,
       phase: options.phase ?? this.stream.phase,
       ...(options.workerSections ? { workerSections: options.workerSections } : {}),
@@ -1497,19 +1563,54 @@ export class ProjectSession {
     this.scheduleStreamEmit();
   }
 
-  /** Append one tool call / error row to the visible activity feed. */
-  private pushActivity(tool: string, detail: string, isError?: boolean): void {
+  /**
+   * Append one tool call / error observation: a legacy activity row (last
+   * 100, one-line preview) plus, for phased entries, the structured paired
+   * tool event (last 200 per task). Detail previews are redacted too — a
+   * shell command preview can carry a Bearer token.
+   */
+  private pushActivity(entry: ToolActivityInput): void {
     if (!this.stream) return;
-    const entry: ChatStreamActivity = {
+    const detail = redactSecrets(entry.detail);
+    const row: ChatStreamActivity = {
       id: ulid(),
-      tool: tool.slice(0, 60),
+      tool: entry.tool.slice(0, 60),
       detail: detail.length > 300 ? `${detail.slice(0, 300)}…` : detail,
       at: nowIso(),
-      ...(isError ? { isError: true } : {}),
+      ...(entry.isError ? { isError: true } : {}),
     };
-    const activity = [...this.stream.activity, entry].slice(-100);
-    this.stream = { ...this.stream, activity };
+    const activity = [...this.stream.activity, row].slice(-100);
+    const toolEvents = entry.phase
+      ? applyToolActivity(this.stream.toolEvents ?? [], entry, new Date(), ulid)
+      : this.stream.toolEvents;
+    this.stream = {
+      ...this.stream,
+      activity,
+      ...(toolEvents ? { toolEvents } : {}),
+    };
     this.scheduleStreamEmit();
+  }
+
+  /**
+   * Structured turn data to attach to the assistant message that replaces
+   * the stream: settled tool events, capped reasoning, reasoning span.
+   * Call before finishStream(); empty when the turn produced neither.
+   */
+  private captureStreamExtras(): Pick<ChatMessage, "toolEvents" | "reasoning" | "reasoningMs"> {
+    if (!this.stream) return {};
+    const toolEvents = finalizeToolEvents(this.stream.toolEvents ?? [], new Date());
+    const reasoning = this.stream.reasoning.trim() ? this.stream.reasoning : undefined;
+    const reasoningMs =
+      reasoning &&
+      this.streamReasoningStartedAtMs !== null &&
+      this.streamReasoningEndedAtMs !== null
+        ? Math.max(0, this.streamReasoningEndedAtMs - this.streamReasoningStartedAtMs)
+        : undefined;
+    return {
+      ...(toolEvents.length > 0 ? { toolEvents } : {}),
+      ...(reasoning ? { reasoning } : {}),
+      ...(reasoningMs !== undefined ? { reasoningMs } : {}),
+    };
   }
 
   private scheduleStreamEmit(): void {
@@ -1531,6 +1632,9 @@ export class ProjectSession {
       clearTimeout(this.streamTimer);
       this.streamTimer = null;
     }
+    this.streamReasoningStartedAtMs = null;
+    this.streamReasoningEndedAtMs = null;
+    this.streamReasoningRaw = "";
     if (!this.stream) return;
     this.stream = null;
     this.emitStream();
@@ -2261,12 +2365,14 @@ export class ProjectSession {
             // simply did not complete.
             const draft =
               streamingPreview(raw, ["message", "goal"]) || this.stream?.content?.trim();
+            const extras = this.captureStreamExtras();
             this.finishStream();
             if (draft) {
               this.addMessage(
                 "assistant",
                 "text",
                 stoppedMessage(draft, this.t("session.turnStopped")),
+                extras,
               );
             }
             this.agentStatus = this.emptyAgentStatus();
@@ -2282,12 +2388,14 @@ export class ProjectSession {
           // The provider resolved just as the user stopped: treat it like a
           // cancellation so no proposal is created behind their back.
           const draft = streamingPreview(raw, ["message", "goal"]) || this.stream?.content?.trim();
+          const extras = this.captureStreamExtras();
           this.finishStream();
           if (draft) {
             this.addMessage(
               "assistant",
               "text",
               stoppedMessage(draft, this.t("session.turnStopped")),
+              extras,
             );
           }
           this.agentStatus = this.emptyAgentStatus();
@@ -2295,6 +2403,7 @@ export class ProjectSession {
           return this.getState();
         }
         if (plan.kind === "chat") {
+          const extras = this.captureStreamExtras();
           this.finishStream();
           // A re-plan that degrades to chat keeps the stale proposal: the
           // user still has the review entry and can retry or reject.
@@ -2309,6 +2418,7 @@ export class ProjectSession {
                   { message: plan.assistantMessage },
                 )
               : plan.assistantMessage,
+            extras,
           );
           this.agentStatus = this.emptyAgentStatus();
           this.emitState();
@@ -2329,6 +2439,7 @@ export class ProjectSession {
           normalized.nodeIntents.length === 0 &&
           plan.assistantMessage.trim()
         ) {
+          const extras = this.captureStreamExtras();
           this.finishStream();
           // Say plainly that no reviewable plan was produced (and why), so the
           // instruction does not silently degrade into a chat reply.
@@ -2341,6 +2452,7 @@ export class ProjectSession {
             `${options.replanOf ? `${this.t(options.replanKind === "changes" ? "session.revisionFailed" : "session.replanFailed", { message: "" })}\n\n` : ""}${plan.assistantMessage}\n\n${this.t("session.noPlanDowngrade")}${
               downgradeNotes.length ? `\n${downgradeNotes.join("\n")}` : ""
             }`,
+            extras,
           );
           this.agentStatus = this.emptyAgentStatus();
           this.emitState();
@@ -2440,6 +2552,7 @@ export class ProjectSession {
         // A fresh proposal consumed (or superseded) any rejection feedback
         // awaiting injection; the proposal message below persists the clear.
         this.pendingPlanFeedback = "";
+        const extras = this.captureStreamExtras();
         this.finishStream();
         const notes = [...(proposal.warnings ?? normalized.warnings)];
         const reuseText =
@@ -2455,7 +2568,7 @@ export class ProjectSession {
           "assistant",
           "proposal",
           `${plan.assistantMessage}\n\n${reuseText}${notes.length ? `\n\n${this.t("session.notes", { notes: notes.join(" ") })}` : ""}`,
-          { proposalId: proposal.id },
+          { proposalId: proposal.id, ...extras },
         );
         this.agentStatus = this.emptyAgentStatus();
         this.emitState();
@@ -2484,6 +2597,9 @@ export class ProjectSession {
               }),
           {
             details: error instanceof ProviderError ? error.details : undefined,
+            // Stream is still alive here (finished in finally): keep the
+            // turn's reasoning/tool events on the failure message.
+            ...this.captureStreamExtras(),
           },
         );
         this.emitState();
@@ -4363,6 +4479,7 @@ Rules:
                   maxSteps: settings.agent.maxSteps ?? 32,
                   commandTimeoutSeconds: settings.agent.commandTimeoutSeconds ?? 120,
                   webSearch: { endpoint: provider.searchEndpoint, apiKey: provider.searchApiKey },
+                  worker: workerLabel,
                   onTodos: (todoSummary) => {
                     if (signal.aborted) return;
                     this.agentStatus = {
@@ -4370,7 +4487,7 @@ Rules:
                       message: `${workerLabel}: ${todoSummary}`,
                     };
                     publishWorkerStream(`${workerLabel}: ${todoSummary}`);
-                    this.pushActivity("todo", todoSummary);
+                    this.pushActivity({ tool: "todo", detail: todoSummary });
                   },
                   onStep: (step, total) => {
                     if (signal.aborted) return;
@@ -4415,7 +4532,7 @@ Rules:
                   },
                   onActivity: (entry) => {
                     if (signal.aborted) return;
-                    this.pushActivity(entry.tool, entry.detail, entry.isError);
+                    this.pushActivity(entry);
                   },
                   onProgress: (message) => {
                     if (signal.aborted) return;
@@ -4790,10 +4907,10 @@ Rules:
               },
             );
             this.emitState();
-            this.pushActivity(
-              "repair",
-              `Project checks failed (${failing.map((check) => check.name).join(", ")}); asking the agent to fix them (round ${round}).`,
-            );
+            this.pushActivity({
+              tool: "repair",
+              detail: `Project checks failed (${failing.map((check) => check.name).join(", ")}); asking the agent to fix them (round ${round}).`,
+            });
             const repairFeedback = failing
               .map((check) => `${check.name} failed:\n${check.detail.slice(0, 4_000)}`)
               .join("\n\n");
@@ -4836,9 +4953,25 @@ Rules:
               sandbox: settings.agent.sandbox === true,
               maxSteps: settings.agent.maxSteps ?? 32,
               commandTimeoutSeconds: settings.agent.commandTimeoutSeconds ?? 120,
+              worker: `repair ${round}`,
               onActivity: (entry) => {
                 if (signal.aborted) return;
-                this.pushActivity(entry.tool, entry.detail, entry.isError);
+                this.pushActivity(entry);
+              },
+              onThinking: (text) => {
+                if (signal.aborted) return;
+                workerSections = upsertWorkerSection(
+                  workerSections,
+                  `repair-${round}`,
+                  `repair ${round}`,
+                  { reasoning: text },
+                );
+                publishWorkerStream(
+                  this.t("wait.repair", {
+                    current: round,
+                    total: settings.agent.repairRounds ?? 2,
+                  }),
+                );
               },
               onStep: (step, total) => {
                 if (signal.aborted) return;
@@ -5064,6 +5197,7 @@ Rules:
       const activityLog = (this.stream?.activity ?? [])
         .map((entry) => `[${entry.isError ? "✗" : "✓"}] ${entry.tool} · ${entry.detail}`)
         .join("\n");
+      const extras = this.captureStreamExtras();
       this.finishStream();
       const details = [
         this.t("session.summary", { summary: summary || this.t("common.none") }),
@@ -5101,6 +5235,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
         {
           proposalId: proposal.id,
           details,
+          ...extras,
           // Failed checks / incomplete: offer a retry affordance in the chat.
           ...(failed ? { action: "retry-implementation" as const } : {}),
         },
@@ -5197,6 +5332,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       const failedActivityLog = (this.stream?.activity ?? [])
         .map((entry) => `[${entry.isError ? "✗" : "✓"}] ${entry.tool} · ${entry.detail}`)
         .join("\n");
+      const extras = this.captureStreamExtras();
       this.finishStream();
       const retainedLine = retainedNow
         ? retainedNow.edits.length > 0
@@ -5238,6 +5374,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
               ...(retainedNow?.warnings ?? []),
               ...(failedActivityLog ? ["\n---\n" + failedActivityLog] : []),
             ].join("\n") || undefined,
+          ...extras,
           // Acceptance call itself failed with staging retained: offer the
           // acceptance-only re-run. Other failures offer an evidence-fed retry.
           ...(cancelled

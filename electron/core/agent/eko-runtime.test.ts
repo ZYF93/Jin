@@ -356,6 +356,7 @@ describe("runEkoCoder callbacks", () => {
       },
     };
     const events: string[] = [];
+    const activities: Array<Record<string, unknown>> = [];
     const result = await runEkoCoder(
       {
         root,
@@ -386,8 +387,11 @@ describe("runEkoCoder callbacks", () => {
         searchCode: () => [],
         onText: (text) => events.push(`text:${text}`),
         onThinking: (text) => events.push(`thinking:${text}`),
-        onActivity: (entry) =>
-          events.push(`activity:${entry.tool}:${entry.detail}:${entry.isError ? "err" : "ok"}`),
+        worker: "[1/2] Counter",
+        onActivity: (entry) => {
+          activities.push({ ...entry });
+          events.push(`activity:${entry.tool}:${entry.detail}:${entry.isError ? "err" : "ok"}`);
+        },
         onUsage: (usage) => events.push(`usage:${usage.promptTokens}/${usage.completionTokens}`),
       },
       { load: async () => fakeModule as unknown as EkoModule },
@@ -399,6 +403,26 @@ describe("runEkoCoder callbacks", () => {
     expect(events).toContain("activity:read_file:file body:ok");
     expect(events).toContain("activity:error:boom:err");
     expect(events).toContain("usage:10/5");
+    // Structured tool-event payload: full params/result, phase, worker lane.
+    expect(activities).toContainEqual(
+      expect.objectContaining({
+        tool: "read_file",
+        phase: "start",
+        params: { path: "src/counter.ts" },
+        worker: "[1/2] Counter",
+      }),
+    );
+    expect(activities).toContainEqual(
+      expect.objectContaining({
+        tool: "read_file",
+        phase: "result",
+        result: { content: [{ type: "text", text: "file body" }] },
+        worker: "[1/2] Counter",
+      }),
+    );
+    expect(activities).toContainEqual(
+      expect.objectContaining({ tool: "error", phase: "error", result: "boom", isError: true }),
+    );
   });
 });
 
