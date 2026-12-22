@@ -933,6 +933,42 @@ describe("implementation tool priority", () => {
     expect(shellLookupError("pnpm build:app")).toBeNull();
   });
 
+  it("allows pipe-downstream output filters without file operands", () => {
+    // Truncating/filtering check output is not code lookup.
+    expect(shellLookupError("pnpm test 2>&1 | tail -n 50")).toBeNull();
+    expect(shellLookupError("pnpm test | grep -i fail")).toBeNull();
+    expect(shellLookupError('pnpm test | grep -E "fail|error"')).toBeNull();
+    expect(shellLookupError("pnpm build:app | head -20")).toBeNull();
+    expect(shellLookupError("pnpm test | awk '{print $1}'")).toBeNull();
+    expect(shellLookupError("pnpm test | wc -l")).toBeNull();
+    expect(shellLookupError("pnpm test | sort | uniq -c")).toBeNull();
+    expect(shellLookupError("pnpm test | sed -n '1,5p'")).toBeNull();
+    expect(shellLookupError("pnpm test | cut -d: -f1")).toBeNull();
+    expect(shellLookupError("pnpm test | tr 'a-z' 'A-Z'")).toBeNull();
+    expect(shellLookupError("git diff | head -n 100")).toBeNull();
+  });
+
+  it("still rejects filters that read files, standalone or downstream", () => {
+    expect(shellLookupError("pnpm test | tail -n 50 src/session.ts")).toContain("rejected");
+    expect(shellLookupError("pnpm test | grep fail src/session.ts")).toContain("rejected");
+    expect(shellLookupError("pnpm test | grep -f patterns.txt")).toContain("rejected");
+    expect(shellLookupError("pnpm test | awk '{print}' src/session.ts")).toContain("rejected");
+    expect(shellLookupError("pnpm test | wc -l src/session.ts")).toContain("rejected");
+    expect(shellLookupError("pnpm test | sort src/session.ts")).toContain("rejected");
+    expect(shellLookupError("tail -n 50 src/session.ts")).toContain("rejected");
+    // Pipe-only exemption: a bare filter reads stdin, not check output.
+    expect(shellLookupError("grep fail")).toContain("rejected");
+    expect(shellLookupError("pnpm test && tail -n 50")).toContain("rejected");
+    // Redirects and producer-side lookups do not launder a file read.
+    expect(shellLookupError("pnpm test | tail -n 50 < src/session.ts")).toContain("rejected");
+    expect(shellLookupError("grep fail < src/session.ts")).toContain("rejected");
+    expect(shellLookupError("cat src/session.ts | tail -n 5")).toContain("rejected");
+    expect(shellLookupError("echo src/session.ts | xargs cat")).toContain("rejected");
+    expect(
+      shellLookupError(`pnpm test | awk '{while((getline l < "src/session.ts")>0) print l}'`),
+    ).toContain("rejected");
+  });
+
   it("orders architecture/LSP first, rejects unscoped grep, ranges read_file", async () => {
     const root = fixture();
     writeFileSync(

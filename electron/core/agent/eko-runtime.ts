@@ -50,7 +50,7 @@ export const TOOL_HIERARCHY_RULES = [
   "TIER 3 search_code: only for 'how is X already implemented / what can I reuse' after tiers 1-2.",
   "TIER 4 read_file: ONLY exact lines you are about to patch or quote, always with startLine/endLine around the line LSP gave you. Whole-file reads to explore are forbidden.",
   "TIER 5 grep/glob: LAST RESORT for exact strings or genuinely unmapped files tiers 1-4 cannot answer. Every grep/glob call must carry a why argument stating what tiers 1-4 failed to answer, and grep must be scoped with path or glob.",
-  "FORBIDDEN anti-patterns: starting with grep/glob/read_file to explore; reading a whole file to learn its structure; re-searching ownership, boundaries, symbol locations or relations the architecture facts already state; using run_shell (cat/head/tail/grep/rg/find/ls) as a lookup tool — shell is for checks/builds only.",
+  "FORBIDDEN anti-patterns: starting with grep/glob/read_file to explore; reading a whole file to learn its structure; re-searching ownership, boundaries, symbol locations or relations the architecture facts already state; using run_shell (cat/head/tail/grep/rg/find/ls) as a lookup tool — shell is for checks/builds only. Piping check output through a filter without file operands (pnpm test 2>&1 | tail -n 50) is fine; giving that filter a file to read is not.",
   "Correct example: need to change session handling -> architecture(query='session') -> lsp_symbols(path from tier 1) -> read_file(startLine/endLine around the symbol) -> patch. Wrong example: grep('session') across the repo, then read three whole files.",
   "The tool layer enforces this: search_code/read_file/grep/glob are rejected until architecture or an LSP tool has been called in this run, and grep/glob without a why are rejected. Do not fight the gate; call tier 1.",
 ].join("\n");
@@ -78,38 +78,494 @@ export function lookupGateError(toolName: string, consultedPrimary: boolean): st
  * Shell commands that are really code lookup in disguise. run_shell is for
  * checks/builds; letting cat/grep/find through it silently bypasses the
  * whole hierarchy, which is exactly the habit this gate exists to break.
+ *
+ * One narrow exemption: a filter on the downstream side of a pipe with no
+ * file operands only transforms the producer's output (`pnpm test 2>&1 |
+ * tail -n 50`, `... | grep -i fail`) — that is truncating check output,
+ * not reading code. The same filter standalone, after &&/;, with a file
+ * operand, or fed by an input redirect is still a file read and rejected.
  */
 const SHELL_LOOKUP_COMMANDS: ReadonlySet<string> = new Set([
   "cat",
-  "head",
-  "tail",
   "less",
   "more",
-  "grep",
-  "egrep",
-  "fgrep",
-  "rg",
   "ag",
   "ack",
   "find",
   "ls",
   "tree",
-  "wc",
 ]);
 
-export function shellLookupError(command: string): string | null {
-  const segments = command.split(/&&|\|\||;|\|/);
-  for (const segment of segments) {
-    const tokens = segment.trim().split(/\s+/).filter(Boolean);
-    if (tokens.length === 0) continue;
-    const head = tokens[0]!.split("/").pop()!.toLowerCase();
-    const isGitLookup =
-      head === "git" && ["grep", "ls-files", "show", "cat-file"].includes(tokens[1] ?? "");
-    const isSedPrint = head === "sed" && tokens.some((t) => t === "-n" || t.startsWith("-n"));
-    const isAwkPrint = head === "awk";
-    if (SHELL_LOOKUP_COMMANDS.has(head) || isGitLookup || isSedPrint || isAwkPrint) {
-      return `Error: run_shell is for checks/builds, not code lookup ("${head}" rejected). Use architecture(query) first, then lsp_symbols/lsp_diagnostics, then ranged read_file; scoped grep/glob with a why is the last resort.`;
+/** Commands allowed downstream of a pipe when they read only stdin. */
+const SHELL_FILTER_COMMANDS: ReadonlySet<string> = new Set([
+  "head",
+  "tail",
+  "grep",
+  "egrep",
+  "fgrep",
+  "rg",
+  "wc",
+  "sort",
+  "uniq",
+  "cut",
+  "tr",
+  "sed",
+  "awk",
+  "gawk",
+  "mawk",
+  "nawk",
+]);
+
+interface ShellSegment {
+  text: string;
+  /** Separator before this segment: start, a pipe, or &&/||/;/newline. */
+  via: "start" | "pipe" | "other";
+}
+
+/** Split on unquoted &&, ||, ;, newline and pipes, remembering which. */
+function splitShellSegments(command: string): ShellSegment[] {
+  const segments: ShellSegment[] = [];
+  let current = "";
+  let via: ShellSegment["via"] = "start";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quote) {
+      current += ch;
+      if (ch === quote && command[i - 1] !== "\\") quote = null;
+      continue;
     }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < command.length) {
+      current += ch + command[++i];
+      continue;
+    }
+    const two = command.slice(i, i + 2);
+    if (two === "&&" || two === "||") {
+      segments.push({ text: current, via });
+      current = "";
+      via = "other";
+      i++;
+      continue;
+    }
+    if (two === "|&") {
+      segments.push({ text: current, via });
+      current = "";
+      via = "pipe";
+      i++;
+      continue;
+    }
+    if (ch === "|") {
+      segments.push({ text: current, via });
+      current = "";
+      via = "pipe";
+      continue;
+    }
+    if (ch === ";" || ch === "\n") {
+      segments.push({ text: current, via });
+      current = "";
+      via = "other";
+      continue;
+    }
+    current += ch;
+  }
+  segments.push({ text: current, via });
+  return segments;
+}
+
+/** Word tokens of one segment, quotes resolved, redirects kept as tokens. */
+function tokenizeShellSegment(segment: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let hasCurrent = false;
+  let quote: "'" | '"' | null = null;
+  const flush = () => {
+    if (hasCurrent) tokens.push(current);
+    current = "";
+    hasCurrent = false;
+  };
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+      else if (ch === "\\" && quote === '"' && i + 1 < segment.length) current += segment[++i];
+      else current += ch;
+      hasCurrent = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasCurrent = true;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < segment.length) {
+      current += segment[++i];
+      hasCurrent = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      flush();
+      continue;
+    }
+    if (ch === "<" || ch === ">") {
+      // A pure-digit word glued to the operator is an fd number (2>&1),
+      // not an operand; fold it into the redirect token.
+      const fd = /^\d+$/.test(current) ? current : "";
+      if (!fd) flush();
+      current = "";
+      hasCurrent = false;
+      let op = fd;
+      while (i < segment.length && "<>&".includes(segment[i]!)) op += segment[i++];
+      // >&1 / <&0 style: trailing fd digits belong to the operator.
+      while (i < segment.length && /\d/.test(segment[i]!)) op += segment[i++];
+      i--;
+      tokens.push(op);
+      continue;
+    }
+    current += ch;
+    hasCurrent = true;
+  }
+  flush();
+  return tokens;
+}
+
+const isRedirectToken = (token: string): boolean => /^\d*[<>]/.test(token);
+const isInputRedirect = (token: string): boolean => /^\d*</.test(token);
+
+/** Drop wrappers (env/time/command/...) so the real command is checked. */
+function unwrapShellCommand(tokens: string[]): string[] {
+  let rest = tokens;
+  for (;;) {
+    const first = (rest[0] ?? "").replace(/^[({]+/, "");
+    const head = first.split("/").pop()!.toLowerCase();
+    if (first === "" && rest.length > 1) {
+      rest = rest.slice(1);
+      continue;
+    }
+    if (!["env", "command", "time", "nice", "stdbuf", "sudo", "nohup"].includes(head)) {
+      return first === rest[0] ? rest : [first, ...rest.slice(1)];
+    }
+    rest = rest.slice(1);
+    // Skip the wrapper's own flags and VAR=value assignments; flags that
+    // take a separate argument consume the next token too.
+    while (rest.length > 0) {
+      const token = rest[0]!;
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) {
+        rest = rest.slice(1);
+      } else if (["-u", "-g", "-n", "-i", "-o", "-e", "--unset"].includes(token)) {
+        rest = rest.slice(2);
+      } else if (token.startsWith("-") && token.length > 1) {
+        rest = rest.slice(1);
+      } else {
+        break;
+      }
+    }
+  }
+}
+
+interface FilterArgSpec {
+  /** Short options that consume an argument (attached or next token). */
+  shortArg: string;
+  longArg: ReadonlySet<string>;
+  /** Options that read/write files or execute: never a pure stdin filter. */
+  dangerousShort: string;
+  dangerousLong: ReadonlySet<string>;
+  /** Short option supplying the pattern/script (-e), if any. */
+  patternShort?: string;
+  patternLong?: string;
+}
+
+const FILTER_ARG_SPECS: Record<string, FilterArgSpec> = {
+  head: {
+    shortArg: "nc",
+    longArg: new Set(["lines", "bytes"]),
+    dangerousShort: "",
+    dangerousLong: new Set(),
+  },
+  tail: {
+    shortArg: "ncs",
+    longArg: new Set(["lines", "bytes", "sleep-interval", "pid", "max-unchanged-stats"]),
+    dangerousShort: "fF",
+    dangerousLong: new Set(["follow", "retry"]),
+  },
+  grep: {
+    shortArg: "emABCDd",
+    longArg: new Set([
+      "regexp",
+      "max-count",
+      "after-context",
+      "before-context",
+      "context",
+      "devices",
+      "directories",
+      "label",
+    ]),
+    dangerousShort: "frR",
+    dangerousLong: new Set([
+      "file",
+      "recursive",
+      "dereference-recursive",
+      "exclude-from",
+      "include",
+      "exclude",
+      "exclude-dir",
+    ]),
+    patternShort: "e",
+    patternLong: "regexp",
+  },
+  rg: {
+    shortArg: "emABCDgtTjMr",
+    longArg: new Set([
+      "regexp",
+      "max-count",
+      "after-context",
+      "before-context",
+      "context",
+      "glob",
+      "iglob",
+      "type",
+      "type-not",
+      "threads",
+      "max-columns",
+      "max-depth",
+      "replace",
+    ]),
+    dangerousShort: "f",
+    dangerousLong: new Set(["file", "files", "pre", "pre-glob"]),
+    patternShort: "e",
+    patternLong: "regexp",
+  },
+  wc: {
+    shortArg: "",
+    longArg: new Set(),
+    dangerousShort: "",
+    dangerousLong: new Set(["files0-from"]),
+  },
+  sort: {
+    shortArg: "ktST",
+    longArg: new Set([
+      "key",
+      "field-separator",
+      "buffer-size",
+      "parallel",
+      "temporary-directory",
+      "sort",
+    ]),
+    dangerousShort: "o",
+    dangerousLong: new Set(["output", "random-source", "compress-program", "files0-from"]),
+  },
+  uniq: {
+    shortArg: "fsw",
+    longArg: new Set(["skip-fields", "skip-chars", "check-chars"]),
+    dangerousShort: "",
+    dangerousLong: new Set(),
+  },
+  cut: {
+    shortArg: "dfcb",
+    longArg: new Set(["delimiter", "fields", "characters", "bytes", "output-delimiter"]),
+    dangerousShort: "",
+    dangerousLong: new Set(),
+  },
+  tr: { shortArg: "", longArg: new Set(), dangerousShort: "", dangerousLong: new Set() },
+  sed: {
+    shortArg: "el",
+    longArg: new Set(["expression", "line-length"]),
+    dangerousShort: "fi",
+    dangerousLong: new Set(["file", "in-place"]),
+    patternShort: "e",
+    patternLong: "expression",
+  },
+  awk: {
+    shortArg: "FvW",
+    longArg: new Set(["field-separator", "variable", "assign", "source"]),
+    dangerousShort: "fEi",
+    dangerousLong: new Set(["file", "exec", "include"]),
+    patternLong: "source",
+  },
+};
+FILTER_ARG_SPECS.egrep = FILTER_ARG_SPECS.grep!;
+FILTER_ARG_SPECS.fgrep = FILTER_ARG_SPECS.grep!;
+FILTER_ARG_SPECS.gawk = FILTER_ARG_SPECS.awk!;
+FILTER_ARG_SPECS.mawk = FILTER_ARG_SPECS.awk!;
+FILTER_ARG_SPECS.nawk = FILTER_ARG_SPECS.awk!;
+
+/**
+ * True when a pipe-downstream filter reads only stdin: no file operands,
+ * no input redirect, no file-reading/executing options. Anything the
+ * parser cannot account for counts as a file read (fail closed).
+ */
+function isStdinOnlyFilter(head: string, args: string[]): boolean {
+  const spec = FILTER_ARG_SPECS[head];
+  if (!spec) return false;
+  const operands: string[] = [];
+  let patternFromOption = false;
+  let optionsDone = false;
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]!;
+    if (isRedirectToken(token)) {
+      if (isInputRedirect(token)) return false;
+      // Output redirect: skip its target word when not glued to the op.
+      if (/^\d*>>?$/.test(token)) i++;
+      continue;
+    }
+    if (!optionsDone && token === "--") {
+      optionsDone = true;
+      continue;
+    }
+    if (!optionsDone && /^[-+]\d+$/.test(token) && (head === "head" || head === "tail")) {
+      continue; // old-style -50 / +50 line count
+    }
+    if (!optionsDone && token.startsWith("--") && token.length > 2) {
+      const eq = token.indexOf("=");
+      const name = eq === -1 ? token.slice(2) : token.slice(2, eq);
+      if (spec.dangerousLong.has(name)) return false;
+      if (name === spec.patternLong) patternFromOption = true;
+      if (spec.longArg.has(name) && eq === -1) {
+        if (i + 1 >= args.length) return false;
+        i++;
+      }
+      continue;
+    }
+    if (!optionsDone && token.startsWith("-") && token.length > 1) {
+      let consumedNext = false;
+      for (let j = 1; j < token.length; j++) {
+        const flag = token[j]!;
+        if (spec.dangerousShort.includes(flag)) return false;
+        if (flag === spec.patternShort) patternFromOption = true;
+        if (spec.shortArg.includes(flag)) {
+          // Rest of the token is the argument, else the next token is.
+          if (j === token.length - 1) {
+            if (i + 1 >= args.length) return false;
+            consumedNext = true;
+          }
+          break;
+        }
+      }
+      if (consumedNext) i++;
+      continue;
+    }
+    operands.push(token);
+  }
+
+  const stdinOnly = (list: string[]) => list.every((operand) => operand === "-");
+  switch (head) {
+    case "tr":
+      return true; // operands are character sets, never files
+    case "grep":
+    case "egrep":
+    case "fgrep":
+    case "rg":
+      // One operand is the pattern; a second (other than "-" stdin) is a file.
+      if (patternFromOption) return stdinOnly(operands);
+      return operands.length === 1 || (operands.length === 2 && operands[1] === "-");
+    case "awk":
+    case "gawk":
+    case "mawk":
+    case "nawk": {
+      const rest = patternFromOption ? operands : operands.slice(1);
+      if (!patternFromOption && operands.length === 0) return false;
+      const program = patternFromOption ? "" : operands[0]!;
+      // getline/system() inside the program reads files / runs commands
+      // no matter what stdin holds.
+      if (/\bgetline\b|\bsystem\s*\(/.test(program)) return false;
+      return rest.every((operand) => operand === "-" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(operand));
+    }
+    case "sed": {
+      const rest = patternFromOption ? operands : operands.slice(1);
+      if (!patternFromOption && operands.length === 0) return false;
+      const script = patternFromOption ? "" : operands[0]!;
+      // r/w/e commands and s///e, s///w reach files or execute.
+      if (/(^|[;{}])\s*[rRwWe]\s/.test(script)) return false;
+      if (/\/[a-z]*[ew](\s|;|$)/.test(script)) return false;
+      return stdinOnly(rest);
+    }
+    default:
+      // head/tail/wc/sort/uniq/cut: every operand is an input file.
+      return stdinOnly(operands);
+  }
+}
+
+/** Inner commands of $(...), <(...), >(...) and `...` substitutions. */
+function shellSubstitutions(command: string): string[] {
+  const inners: string[] = [];
+  let inSingle = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (ch === "'" && command[i - 1] !== "\\") {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (inSingle) continue;
+    if (ch === "`") {
+      const end = command.indexOf("`", i + 1);
+      if (end !== -1) {
+        inners.push(command.slice(i + 1, end));
+        i = end;
+      }
+      continue;
+    }
+    if ((ch === "$" || ch === "<" || ch === ">") && command[i + 1] === "(") {
+      let depth = 1;
+      let j = i + 2;
+      for (; j < command.length && depth > 0; j++) {
+        if (command[j] === "(") depth++;
+        else if (command[j] === ")") depth--;
+      }
+      inners.push(command.slice(i + 2, depth === 0 ? j - 1 : j));
+      i = j - 1;
+    }
+  }
+  return inners;
+}
+
+export function shellLookupError(command: string): string | null {
+  // A lookup hidden in a substitution is still a lookup, wherever it sits.
+  for (const inner of shellSubstitutions(command)) {
+    const innerError = shellLookupError(inner);
+    if (innerError) return innerError;
+  }
+  const segments = splitShellSegments(command);
+  let previousHadCommand = false;
+  for (const segment of segments) {
+    const tokens = unwrapShellCommand(tokenizeShellSegment(segment.text));
+    if (tokens.length === 0) {
+      previousHadCommand = false;
+      continue;
+    }
+    const head = tokens[0]!.split("/").pop()!.toLowerCase();
+    const args = tokens.slice(1);
+    const reject = () =>
+      `Error: run_shell is for checks/builds, not code lookup ("${head}" rejected). Piping check output through a filter without file operands is fine (pnpm test 2>&1 | tail -n 50); reading files through shell is not. Use architecture(query) first, then lsp_symbols/lsp_diagnostics, then ranged read_file; scoped grep/glob with a why is the last resort.`;
+
+    if (head === "xargs") {
+      // xargs turns stdin lines into arguments: `... | xargs cat` reads
+      // the files named upstream, and -a reads the list from a file.
+      const inner = unwrapShellCommand(args.filter((token) => !token.startsWith("-")));
+      const innerHead = (inner[0] ?? "").split("/").pop()!.toLowerCase();
+      if (
+        args.some((token) => token === "-a" || token.startsWith("--arg-file")) ||
+        SHELL_LOOKUP_COMMANDS.has(innerHead) ||
+        SHELL_FILTER_COMMANDS.has(innerHead)
+      ) {
+        return reject();
+      }
+      previousHadCommand = true;
+      continue;
+    }
+
+    const isGitLookup =
+      head === "git" && ["grep", "ls-files", "show", "cat-file"].includes(args[0] ?? "");
+    if (SHELL_LOOKUP_COMMANDS.has(head) || isGitLookup) return reject();
+
+    if (SHELL_FILTER_COMMANDS.has(head)) {
+      const downstreamOfPipe = segment.via === "pipe" && previousHadCommand;
+      if (!downstreamOfPipe || !isStdinOnlyFilter(head, args)) return reject();
+    }
+    previousHadCommand = true;
   }
   return null;
 }
