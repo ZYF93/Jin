@@ -1325,6 +1325,16 @@ function registerIpcHandlers(): void {
       ),
   );
 
+  ipcMain.handle(
+    IPC_CHANNELS.cancelVersion,
+    async (_event, versionId: unknown): Promise<AppState> => {
+      if (typeof versionId !== "string" || !versionId) {
+        throw new Error(t("error.unknownVersionShort"));
+      }
+      return requireSession().cancelVersion(versionId);
+    },
+  );
+
   ipcMain.handle(IPC_CHANNELS.deleteChatMessage, (_event, id: unknown): AppState => {
     if (typeof id !== "string" || !id) throw new Error(t("error.messageIdString"));
     return requireSession().deleteMessage(id);

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import type { ArchDiff } from "../../shared/arch/diff";
 import type { ArchNode, ArchSnapshot } from "../../shared/ledger/types";
 import type { ProposalView } from "../../shared/ipc";
-import { buildArchitectureGraph, type GraphReplay } from "./graph";
+import { buildArchitectureGraph, resolveReviewFocus, type GraphReplay } from "./graph";
 
 const STAMP = "2026-01-01T00:00:00.000Z";
 
@@ -345,5 +345,43 @@ describe("buildArchitectureGraph", () => {
     const unfocused = buildArchitectureGraph(graph, null, {}, null);
     expect(unfocused.focus).toBeNull();
     expect(unfocused.nodes.map((item) => item.id).sort()).toEqual(["l0:a", "l0:b", "l0:c"]);
+  });
+
+  it("edges never intercept module clicks", () => {
+    const graph = snapshot([l0A, l0B]);
+    graph.edges = {
+      "edge:a-b": {
+        id: "edge:a-b",
+        from: "l0:a",
+        to: "l0:b",
+        kind: "depends_on",
+        metadata: {},
+        introducedIn: "v1",
+      },
+    };
+    const model = buildArchitectureGraph(graph, null, {}, null);
+    expect(model.edges).toHaveLength(1);
+    expect(model.edges[0]?.selectable).toBe(false);
+    expect(model.edges[0]?.focusable).toBe(false);
+    expect(model.edges[0]?.interactionWidth).toBe(0);
+  });
+
+  it("resolves review focus through ancestors and facet owners", () => {
+    expect(resolveReviewFocus(fullSnapshot.nodes, "l1:a1")).toEqual({
+      visibleId: "l1:a1",
+      expandIds: ["l0:a"],
+      showFacets: false,
+    });
+    expect(resolveReviewFocus(fullSnapshot.nodes, "fact:a1")).toEqual({
+      visibleId: "l1:a1",
+      expandIds: ["l0:a"],
+      showFacets: true,
+    });
+    expect(resolveReviewFocus(fullSnapshot.nodes, "l0:b")).toEqual({
+      visibleId: "l0:b",
+      expandIds: ["l0:b"],
+      showFacets: false,
+    });
+    expect(resolveReviewFocus(fullSnapshot.nodes, "missing")).toBeNull();
   });
 });

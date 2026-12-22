@@ -4533,10 +4533,9 @@ export class ProjectSession {
       const ekoSystem = `You are Jin's implementation agent running inside Eko. The architecture has already been approved by a human; code must conform to it.
 Rules:
 - Start by writing a todo_write list covering the implementation steps; keep it updated as you work (mark exactly one item in_progress).
-- Use architecture to re-read the approved L0/L1/facet graph and structural ops before editing.
-- Use lsp_symbols to list the symbols a file defines before reading it; it is faster and token-cheaper than read_file for "what's in this file?". Use lsp_diagnostics to check for type errors in the files you are editing — do not run the full typecheck just to find out about problems in one file.
-- Use grep for exact string/import lookups and glob to discover files; use search_code to find reusable existing implementations before writing new code.
-- Use read_file to inspect current source. Use apply_patch for existing files; every edit is a unified diff and is staged virtually.
+- TOOL HIERARCHY (strict): (1) architecture facts — the task already carries the approved L0/L1/facet graph, ops, touches, ReusePlan and symbol-narrowed source context; query the architecture tool by module/file/symbol to match existing facts. (2) lsp_symbols / lsp_diagnostics for symbol locations and file problems. (3) search_code for reusable implementations. (4) read_file ONLY for exact lines you are about to patch, with startLine/endLine around the symbol LSP located. (5) grep/glob are last resorts for genuinely unmapped text/files and must be scoped to approved paths — unscoped search is rejected.
+- Never re-read or re-search what the architecture facts, LSP index, or injected context already answer (file ownership, module boundaries, symbol locations, relations). Reading whole files to "explore" wastes the architecture layer and the step budget.
+- Use apply_patch for existing files; every edit is a unified diff and is staged virtually.
 - Keep unified-diff hunk line counts exact. Never use placeholder hunk headers; if apply_patch rejects a patch, regenerate it from the current file contents.
 - Use write_file only for new files or when a patch cannot represent the change.
 - Use delete_file for approved removals. All edits are staged virtually; they are applied atomically after the run.
@@ -5695,6 +5694,77 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       } catch {
         // Keep the restored state even if the follow-up scan is skipped.
       }
+      this.emitState();
+      return this.getState();
+    } finally {
+      operation.release();
+    }
+  }
+
+  /**
+   * Cancel an approved-but-unimplemented version, or roll back an
+   * implemented one. A cancelled implementation run used to leave the
+   * version in pending_implementation forever with no exit but retry.
+   * Cancelling appends a `cancelled` decision: fold stops applying the
+   * version's ops, retained staging is dropped, disk code is untouched.
+   * Rolling back an implemented version first restores its checkpoint;
+   * without one it refuses instead of withdrawing architecture over
+   * code that is still there.
+   */
+  async cancelVersion(versionId: string): Promise<AppState> {
+    this.assertWalWritable();
+    const operation = this.acquireOperation("undo");
+    try {
+      const version = this.snapshot.versions[versionId];
+      if (!version) throw new Error(this.t("error.unknownVersionShort"));
+      const implemented = version.status === "implemented" || version.status === "verified";
+      const pending = version.status === "pending_implementation" || version.status === "approved";
+      if (!pending && !implemented) {
+        throw new Error(this.t("error.versionNotCancellable"));
+      }
+      let restoredFiles = 0;
+      if (implemented) {
+        const checkpoint = this.checkpoints.get(versionId);
+        if (!checkpoint) throw new Error(this.t("error.rollbackNoCheckpoint"));
+        const result = await restoreCheckpoint(this.root, checkpoint.hash);
+        restoredFiles = result.restored;
+        this.checkpoints.delete(versionId);
+        if (this.lastCheckpointVersionId === versionId) this.lastCheckpointVersionId = null;
+      }
+      const createdAt = nowIso();
+      const diffHash = version.diffHash ?? hashSnapshot(this.snapshot);
+      const payload: Decision = {
+        id: ulid(),
+        versionId,
+        decision: implemented ? "rolled_back" : "cancelled",
+        by: this.currentActor(),
+        note: implemented ? "Rolled back by user" : "Cancelled by user",
+        baseHash: version.baseHash ?? hashSnapshot(this.snapshot),
+        targetHash: version.targetHash ?? hashSnapshot(this.snapshot),
+        diffHash,
+        signature: this.signature(versionId, diffHash, createdAt),
+        createdAt,
+      };
+      const record = makeDecisionRecord(
+        this.recordBase(versionId, walHeads(this.records)),
+        payload,
+      );
+      appendRecord(walPath(this.root), record);
+      this.localWrites.add(record.id);
+      this.retainedImplementations.delete(versionId);
+      if (this.proposal?.id === versionId) this.setProposal(null);
+      this.refreshFromWal();
+      this.recordTaskMetric({ kind: "undo", versionId });
+      this.addMessage(
+        "system",
+        "text",
+        implemented
+          ? this.t("session.versionRolledBack", {
+              ordinal: version.ordinal ?? "?",
+              files: restoredFiles,
+            })
+          : this.t("session.versionCancelled", { ordinal: version.ordinal ?? "?" }),
+      );
       this.emitState();
       return this.getState();
     } finally {

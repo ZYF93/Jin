@@ -159,13 +159,15 @@ export type VersionStatus =
   | "implemented"
   | "verified"
   | "rejected"
+  | "cancelled"
+  | "rolled_back"
   | "superseded"
   | "conflicted";
 
 export interface Decision {
   id: string;
   versionId: string;
-  decision: "approved" | "rejected";
+  decision: "approved" | "rejected" | "cancelled" | "rolled_back";
   by: Actor;
   note: string;
   /** Hash of the snapshot the reviewer saw, for audit. */

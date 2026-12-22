@@ -40,6 +40,7 @@ import type {
 import { buildDemoGraph } from "../lib/demo-graph";
 import {
   buildArchitectureGraph,
+  resolveReviewFocus,
   type ArchGraphNode,
   type ExpandedL0,
   type GraphReplay,
@@ -103,6 +104,7 @@ function ArchitectureNodeView({ data, selected }: NodeProps<ArchGraphNode>) {
       <div
         className={[
           "arch-region",
+          data.expandable ? "is-expandable" : "",
           level,
           selected ? "is-selected" : "",
           data.expanded ? "is-expanded" : "",
@@ -168,6 +170,7 @@ function ArchitectureNodeView({ data, selected }: NodeProps<ArchGraphNode>) {
     <div
       className={[
         "arch-node",
+        data.expandable ? "is-expandable" : "",
         level,
         selected ? "is-selected" : "",
         data.expanded ? "is-expanded" : "",
@@ -975,6 +978,8 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
   const versionReplayLoading = useJin((state) => state.versionReplayLoading);
   const versionReplayError = useJin((state) => state.versionReplayError);
   const selectVersion = useJin((state) => state.selectVersion);
+  const reviewFocusRequest = useJin((state) => state.reviewFocusRequest);
+  const setReviewSelectedNode = useJin((state) => state.setReviewSelectedNode);
   const [localExpanded, setLocalExpanded] = useState<ExpandedL0>({});
   const [localSelectedNodeId, setLocalSelectedNodeId] = useState<string | null>(null);
   const [localFocusNodeId, setLocalFocusNodeId] = useState<string | null>(null);
@@ -1133,6 +1138,30 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
     }, 40);
     return () => window.clearTimeout(timer);
   }, [centerNodeId, getInternalNode, getViewport, setCenter]);
+  // Review sidebar → canvas: expand ancestors, select, and center the
+  // module the reviewer clicked on the left of the review dialog.
+  const handledReviewFocus = useRef(0);
+  useEffect(() => {
+    if (!compact || !reviewFocusRequest) return;
+    if (handledReviewFocus.current === reviewFocusRequest.nonce) return;
+    handledReviewFocus.current = reviewFocusRequest.nonce;
+    const nodes = {
+      ...proposal?.baseSnapshot.nodes,
+      ...proposal?.targetSnapshot.nodes,
+    };
+    const target = resolveReviewFocus(nodes, reviewFocusRequest.nodeId);
+    if (!target) return;
+    if (target.expandIds.length > 0) {
+      setLocalExpanded((current) => ({
+        ...current,
+        ...Object.fromEntries(target.expandIds.map((id) => [id, true as const])),
+      }));
+    }
+    if (target.showFacets) setShowFacets(true);
+    setLocalSelectedNodeId(target.visibleId);
+    // Center after the expansion layout lands.
+    window.setTimeout(() => setCenterNodeId(target.visibleId), 90);
+  }, [compact, proposal, reviewFocusRequest]);
   const reviewing = model.mode !== "live";
   const targetSnapshot = demo?.snapshot ?? graphSnapshot(app, replayGraph);
   const allL0Ids = useMemo(
@@ -1234,13 +1263,17 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
             zoomOnDoubleClick={false}
             onNodeClick={(_event, node) => {
               setSelectedNode(node.id);
+              if (compact) setReviewSelectedNode(node.id);
               if (node.data.node.level === "L0" && node.data.expandable) {
                 const willExpand = !expandedL0[node.id];
                 toggleExpandedL0(node.id);
                 if (willExpand) setCenterNodeId(node.id);
               }
             }}
-            onPaneClick={() => setSelectedNode(null)}
+            onPaneClick={() => {
+              setSelectedNode(null);
+              if (compact) setReviewSelectedNode(null);
+            }}
             proOptions={{ hideAttribution: true }}
           >
             <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="var(--border)" />

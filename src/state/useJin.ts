@@ -97,6 +97,10 @@ interface JinStore {
   page: AppPage;
   commandOpen: boolean;
   reviewOpen: boolean;
+  /** Node selected in the review dialog, synced both ways with the canvas. */
+  reviewSelectedNodeId: string | null;
+  /** Sidebar click asking the review canvas to expand + center a module. */
+  reviewFocusRequest: { nodeId: string; nonce: number } | null;
   selectedVersionId: string | null;
   versionReplay: VersionReplay | null;
   versionReplayLoading: boolean;
@@ -264,6 +268,10 @@ interface JinStore {
   setSettingsCategory: (category: SettingsCategory) => void;
   setCommandOpen: (open: boolean) => void;
   setReviewOpen: (open: boolean) => void;
+  focusReviewNode: (nodeId: string) => void;
+  setReviewSelectedNode: (nodeId: string | null) => void;
+  /** Cancel a pending-implementation version / roll back an implemented one. */
+  cancelVersion: (versionId: string) => Promise<void>;
   selectVersion: (versionId: string | null) => Promise<void>;
   handleMenu: (action: MenuAction) => void;
 }
@@ -364,6 +372,8 @@ export const useJin = create<JinStore>((set, get) => {
       patch.versionReplayError = null;
       patch.selectedNodeId = null;
       patch.focusNodeId = null;
+      patch.reviewSelectedNodeId = null;
+      patch.reviewFocusRequest = null;
     }
     if (newProposal || reviewEnded) patch.reviewOpen = false;
     if (projectChanged) {
@@ -451,6 +461,8 @@ export const useJin = create<JinStore>((set, get) => {
     page: "workspace",
     commandOpen: false,
     reviewOpen: false,
+    reviewSelectedNodeId: null,
+    reviewFocusRequest: null,
     selectedVersionId: null,
     versionReplay: null,
     versionReplayLoading: false,
@@ -833,6 +845,10 @@ export const useJin = create<JinStore>((set, get) => {
         window.jin.deleteConstraint(id),
       );
       if (app) notify("info", t("toast.constraintDeleted"));
+    },
+
+    cancelVersion: async (versionId) => {
+      await execute(t("busy.restoring"), () => window.jin.cancelVersion(versionId));
     },
 
     retryImplementation: async (versionId) => {
@@ -1401,6 +1417,14 @@ export const useJin = create<JinStore>((set, get) => {
     setCommandOpen: (open) => set({ commandOpen: open }),
 
     setReviewOpen: (open) => set({ reviewOpen: open }),
+
+    focusReviewNode: (nodeId) =>
+      set((state) => ({
+        reviewSelectedNodeId: nodeId,
+        reviewFocusRequest: { nodeId, nonce: (state.reviewFocusRequest?.nonce ?? 0) + 1 },
+      })),
+
+    setReviewSelectedNode: (nodeId) => set({ reviewSelectedNodeId: nodeId }),
 
     selectVersion: async (versionId) => {
       if (!versionId) {

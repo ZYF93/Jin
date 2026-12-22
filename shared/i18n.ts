@@ -75,6 +75,8 @@ const en = {
   "status.verified": "Verified",
   "status.superseded": "Superseded",
   "status.conflicted": "Conflicted",
+  "status.cancelled": "Cancelled",
+  "status.rolled_back": "Rolled back",
   "change.added": "Added",
   "change.removed": "Removed",
   "change.modified": "Modified",
@@ -166,6 +168,12 @@ const en = {
   "intent.amend": "Amend architecture",
   "intent.implement": "Implement version",
   "intent.reRun": "Re-run implementation",
+  "intent.cancelVersion": "Cancel this version",
+  "intent.rollbackVersion": "Roll back this version",
+  "intent.cancelVersionHint":
+    "Withdraw this approved-but-unimplemented version: its architecture changes stop applying and retained staging is dropped. Code on disk is not touched.",
+  "intent.rollbackVersionHint":
+    "Restore the pre-implementation checkpoint and withdraw this version's architecture changes.",
   "intent.unknownIntent": "Unknown intent",
   "intent.implCommit": "Implementation {commit}",
   "intent.uncommitted": "(uncommitted)",
@@ -342,6 +350,14 @@ const en = {
     "Restored {files} file(s) from the pre-implementation checkpoint {hash}. HEAD was not moved — review the working tree and commit or discard.",
   "error.noCheckpoint":
     "No checkpoint is available for this session. Checkpoints are created before each implementation when the project is a Git repository.",
+  "session.versionCancelled":
+    "Version {ordinal} cancelled: its architecture changes no longer apply and retained staging was dropped. Code on disk was not touched.",
+  "session.versionRolledBack":
+    "Version {ordinal} rolled back: checkpoint restored ({files} file(s)) and its architecture changes no longer apply.",
+  "error.versionNotCancellable":
+    "Only an approved pending-implementation version can be cancelled, or an implemented version rolled back.",
+  "error.rollbackNoCheckpoint":
+    "No pre-implementation checkpoint is available for this version (for example after a restart), so code cannot be rolled back safely. The version was NOT withdrawn; use git to revert the code first.",
   "chat.historical": "historical",
   "chat.cancelAgent": "Cancel agent",
   "chat.streamPlanning": "Planning the turn…",
@@ -436,6 +452,7 @@ const en = {
   "reviewbar.requestChanges": "Request changes",
 
   "review.title": "Architecture review",
+  "review.focusInGraph": "Focus this module in the architecture graph",
   "review.subtitle": "Intent, graph diff, and risks. Never a code diff.",
   "review.pending": "{ordinal} pending approval",
   "review.staleBannerStrong": "This review is stale.",
@@ -1744,6 +1761,8 @@ const zh: Record<MessageKey, string> = {
   "status.verified": "已验证",
   "status.superseded": "已取代",
   "status.conflicted": "冲突",
+  "status.cancelled": "已取消",
+  "status.rolled_back": "已回滚",
   "change.added": "新增",
   "change.removed": "删除",
   "change.modified": "修改",
@@ -1834,6 +1853,11 @@ const zh: Record<MessageKey, string> = {
   "intent.amend": "修正架构",
   "intent.implement": "实现版本",
   "intent.reRun": "重新运行实现",
+  "intent.cancelVersion": "取消这一版",
+  "intent.rollbackVersion": "回滚这一版",
+  "intent.cancelVersionHint":
+    "撤回这个已批准未实现的版本：其架构变更不再生效，保留的暂存会被丢弃。不动磁盘上的代码。",
+  "intent.rollbackVersionHint": "恢复实现前的检查点，并撤回这一版的架构变更。",
   "intent.unknownIntent": "未知意图",
   "intent.implCommit": "实现 {commit}",
   "intent.uncommitted": "（未提交）",
@@ -1993,6 +2017,13 @@ const zh: Record<MessageKey, string> = {
   "session.checkpointRestored":
     "已从实现前检查点 {hash} 恢复 {files} 个文件。HEAD 未移动——请检查工作区后自行提交或丢弃。",
   "error.noCheckpoint": "当前会话没有可用检查点。项目为 Git 仓库时，每次实现前都会自动创建检查点。",
+  "session.versionCancelled":
+    "版本 {ordinal} 已取消：其架构变更不再生效，保留的暂存已丢弃。未动磁盘上的代码。",
+  "session.versionRolledBack":
+    "版本 {ordinal} 已回滚：检查点已恢复（{files} 个文件），其架构变更不再生效。",
+  "error.versionNotCancellable": "只有已批准待实现的版本可以取消，或已实现的版本可以回滚。",
+  "error.rollbackNoCheckpoint":
+    "这一版没有可用的实现前检查点（例如重启后），无法安全回滚代码。版本未撤回；请先用 git 回退代码。",
   "chat.historical": "历史",
   "chat.cancelAgent": "取消 Agent",
   "chat.streamPlanning": "正在规划本轮…",
@@ -2080,6 +2111,7 @@ const zh: Record<MessageKey, string> = {
   "reviewbar.requestChanges": "请求修改",
 
   "review.title": "架构审阅",
+  "review.focusInGraph": "在架构图中聚焦此模块",
   "review.subtitle": "意图、图差异与风险，不展示代码差异。",
   "review.pending": "{ordinal} 待批准",
   "review.staleBannerStrong": "此审阅已过期。",

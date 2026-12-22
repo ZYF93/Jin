@@ -976,6 +976,7 @@ export const IPC_CHANNELS = {
   listModels: "jin:list-models",
   mcpCall: "jin:mcp-call",
   undoImplementation: "jin:undo-implementation",
+  cancelVersion: "jin:cancel-version",
   deleteChatMessage: "jin:delete-chat-message",
   gitStatus: "jin:git-status",
   gitInit: "jin:git-init",
@@ -1133,6 +1134,8 @@ export interface JinBridge {
   listModels(request: ProviderModelRequest): Promise<ProviderModelCatalog>;
   mcpCall(server: string, tool: string, args?: Record<string, unknown>): Promise<McpCallResult>;
   undoImplementation(versionId?: string): Promise<AppState>;
+  /** Cancel a pending-implementation version or roll back an implemented one. */
+  cancelVersion(versionId: string): Promise<AppState>;
   /**
    * Recall a chat message: drop it from the visible history and rewind the
    * planner conversation to the turn before it. No version or WAL is touched.

@@ -736,6 +736,18 @@ select.field {
   cursor: grabbing;
 }
 
+/* Edges annotate relationships; they must never intercept module clicks. */
+.react-flow__edge,
+.react-flow__edge-interaction,
+.react-flow__edge-label {
+  pointer-events: none !important;
+}
+
+.arch-node.is-expandable,
+.arch-region.is-expandable .arch-region-head {
+  cursor: pointer;
+}
+
 .react-flow__node {
   font-family: var(--font-ui);
 }

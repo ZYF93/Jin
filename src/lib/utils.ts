@@ -549,6 +549,8 @@ export function statusLabel(status: VersionStatus): string {
     approved: "status.approved",
     pending_implementation: "status.pending_implementation",
     rejected: "status.rejected",
+    cancelled: "status.cancelled",
+    rolled_back: "status.rolled_back",
     implemented: "status.implemented",
     verified: "status.verified",
     superseded: "status.superseded",
@@ -583,6 +585,8 @@ export function statusTone(
     case "conflicted":
       return "danger";
     case "rejected":
+    case "cancelled":
+    case "rolled_back":
       return "muted";
     default:
       return "muted";

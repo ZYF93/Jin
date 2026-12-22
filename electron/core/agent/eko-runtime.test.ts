@@ -14,6 +14,7 @@ import type { ArchNode, ArchSnapshot, Intent } from "../../../shared/ledger/type
 import { emptySnapshot } from "../arch/snapshot";
 import { resilientProviderFetch } from "./provider";
 import {
+  architectureFactLookup,
   architectureSummary,
   ekoLlmConfig,
   MAX_STAGED_BYTES,
@@ -896,5 +897,102 @@ describe("StagedWorkspace seeding and materialization", () => {
       }),
     ).rejects.toThrow("checks exploded");
     expect(readFileSync(join(root, "src/counter.ts"), "utf8")).toContain("count = 0");
+  });
+});
+
+describe("implementation tool priority", () => {
+  it("architecture facts match by file/symbol without reading source", () => {
+    const snapshot = emptySnapshot();
+    const node = archNode("n1", "Counter", "src/counter.ts");
+    node.symbol = "count";
+    snapshot.nodes = { n1: node };
+    const out = architectureFactLookup(snapshot, null, "counter.ts");
+    expect(out).toContain("Counter");
+    expect(out).toContain("symbol=count");
+    expect(architectureFactLookup(snapshot, null, "nope")).toContain("No architecture fact");
+  });
+
+  it("orders architecture/LSP first, rejects unscoped grep, ranges read_file", async () => {
+    const root = fixture();
+    writeFileSync(
+      join(root, "src", "big.ts"),
+      Array.from({ length: 500 }, (_, i) => `export const v${i} = ${i};`).join("\n"),
+      "utf8",
+    );
+    let captured: Array<{
+      name: string;
+      execute: (
+        a: Record<string, unknown>,
+      ) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
+    }> = [];
+    const fakeModule = {
+      config: {},
+      Agent: class {
+        constructor(options: { tools: typeof captured }) {
+          captured = options.tools;
+        }
+      },
+      buildSimpleAgentWorkflow: (input: { taskId: string }) => ({ taskId: input.taskId }),
+      Eko: class {
+        constructor() {}
+        async initContext(): Promise<void> {}
+        async execute(): Promise<{ success: boolean; stopReason: string; result: string }> {
+          return { success: true, stopReason: "complete", result: "ok" };
+        }
+        abortTask(): void {}
+        deleteTask(): void {}
+      },
+    };
+    await runEkoCoder(
+      {
+        root,
+        provider: {
+          kind: "openai-compatible",
+          baseUrl: "http://127.0.0.1:8787/v1",
+          model: "mock-model",
+          apiKey: "test",
+        },
+        system: "",
+        task: "t",
+        temperature: 0,
+        maxTokens: 100,
+        signal: new AbortController().signal,
+        snapshot: emptySnapshot(),
+        intent: {
+          id: "intent",
+          versionId: "version",
+          title: "x",
+          goal: "y",
+          tasks: [],
+          nodeIntents: [],
+          author: { id: "actor", kind: "user", name: "Tester", email: "" },
+          createdAt: new Date().toISOString(),
+        },
+        ops: [],
+        reusePlan: null,
+        searchCode: () => [],
+      },
+      { load: async () => fakeModule as unknown as EkoModule },
+    );
+    const names = captured.map((tool) => tool.name);
+    expect(names.slice(0, 4)).toEqual([
+      "architecture",
+      "lsp_symbols",
+      "lsp_diagnostics",
+      "search_code",
+    ]);
+    expect(names.indexOf("grep")).toBeGreaterThan(names.indexOf("read_file"));
+    const grep = captured.find((tool) => tool.name === "grep")!;
+    const unscoped = await grep.execute({ pattern: "count" });
+    expect(unscoped.isError).toBe(true);
+    expect(unscoped.content[0]?.text).toContain("architecture");
+    const scoped = await grep.execute({ pattern: "count", path: "src" });
+    expect(scoped.isError).toBeFalsy();
+    const read = captured.find((tool) => tool.name === "read_file")!;
+    const whole = await read.execute({ path: "src/big.ts" });
+    expect(whole.content[0]?.text).toContain("whole read capped");
+    const ranged = await read.execute({ path: "src/big.ts", startLine: 10, endLine: 12 });
+    expect(ranged.content[0]?.text).toContain("10: export const v9");
+    expect(ranged.content[0]?.text).not.toContain("v100");
   });
 });

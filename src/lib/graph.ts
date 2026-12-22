@@ -683,6 +683,12 @@ export function buildArchitectureGraph(
       sourcePosition: Position.Bottom,
       targetPosition: Position.Top,
       animated: isConnected || change === "added",
+      // Edges are annotation, never a click target: React Flow's default
+      // 20px interaction stroke sat over module cards and swallowed the
+      // expand/collapse click (hand cursor, no reaction).
+      selectable: false,
+      focusable: false,
+      interactionWidth: 0,
       zIndex: isConnected ? 10 : change ? 3 : 1,
       ...(isConnected || focused
         ? {
@@ -748,3 +754,40 @@ export function buildArchitectureGraph(
 }
 
 export { directChildren };
+
+export interface ReviewFocusTarget {
+  /** Node actually rendered on the canvas (facet resolves to its L1 owner). */
+  visibleId: string;
+  /** L0 ancestors (and the node itself when L0) to expand. */
+  expandIds: string[];
+  /** Facet detail lives inline on L1 cards, so facet focus enables it. */
+  showFacets: boolean;
+}
+
+/**
+ * Resolve a review-sidebar click to what the canvas must do to reveal it:
+ * expand every L0 ancestor, select the rendered node, and (for facets) turn
+ * on inline facet detail on the owning L1 card. Removed nodes resolve from
+ * the base snapshot the same way.
+ */
+export function resolveReviewFocus(
+  nodes: Readonly<Record<string, ArchNode>>,
+  nodeId: string,
+): ReviewFocusTarget | null {
+  const node = nodes[nodeId];
+  if (!node) return null;
+  const expandIds: string[] = [];
+  let cursor: ArchNode | undefined = node;
+  const guard = new Set<string>();
+  while (cursor && !guard.has(cursor.id)) {
+    guard.add(cursor.id);
+    if (cursor.level === "L0") expandIds.push(cursor.id);
+    cursor = cursor.parentId ? nodes[cursor.parentId] : undefined;
+  }
+  if (node.level === "facet") {
+    const owner = node.parentId ? nodes[node.parentId] : undefined;
+    if (!owner) return null;
+    return { visibleId: owner.id, expandIds, showFacets: true };
+  }
+  return { visibleId: node.id, expandIds, showFacets: false };
+}

@@ -143,6 +143,8 @@ const bridge: JinBridge = {
     >,
   undoImplementation: (versionId?: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.undoImplementation, versionId) as Promise<AppState>,
+  cancelVersion: (versionId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.cancelVersion, versionId) as Promise<AppState>,
   deleteChatMessage: (id: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.deleteChatMessage, id) as Promise<AppState>,
   gitStatus: () => ipcRenderer.invoke(IPC_CHANNELS.gitStatus) as Promise<GitStatus>,

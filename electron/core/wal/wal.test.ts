@@ -115,7 +115,7 @@ function opRecord(
 
 function decisionRecord(
   versionId: string,
-  decision: "approved" | "rejected",
+  decision: "approved" | "rejected" | "cancelled" | "rolled_back",
   diffHash: string | undefined,
   parents: string[] = [],
 ): WalRecord {
@@ -241,6 +241,25 @@ describe("foldWal", () => {
     const result = foldWal([intentRec, op, decision]);
 
     expect(result.snapshot.versions[versionId]?.status).toBe("approved");
+  });
+
+  it("cancelled decision withdraws a pending version and unapplies its ops", () => {
+    const versionId = nextId();
+    const nodeId = nextId();
+    const intent = makeIntent(versionId, "Cancelled feature", [
+      { nodeId, statement: "Own it", invariants: [], acceptance: [] },
+    ]);
+    intent.mode = "code";
+    const intentRec = intentRecord(intent);
+    const op = opRecord(versionId, { op: "node.add", node: makeNode(nodeId, "Feature") }, [
+      intentRec.id,
+    ]);
+    const diffHash = diffHashForVersion(intent, [op], []);
+    const approved = decisionRecord(versionId, "approved", diffHash, [op.id]);
+    const cancelled = decisionRecord(versionId, "cancelled", diffHash, [approved.id]);
+    const result = foldWal([intentRec, op, approved, cancelled]);
+    expect(result.snapshot.versions[versionId]?.status).toBe("cancelled");
+    expect(result.snapshot.nodes[nodeId]).toBeUndefined();
   });
 
   it("promotes a pending_implementation version to implemented once an implementation record lands", () => {

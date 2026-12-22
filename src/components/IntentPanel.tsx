@@ -326,6 +326,7 @@ function VersionRow({ version, current }: { version: VersionState; current: bool
   const app = useJin((state) => state.app);
   const busy = useJin((state) => state.busy);
   const retryImplementation = useJin((state) => state.retryImplementation);
+  const cancelVersion = useJin((state) => state.cancelVersion);
   const amendArchitecture = useJin((state) => state.amendArchitecture);
   const selectVersion = useJin((state) => state.selectVersion);
   const selected = useJin((state) => state.selectedVersionId === version.id);
@@ -340,6 +341,13 @@ function VersionRow({ version, current }: { version: VersionState; current: bool
     intent?.mode !== "architecture" &&
     ["approved", "pending_implementation", "implemented", "verified"].includes(version.status) &&
     (app?.agent.phase === "idle" || app?.agent.phase === "error");
+  const idle = app?.agent.phase === "idle" || app?.agent.phase === "error";
+  const canCancel =
+    idle &&
+    (version.status === "pending_implementation" ||
+      version.status === "approved" ||
+      version.status === "implemented" ||
+      version.status === "verified");
   const canAmend =
     version.status === "implemented" &&
     hasFailedDrift(snapshot ? latestImplementation(snapshot, version) : null) &&
@@ -471,6 +479,23 @@ function VersionRow({ version, current }: { version: VersionState; current: bool
             >
               <RotateCcw size={11} />
               {version.implementations.length > 0 ? t("intent.reRun") : t("intent.implement")}
+            </button>
+          ) : null}
+          {canCancel ? (
+            <button
+              className="btn h-7 px-2.5 text-[11px] text-[var(--danger)]"
+              disabled={Boolean(busy)}
+              title={
+                version.status === "implemented" || version.status === "verified"
+                  ? t("intent.rollbackVersionHint")
+                  : t("intent.cancelVersionHint")
+              }
+              onClick={() => void cancelVersion(version.id)}
+            >
+              <XCircle size={11} />
+              {version.status === "implemented" || version.status === "verified"
+                ? t("intent.rollbackVersion")
+                : t("intent.cancelVersion")}
             </button>
           ) : null}
         </div>
@@ -776,6 +801,7 @@ export function IntentPanel() {
   const reviewing = isReviewing(proposal);
   const setReviewOpen = useJin((state) => state.setReviewOpen);
   const retryImplementation = useJin((state) => state.retryImplementation);
+  const cancelVersion = useJin((state) => state.cancelVersion);
   const agentPhase = app?.agent.phase ?? "idle";
   const providerConfigured = isProviderConfigured(app?.settings.provider);
 
@@ -823,6 +849,17 @@ export function IntentPanel() {
               >
                 <RotateCcw size={12} />
                 {t("intent.reRunImplementation")}
+              </button>
+            ) : null}
+            {app?.snapshot?.versions[proposal.id]?.status === "pending_implementation" &&
+            (agentPhase === "idle" || agentPhase === "error") ? (
+              <button
+                className="btn mt-1.5 h-8 w-full text-[11.5px] text-[var(--danger)]"
+                title={t("intent.cancelVersionHint")}
+                onClick={() => void cancelVersion(proposal.id)}
+              >
+                <XCircle size={12} />
+                {t("intent.cancelVersion")}
               </button>
             ) : null}
           </div>

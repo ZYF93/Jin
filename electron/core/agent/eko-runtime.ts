@@ -277,17 +277,28 @@ function clip(value: string, max: number): string {
  * relationships to keep code aligned with the approved layers.
  */
 export function architectureSummary(snapshot: ArchSnapshot, intent: Intent | null = null): string {
+  const relevant = new Set<string>();
+  for (const item of intent?.nodeIntents ?? []) {
+    relevant.add(item.nodeId);
+    if (item.facetId) relevant.add(item.facetId);
+  }
   const nodes = Object.values(snapshot.nodes).sort((left, right) => {
+    const rel = Number(relevant.has(right.id)) - Number(relevant.has(left.id));
+    if (rel !== 0) return rel;
     const order = { L0: 0, L1: 1, facet: 2 } as const;
     if (left.level !== right.level) return order[left.level] - order[right.level];
     return left.name.localeCompare(right.name);
   });
   const lines = nodes.slice(0, MAX_ARCHITECTURE_NODES).map((node) => {
-    const parent = node.parentId ? ` parent=${node.parentId}` : "";
-    return `${node.id} | ${node.level}/${node.kind} | ${node.name} | file=${node.file || "-"} | ${clip(node.responsibility, 160)}${parent}`;
+    const parent = node.parentId ? snapshot.nodes[node.parentId] : undefined;
+    const parentText = parent ? ` parent=${parent.name}` : "";
+    const symbol = node.symbol ? ` symbol=${node.symbol}` : "";
+    return `${node.id} | ${node.level}/${node.kind} | ${node.name} | file=${node.file || node.path || "-"}${symbol} | ${clip(node.responsibility, 160)}${parentText}`;
   });
   if (nodes.length > MAX_ARCHITECTURE_NODES) {
-    lines.push(`… ${nodes.length - MAX_ARCHITECTURE_NODES} more nodes omitted.`);
+    lines.push(
+      `… ${nodes.length - MAX_ARCHITECTURE_NODES} more nodes omitted; query the architecture tool by name/file/symbol instead of reading files.`,
+    );
   }
   const edges = Object.values(snapshot.edges)
     .slice(0, MAX_ARCHITECTURE_EDGES)
@@ -307,6 +318,55 @@ export function architectureSummary(snapshot: ArchSnapshot, intent: Intent | nul
     );
   }
   return parts.join("\n");
+}
+
+/**
+ * Match existing architecture facts (L0/L1/facet, file ownership, symbol,
+ * responsibility, relations) for a query, so the implementation agent can
+ * answer "where does X live / who owns Y / what depends on Z" from the
+ * approved graph instead of re-reading and re-searching source files.
+ */
+export function architectureFactLookup(
+  snapshot: ArchSnapshot,
+  intent: Intent | null,
+  query: string,
+): string {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return architectureSummary(snapshot, intent);
+  const all = Object.values(snapshot.nodes);
+  const matched = all.filter((node) =>
+    [node.id, node.name, node.file, node.path, node.symbol, node.responsibility, node.kind]
+      .join("\n")
+      .toLowerCase()
+      .includes(needle),
+  );
+  if (matched.length === 0) {
+    return `No architecture fact matches "${query}". The graph has ${all.length} nodes; try a module name, file path, or symbol from the approved scope before falling back to scoped grep.`;
+  }
+  const keep = new Set<string>();
+  for (const node of matched.slice(0, 40)) {
+    keep.add(node.id);
+    if (node.parentId) keep.add(node.parentId);
+    for (const child of all) if (child.parentId === node.id) keep.add(child.id);
+  }
+  const lines = all
+    .filter((node) => keep.has(node.id))
+    .map((node) => {
+      const parent = node.parentId ? snapshot.nodes[node.parentId] : undefined;
+      return `${node.level}/${node.kind} ${node.name} | file=${node.file || node.path || "-"}${node.symbol ? ` symbol=${node.symbol}` : ""}${parent ? ` parent=${parent.name}` : ""} | ${clip(node.responsibility, 200)}`;
+    });
+  const relations = Object.values(snapshot.edges)
+    .filter((edge) => keep.has(edge.from) || keep.has(edge.to))
+    .slice(0, 60)
+    .map(
+      (edge) =>
+        `${snapshot.nodes[edge.from]?.name ?? edge.from} -[${edge.kind}]-> ${snapshot.nodes[edge.to]?.name ?? edge.to}`,
+    );
+  return [
+    `ARCHITECTURE FACTS matching "${query}" (${matched.length} matched):`,
+    ...lines,
+    ...(relations.length ? ["RELATIONS", ...relations] : []),
+  ].join("\n");
 }
 
 function toolResult(
@@ -588,7 +648,7 @@ export async function runEkoCoder(
     {
       name: "grep",
       description:
-        "Search source files with a regular expression. Returns file:line matches. Use for exact symbol, string or import lookups; prefer this over search_code when you know what text to find.",
+        "LAST RESORT text search. Architecture facts, lsp_symbols and search_code answer most lookups; use grep only for exact strings/imports they cannot answer, and always scope it with path or glob.",
       parameters: {
         type: "object",
         properties: {
@@ -607,6 +667,12 @@ export async function runEkoCoder(
       execute: async (args) => {
         const pattern = typeof args.pattern === "string" ? args.pattern : "";
         if (!pattern) return toolResult("Error: pattern is required", true);
+        if (typeof args.path !== "string" && typeof args.glob !== "string") {
+          return toolResult(
+            "Error: unscoped grep is not allowed during implementation. Query architecture (name/file/symbol), lsp_symbols, or search_code first; if text search is still needed, scope grep with path or glob to the approved files.",
+            true,
+          );
+        }
         try {
           const result = grepFiles(input.root, pattern, {
             path: typeof args.path === "string" ? args.path : undefined,
@@ -631,7 +697,7 @@ export async function runEkoCoder(
     {
       name: "lsp_symbols",
       description:
-        "Query the language server's symbol index for a specific file. Returns the symbols found by LSP (functions, classes, methods, properties, etc.) with their names, kinds, and line numbers. Use this instead of reading a whole file when you only need to know what symbols a file exports or defines. Falls back to grep if the LSP has no data for that file.",
+        "PRIMARY lookup: language-server symbol index for a file (names, kinds, line numbers). Always use this before read_file/grep to learn what a file defines or where a symbol lives.",
       parameters: {
         type: "object",
         properties: {
@@ -681,7 +747,7 @@ export async function runEkoCoder(
     {
       name: "lsp_diagnostics",
       description:
-        "Query the language server's current diagnostics for one or more files. Returns type errors, lint warnings, and info messages. Use this instead of running the full typecheck when you only need to know about problems in specific files you are editing.",
+        "PRIMARY check: language-server diagnostics for files you edit. Use before run_checks/full typecheck to see problems in specific files.",
       parameters: {
         type: "object",
         properties: {
@@ -734,7 +800,7 @@ export async function runEkoCoder(
     {
       name: "glob",
       description:
-        "List project files matching a glob pattern such as src/**/*.ts. Use to discover files before reading them.",
+        "LAST RESORT file discovery. The approved scope and architecture facts already name the files; use glob only when a file is genuinely unmapped, with a narrow pattern.",
       parameters: {
         type: "object",
         properties: {
@@ -747,6 +813,12 @@ export async function runEkoCoder(
       execute: async (args) => {
         const pattern = typeof args.pattern === "string" ? args.pattern : "";
         if (!pattern) return toolResult("Error: pattern is required", true);
+        if (typeof args.path !== "string" && typeof args.glob !== "string") {
+          return toolResult(
+            "Error: unscoped grep is not allowed during implementation. Query architecture (name/file/symbol), lsp_symbols, or search_code first; if text search is still needed, scope grep with path or glob to the approved files.",
+            true,
+          );
+        }
         const result = globFiles(
           input.root,
           pattern,
@@ -863,10 +935,15 @@ export async function runEkoCoder(
     },
     {
       name: "read_file",
-      description: "Read a UTF-8 source file relative to the project root.",
+      description:
+        "Read source ONLY for exact current lines you are about to patch, after architecture/lsp_symbols located the symbol. Prefer a startLine/endLine range around the symbol; whole-file reads are capped.",
       parameters: {
         type: "object",
-        properties: { path: { type: "string", description: "Project-relative file path." } },
+        properties: {
+          path: { type: "string", description: "Project-relative file path." },
+          startLine: { type: "number", description: "1-based first line (use with endLine)." },
+          endLine: { type: "number", description: "1-based last line, inclusive." },
+        },
         required: ["path"],
       },
       supportParallelCalls: true,
@@ -874,7 +951,30 @@ export async function runEkoCoder(
         const path = typeof args.path === "string" ? args.path : "";
         if (!path) return toolResult("Error: path is required", true);
         try {
-          return toolResult(workspace.read(path));
+          const content = workspace.read(path);
+          const lines = content.split("\n");
+          const start =
+            typeof args.startLine === "number" ? Math.max(1, Math.trunc(args.startLine)) : null;
+          const end =
+            typeof args.endLine === "number" ? Math.max(1, Math.trunc(args.endLine)) : null;
+          if (start !== null || end !== null) {
+            const from = start ?? 1;
+            const to = Math.min(lines.length, end ?? from + 199);
+            return toolResult(
+              lines
+                .slice(from - 1, to)
+                .map((line, index) => `${from + index}: ${line}`)
+                .join("\n") + `\n(${path} lines ${from}-${to} of ${lines.length})`,
+            );
+          }
+          const WHOLE_READ_CAP = 400;
+          if (lines.length > WHOLE_READ_CAP) {
+            return toolResult(
+              lines.slice(0, WHOLE_READ_CAP).join("\n") +
+                `\n… [${path} has ${lines.length} lines; whole read capped at ${WHOLE_READ_CAP}. Use lsp_symbols to locate the symbol, then read_file with startLine/endLine.]`,
+            );
+          }
+          return toolResult(content);
         } catch (error) {
           return toolResult(
             `Error: ${error instanceof Error ? error.message : String(error)}`,
@@ -1037,7 +1137,7 @@ export async function runEkoCoder(
     {
       name: "search_code",
       description:
-        "Search the repository's reuse index for existing implementations before writing new code.",
+        "Search the reuse index for existing implementations. Prefer this (with architecture/lsp_symbols) over grep/read_file when looking for how something is already done.",
       parameters: {
         type: "object",
         properties: {
@@ -1156,10 +1256,22 @@ export async function runEkoCoder(
     {
       name: "architecture",
       description:
-        "Read the approved L0/L1/facet architecture plus the current intent, structural ops and ReusePlan.",
-      parameters: { type: "object", properties: {} },
+        "PRIMARY fact source: approved L0/L1/facet graph, file ownership, symbols, responsibilities and relations. Pass query (module name, file path, or symbol) to match existing facts before any read_file/grep/glob; omit query for the full graph + intent + ops + ReusePlan.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: {
+            type: "string",
+            description: "Module name, file path, or symbol to match against architecture facts.",
+          },
+        },
+      },
       supportParallelCalls: true,
-      async execute() {
+      async execute(args) {
+        const query = typeof args.query === "string" ? args.query : "";
+        if (query.trim()) {
+          return toolResult(architectureFactLookup(input.snapshot, input.intent, query));
+        }
         return toolResult(
           [
             architecture,
@@ -1187,8 +1299,34 @@ export async function runEkoCoder(
     },
   }));
 
+  // Tool order is a priority signal to the model: architecture facts and
+  // LSP first, reuse search next, scoped reads after that, grep/glob last.
+  const TOOL_PRIORITY = [
+    "architecture",
+    "lsp_symbols",
+    "lsp_diagnostics",
+    "search_code",
+    "todo_write",
+    "todo_read",
+    "read_file",
+    "apply_patch",
+    "write_file",
+    "delete_file",
+    "run_checks",
+    "run_shell",
+    "grep",
+    "glob",
+    "fetch_url",
+    "web_search",
+    "view_image",
+  ];
+  const orderedBuiltins = [...builtins].sort(
+    (a, b) =>
+      (TOOL_PRIORITY.indexOf(a.name) === -1 ? 99 : TOOL_PRIORITY.indexOf(a.name)) -
+      (TOOL_PRIORITY.indexOf(b.name) === -1 ? 99 : TOOL_PRIORITY.indexOf(b.name)),
+  );
   // Every tool runs the project's hooks; pre-tool hooks can veto a call.
-  const tools: import("@eko-ai/eko").Tool[] = [...builtins, ...mcpTools].map((tool) => ({
+  const tools: import("@eko-ai/eko").Tool[] = [...orderedBuiltins, ...mcpTools].map((tool) => ({
     ...tool,
     execute: async (args: Record<string, unknown>) => {
       if (input.signal.aborted) return toolResult("Error: cancelled", true);

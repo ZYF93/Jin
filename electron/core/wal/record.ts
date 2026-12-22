@@ -190,8 +190,13 @@ function validateDecision(payload: unknown, versionId: string): string[] {
   if (payload.versionId !== versionId)
     issues.push("decision.versionId must match record.versionId");
   if (!isUlid(payload.id)) issues.push("decision.id must be a ULID");
-  if (payload.decision !== "approved" && payload.decision !== "rejected") {
-    issues.push("decision.decision must be approved or rejected");
+  if (
+    payload.decision !== "approved" &&
+    payload.decision !== "rejected" &&
+    payload.decision !== "cancelled" &&
+    payload.decision !== "rolled_back"
+  ) {
+    issues.push("decision.decision must be approved, rejected, cancelled, or rolled_back");
   }
   if (!isSha256(payload.baseHash)) issues.push("decision.baseHash must be a sha256 hash");
   if (!isSha256(payload.targetHash)) issues.push("decision.targetHash must be a sha256 hash");

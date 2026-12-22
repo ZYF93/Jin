@@ -197,10 +197,23 @@ export function foldWal(records: readonly WalRecord[]): FoldResult {
     if (!version) continue;
     const intent = intents.get(versionId);
     const decision = chosenDecisions.get(versionId) ?? null;
+    // A later cancel/rollback decision withdraws an approved version: its
+    // ops stop applying (see apply loop) and it leaves pending_implementation
+    // instead of sitting there forever after a cancelled run.
+    const terminal = [...(decisions.get(versionId) ?? [])]
+      .sort(compareRecords)
+      .reverse()
+      .find(
+        (record) =>
+          record.payload.decision === "cancelled" || record.payload.decision === "rolled_back",
+      )?.payload;
     if (decision) {
       version.status = decision.decision === "rejected" ? "rejected" : "approved";
     }
-    if (decision?.decision === "approved") {
+    if (terminal && decision?.decision === "approved") {
+      version.status = terminal.decision === "cancelled" ? "cancelled" : "rolled_back";
+      version.updatedAt = terminal.createdAt;
+    } else if (decision?.decision === "approved") {
       const implementation = latestImplementation(implementations.get(versionId) ?? []);
       if (implementation) {
         version.status = isVerified(implementation) ? "verified" : "implemented";

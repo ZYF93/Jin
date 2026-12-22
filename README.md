@@ -47,9 +47,9 @@ Jin flips the order. You review **intent and impact**, not an 800-line diff:
 - **Bounded edits.** Up to three disjoint tasks run as isolated sub-agents in separate workspaces. Concurrent edits to the same file are detected at integration instead of silently overwriting each other.
 - **Verify, repair, conform.** Four gates, in order: independent LLM review of every acceptance criterion → write-locked atomic landing → your project's own checks plus one repair round → architecture conformance against a fresh scan. Acceptance happens _before_ code lands in your project.
 - **A ledger, not a black box.** Approved decisions live in `.jin/wal.jsonl` — a Git-friendly append-only log (ULID + hybrid logical clock + causal `parents` + canonical SHA-256), mergeable across branches with a Git merge driver. SQLite is only a disposable materialization; delete it and the WAL rebuilds it.
-- **Implementation that knows the codebase.** The implementing agent gets `lsp_symbols` / `lsp_diagnostics` tools and is steered to query symbols and diagnostics instead of blindly reading files and running full typechecks.
+- **Implementation that knows the codebase.** The implementing agent follows a strict tool hierarchy — architecture facts and `lsp_symbols` / `lsp_diagnostics` first, reuse search next, ranged `read_file` only for exact patch lines, scoped grep/glob as last resort (unscoped search is rejected).
 - **Failure you can act on.** Implementation results and failures carry structured tool-call cards in chat: expand any call to see its arguments, result (diff/terminal output), duration and raw record; failures stay expanded with the original error. A failed run comes with a **Retry implementation** button — no re-describing the task, no guessing where it stopped.
-- **Approved ≠ implemented, and Jin says so.** If implementation fails or never runs, the version is marked `pending_implementation` ("approved · awaiting implementation") instead of a blanket "approved". Open the project later — or hand the WAL to a teammate — and Jin surfaces those versions with a **Continue implementation** button.
+- **Approved ≠ implemented, and Jin says so.** If implementation fails or never runs, the version is marked `pending_implementation` ("approved · awaiting implementation") instead of a blanket "approved". Open the project later — or hand the WAL to a teammate — and Jin surfaces those versions with **Continue implementation** and **Cancel this version** buttons; cancelling withdraws the architecture changes in the WAL without touching disk code, and implemented versions can be rolled back to their checkpoint.
 - **Full LLM visibility.** Streaming thinking and tool-call status, expandable agent activity, and JSONL request/response logs you can open from Settings.
 - **One-click undo.** Every turn is a versioned WAL entry with a Git checkpoint; the working tree is restored without moving `HEAD`, and the composer is refilled with your original message.
 - **MCP, web, and images.** Connect MCP servers, use built-in grep/glob/web-fetch/web-search tools, and paste screenshots for vision-capable models.
@@ -223,7 +223,7 @@ A pre-commit hook (`.vite-hooks/pre-commit`, installed by `vp install` via the `
 
 LSP-based symbol discovery depends on language servers installed on the user's machine. The architecture scan still works without an LSP server, but symbol-level navigation and diagnostics will be limited for that language.
 
-By the numbers: ~50,000 lines of TypeScript across the Electron main process, React renderer, and shared IPC layer; 54 test files, 336 tests; three-platform desktop builds (Windows / macOS / Linux).
+By the numbers: ~50,000 lines of TypeScript across the Electron main process, React renderer, and shared IPC layer; 82 test files, 774 tests; three-platform desktop builds (Windows / macOS / Linux).
 
 ## Releases
 

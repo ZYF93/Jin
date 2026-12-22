@@ -9,7 +9,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { EdgeChange, NodeChange, RiskHint } from "../../shared/arch/diff";
 import type { MessageKey } from "../../shared/i18n";
 import type { ProposalRevisionDiff, ProposalView } from "../../shared/ipc";
@@ -105,9 +105,20 @@ function NodeIntentCard({
       change.after?.level === "facet" &&
       (change.after.parentId === l1.l1Id || change.before?.parentId === l1.l1Id),
   );
+  const focusReviewNode = useJin((state) => state.focusReviewNode);
+  const reviewSelectedNodeId = useJin((state) => state.reviewSelectedNodeId);
+  const selected = reviewSelectedNodeId === l1.l1Id;
   return (
-    <div className="inner-panel p-2.5">
-      <div className="flex items-center gap-2">
+    <div
+      data-review-node-id={l1.l1Id}
+      className={`inner-panel p-2.5 ${selected ? "!border-[var(--accent)]/60" : ""}`}
+    >
+      <button
+        type="button"
+        className="flex w-full cursor-pointer items-center gap-2 text-left"
+        onClick={() => focusReviewNode(l1.l1Id)}
+        title={t("review.focusInGraph")}
+      >
         <span className="font-mono-ui truncate text-[12px] font-semibold text-[var(--accent)]">
           {l1Node?.name ?? l1.l1Id}
         </span>
@@ -130,7 +141,7 @@ function NodeIntentCard({
             {l1Node.file ? ` · ${l1Node.file}` : ""}
           </span>
         ) : null}
-      </div>
+      </button>
       {l1Node?.responsibility ? (
         <div className="mt-1 text-[11px] leading-relaxed text-[var(--muted)]">
           {l1Node.responsibility}
@@ -173,9 +184,17 @@ function NodeIntentCard({
                 (nodeIntent) => nodeIntent.facetId === change.id,
               );
               return (
-                <div
+                <button
+                  type="button"
                   key={change.id}
-                  className="rounded-md border border-[var(--border)] bg-[var(--panel)] px-2 py-1.5"
+                  data-review-node-id={change.id}
+                  onClick={() => focusReviewNode(change.id)}
+                  title={t("review.focusInGraph")}
+                  className={`block w-full cursor-pointer rounded-md border bg-[var(--panel)] px-2 py-1.5 text-left hover:border-[var(--accent)]/45 ${
+                    reviewSelectedNodeId === change.id
+                      ? "border-[var(--accent)]/60"
+                      : "border-[var(--border)]"
+                  }`}
                 >
                   <div className="flex items-center gap-1.5">
                     <span className="font-mono-ui text-[11.5px] font-semibold text-[var(--text)]">
@@ -204,7 +223,7 @@ function NodeIntentCard({
                       {change.fields.join(", ")}
                     </div>
                   ) : null}
-                </div>
+                </button>
               );
             })}
           </div>
@@ -234,8 +253,18 @@ function NodeChangeRow({
         ? "text-[var(--danger)]"
         : "text-[var(--warning)]";
   const glyph = change.change === "added" ? "+" : change.change === "removed" ? "−" : "~";
+  const focusReviewNode = useJin((state) => state.focusReviewNode);
+  const reviewSelectedNodeId = useJin((state) => state.reviewSelectedNodeId);
   return (
-    <div className="rounded-md border border-[var(--border)] bg-[var(--panel)] px-2.5 py-2">
+    <button
+      type="button"
+      data-review-node-id={change.id}
+      onClick={() => focusReviewNode(change.id)}
+      title={t("review.focusInGraph")}
+      className={`block w-full cursor-pointer rounded-md border bg-[var(--panel)] px-2.5 py-2 text-left hover:border-[var(--accent)]/45 ${
+        reviewSelectedNodeId === change.id ? "border-[var(--accent)]/60" : "border-[var(--border)]"
+      }`}
+    >
       <div className="flex items-center gap-1.5">
         <span className={`font-mono-ui text-[11px] font-bold ${chipClass}`}>{glyph}</span>
         <span className="font-mono-ui min-w-0 flex-1 truncate text-[11.5px] font-semibold text-[var(--text)]">
@@ -316,7 +345,7 @@ function NodeChangeRow({
           {node.responsibility}
         </div>
       ) : null}
-    </div>
+    </button>
   );
 }
 
@@ -348,13 +377,28 @@ function EdgeChangeRow({
         ? "text-[var(--danger)]"
         : "text-[var(--warning)]";
   const glyph = change.change === "added" ? "+" : change.change === "removed" ? "−" : "~";
+  const focusReviewNode = useJin((state) => state.focusReviewNode);
   return (
     <div className="flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--panel)] px-2.5 py-1.5">
       <span className={`font-mono-ui text-[11px] font-bold ${chipClass}`}>{glyph}</span>
       <span className="font-mono-ui min-w-0 flex-1 truncate text-[11px] text-[var(--text)]">
-        {fromName}
+        <button
+          type="button"
+          className="cursor-pointer hover:text-[var(--accent)] hover:underline"
+          onClick={() => focusReviewNode(edge.from)}
+          title={t("review.focusInGraph")}
+        >
+          {fromName}
+        </button>
         <span className="text-[var(--faint)]"> -[{edge.kind}]→ </span>
-        {toName}
+        <button
+          type="button"
+          className="cursor-pointer hover:text-[var(--accent)] hover:underline"
+          onClick={() => focusReviewNode(edge.to)}
+          title={t("review.focusInGraph")}
+        >
+          {toName}
+        </button>
       </span>
       <span className={`chip h-[18px] shrink-0 px-1.5 text-[10px] ${chipClass}`}>{label}</span>
     </div>
@@ -518,6 +562,15 @@ function RevisionDiffSection({ diff }: { diff: ProposalRevisionDiff }) {
 
 function ReviewDetails({ proposal }: { proposal: ProposalView }) {
   const t = useT();
+  const reviewSelectedNodeId = useJin((state) => state.reviewSelectedNodeId);
+  const rootRef = useRef<HTMLDivElement>(null);
+  // Canvas → sidebar: keep the clicked module's card in view.
+  useEffect(() => {
+    if (!reviewSelectedNodeId || !rootRef.current) return;
+    rootRef.current
+      .querySelector(`[data-review-node-id="${CSS.escape(reviewSelectedNodeId)}"]`)
+      ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [reviewSelectedNodeId]);
   const intent = proposal.intent;
   const nodes = intent.nodeIntents;
   const stale = proposal.status === "stale";
@@ -536,7 +589,7 @@ function ReviewDetails({ proposal }: { proposal: ProposalView }) {
   const issueByTask = new Map(taskCheck.issues.map((issue) => [issue.taskId, issue]));
 
   return (
-    <div className="space-y-4 p-4">
+    <div ref={rootRef} className="space-y-4 p-4">
       {proposal.revisionDiff ? <RevisionDiffSection diff={proposal.revisionDiff} /> : null}
 
       {warnings.length > 0 ? (
