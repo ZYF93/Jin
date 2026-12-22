@@ -790,12 +790,18 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     IPC_CHANNELS.sendMessage,
-    async (_event, text: unknown, images: unknown): Promise<AppState> => {
+    async (_event, text: unknown, images: unknown, mode: unknown): Promise<AppState> => {
       if (typeof text !== "string") throw new Error(t("error.messageTextString"));
       const attached = Array.isArray(images)
         ? images.filter((value): value is string => typeof value === "string").slice(0, 8)
         : [];
-      return requireSession().sendMessage(text, attached);
+      // Anything but the exact read-only marker is a change turn, so an old
+      // renderer (no mode argument) keeps its original behavior.
+      return requireSession().sendMessage(
+        text,
+        attached,
+        mode === "readonly" ? "readonly" : "change",
+      );
     },
   );
 

@@ -53,6 +53,13 @@ export interface RetainedImplementation {
   /** True only when the acceptance call itself failed and edits are retained. */
   reacceptOnly: boolean;
   retainedAt: string;
+  /**
+   * Set when the staged edits exceeded the retained-storage size cap and
+   * were dropped, keeping evidence only (see retained-store). The retry
+   * then re-derives the edits instead of seeding them back; the user is
+   * told explicitly rather than discovering an empty staging area.
+   */
+  editsDropped?: { bytes: number; limit: number };
 }
 
 export function toRetainedEdits(edits: readonly StagedFileEdit[]): RetainedStagedEdit[] {
@@ -111,6 +118,11 @@ export function formatFailureEvidence(retained: RetainedImplementation): string 
         .join(
           ", ",
         )}). Read them, fix what the failure evidence points at, and keep the parts that were already correct. Do not redo the whole implementation.`,
+    );
+  }
+  if (retained.editsDropped) {
+    lines.push(
+      "The previous attempt's staged edits exceeded the retained-storage size cap and were not kept; only this evidence survived. Re-derive the edits, using the failure evidence above.",
     );
   }
   if (retained.summary.trim()) {

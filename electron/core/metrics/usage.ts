@@ -4,7 +4,7 @@ import type { UsageMetrics } from "../../../shared/ipc";
 import { ulid } from "../ids/ulid";
 import { cachePath } from "../project/config";
 
-export type UsageSource = "plan" | "semantic" | "implement" | "eko";
+export type UsageSource = "plan" | "semantic" | "implement" | "eko" | "readonly";
 
 export interface ProviderTokenUsage {
   promptTokens: number;
@@ -54,7 +54,8 @@ function isEntry(value: unknown): value is UsageEntry {
     (entry.source === "plan" ||
       entry.source === "semantic" ||
       entry.source === "implement" ||
-      entry.source === "eko") &&
+      entry.source === "eko" ||
+      entry.source === "readonly") &&
     typeof entry.model === "string" &&
     typeof entry.promptTokens === "number" &&
     typeof entry.completionTokens === "number" &&

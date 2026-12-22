@@ -14,8 +14,18 @@ import type { Language } from "./i18n";
 import type { WaitProgress, WorkerStreamSection } from "./wait-progress";
 import type { ProposalRevisionDiff } from "./plan-revision-diff";
 import type { ConstraintState } from "./constraints";
+import type { AcceptanceReport } from "./acceptance-report";
 
 export type { ConstraintProposal, ConstraintRule, ConstraintState } from "./constraints";
+export type {
+  AcceptanceGate,
+  AcceptanceGateCheck,
+  AcceptanceGateId,
+  AcceptanceGateStatus,
+  AcceptanceReport,
+  ConstraintIntercept,
+  LandingLedger,
+} from "./acceptance-report";
 
 export type { ProposalRevisionDiff } from "./plan-revision-diff";
 
@@ -676,6 +686,13 @@ export type ChatRole = "user" | "assistant" | "system" | "tool";
 
 export type ChatMessageKind = "text" | "proposal" | "implementation" | "scan" | "error";
 
+/**
+ * Which flow a chat turn ran: "change" drafts a proposal for review;
+ * "readonly" is pure Q&A with read-only tools — no proposal, no WAL version.
+ * Legacy messages have no mode and are change turns.
+ */
+export type ChatMode = "change" | "readonly";
+
 /** Structured tool call event: one card per call, paired start/result. */
 export interface ChatToolEvent {
   id: string;
@@ -702,6 +719,8 @@ export interface ChatMessage {
   role: ChatRole;
   kind: ChatMessageKind;
   content: string;
+  /** Turn mode (new data; legacy messages lack it and mean "change"). */
+  mode?: ChatMode;
   /** Structured tool events for this turn (new data; legacy messages lack it). */
   toolEvents?: ChatToolEvent[];
   /** Full reasoning text for this turn, capped, when available. */
@@ -712,6 +731,12 @@ export interface ChatMessage {
   createdAt: string;
   proposalId?: string;
   details?: string;
+  /**
+   * Structured acceptance report (four gates / constraint intercepts /
+   * landing ledger) for implementation outcomes. Legacy messages lack it
+   * and degrade to the details text; a malformed field drops on load.
+   */
+  acceptanceReport?: AcceptanceReport;
   /** An inline affordance rendered inside the bubble (e.g. a scan retry action). */
   action?:
     | "retry-scan"
@@ -1037,7 +1062,7 @@ export interface JinBridge {
   amendArchitecture(versionId: string): Promise<AppState>;
   /** Draft a merge intent for versions the fold skipped after a Git merge. */
   mergeIntent(): Promise<AppState>;
-  sendMessage(text: string, images?: string[]): Promise<AppState>;
+  sendMessage(text: string, images?: string[], mode?: ChatMode): Promise<AppState>;
   approveProposal(id: string, note?: string): Promise<AppState>;
   rejectProposal(id: string, note?: string): Promise<AppState>;
   /**

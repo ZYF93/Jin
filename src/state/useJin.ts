@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type {
   AppState,
   AppSettings,
+  ChatMode,
   ChatStream,
   JinEvent,
   FileContent,
@@ -64,6 +65,8 @@ export type ExpandedL0 = Record<string, true>;
 export interface QueuedTurn {
   text: string;
   images?: string[];
+  /** Mode captured at send time; switching the chip later never rewrites it. */
+  mode: ChatMode;
 }
 
 /** Phases during which the agent owns the conversation and new turns queue. */
@@ -126,6 +129,8 @@ interface JinStore {
   cancelling: boolean;
   /** Composer drafts isolated per project root. */
   drafts: ProjectDrafts;
+  /** Composer mode per project root (absent = "change"), like drafts. */
+  chatModes: Record<string, ChatMode>;
   /** Text to refill the composer with (e.g. after undoing a message). */
   composerSeed: string;
   update: UpdateState | null;
@@ -156,7 +161,9 @@ interface JinStore {
   amendArchitecture: (versionId: string) => Promise<void>;
   mergeIntent: () => Promise<void>;
   /** True when the turn was sent or queued; false keeps composer text. */
-  sendMessage: (text: string, images?: string[]) => Promise<boolean>;
+  sendMessage: (text: string, images?: string[], mode?: ChatMode) => Promise<boolean>;
+  /** Set the composer mode for one project (applies to the next send). */
+  setChatMode: (root: string | null, mode: ChatMode) => void;
   /** Send the oldest queued turn when the agent has settled; no-op otherwise. */
   flushQueue: () => Promise<void>;
   /** Drop every queued turn without sending. */
@@ -449,6 +456,7 @@ export const useJin = create<JinStore>((set, get) => {
     queueHeldAfterStop: false,
     cancelling: false,
     drafts: {},
+    chatModes: {},
     intentsCollapsed: false,
     expandedL0: {},
     leftTab: "intents",
@@ -636,25 +644,32 @@ export const useJin = create<JinStore>((set, get) => {
       }
     },
 
-    sendMessage: async (text, images) => {
+    sendMessage: async (text, images, mode = "change") => {
       const request = text.trim();
       if (!request && !images?.length) return false;
       // While the agent owns the conversation (or any other operation holds
       // the busy flag) the turn queues instead of colliding; it flushes when
-      // the agent settles, unless Stop held the queue.
+      // the agent settles, unless Stop held the queue. The mode is captured
+      // here, at send time — switching the chip afterwards affects only the
+      // next message, never a queued or running turn.
       if (isAgentWorking(get().app?.agent?.phase) || get().busy) {
         const { queue, count } = enqueueTurn(get().queue, {
           text: request,
           ...(images?.length ? { images } : {}),
+          mode,
         });
         set({ queue });
         notify("info", t("chat.queued", { count }));
         return true;
       }
       const app = await execute(t("busy.thinking"), () =>
-        window.jin.sendMessage(request, images?.length ? images : undefined),
+        window.jin.sendMessage(request, images?.length ? images : undefined, mode),
       );
       return app !== undefined;
+    },
+
+    setChatMode: (root, mode) => {
+      set((state) => ({ chatModes: { ...state.chatModes, [root ?? ""]: mode } }));
     },
 
     flushQueue: async () => {
@@ -669,6 +684,7 @@ export const useJin = create<JinStore>((set, get) => {
           reviewing: isReviewing(state.app?.proposal ?? null),
           heldAfterStop: state.queueHeldAfterStop,
           queueLength: state.queue.length,
+          nextMode: state.queue[0]?.mode,
         })
       ) {
         return;
@@ -677,7 +693,7 @@ export const useJin = create<JinStore>((set, get) => {
       if (!next) return;
       // Take the turn out first so a re-entrant flush cannot send it twice.
       set((current) => ({ queue: current.queue.slice(1) }));
-      await get().sendMessage(next.text, next.images);
+      await get().sendMessage(next.text, next.images, next.mode);
     },
 
     clearQueue: () => {

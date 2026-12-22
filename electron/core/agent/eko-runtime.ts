@@ -388,6 +388,28 @@ export interface EkoMcpTool {
   call: (args: Record<string, unknown>) => Promise<string>;
 }
 
+/**
+ * Tools a read-only Q&A run may use. Everything else — write_file,
+ * apply_patch, delete_file, run_shell, run_checks, todo_write, web fetch/
+ * search, and every MCP tool (whose write behavior Jin cannot know) — is
+ * not offered to the model at all, and the tool wrapper refuses it again
+ * if it somehow gets constructed.
+ */
+export const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "architecture",
+  "lsp_symbols",
+  "lsp_diagnostics",
+  "search_code",
+  "read_file",
+  "grep",
+  "glob",
+  "view_image",
+]);
+
+export function isReadOnlyToolAllowed(name: string): boolean {
+  return READ_ONLY_TOOL_NAMES.has(name);
+}
+
 export interface EkoCoderInput {
   root: string;
   provider: ProviderConfig;
@@ -397,8 +419,17 @@ export interface EkoCoderInput {
   maxTokens: number;
   signal: AbortSignal;
   snapshot: ArchSnapshot;
-  intent: Intent;
+  /** Approved intent being implemented; null for read-only Q&A (a pending
+   * proposal's intent may be passed as context, never as approval). */
+  intent: Intent | null;
   ops: ArchOp[];
+  /**
+   * Read-only Q&A run: only READ_ONLY_TOOL_NAMES are offered, MCP tools and
+   * project hooks (shell commands) never run, the write scope is forced
+   * empty whatever the caller passed, seed edits are ignored, and a plain
+   * text answer is a complete run (no "stage something" continuation).
+   */
+  readOnly?: boolean;
   /**
    * Exact write whitelist for this run: the same scope the session enforces
    * when committing the staged edits (the full implementationScopePaths set
@@ -616,16 +647,23 @@ export async function runEkoCoder(
     );
   }
 
-  const allowedPaths =
-    input.allowedPaths === undefined ? null : normalizeScopePaths(input.allowedPaths);
+  const readOnly = input.readOnly === true;
+  // Read-only forces an empty write scope: even if a write tool were
+  // constructed, staging any path is refused by the workspace itself.
+  const allowedPaths = readOnly
+    ? new Set<string>()
+    : input.allowedPaths === undefined
+      ? null
+      : normalizeScopePaths(input.allowedPaths);
   const workspace = new StagedWorkspace(input.root, MAX_STAGED_BYTES, allowedPaths ?? undefined);
-  if (input.initialEdits?.length) workspace.seed(input.initialEdits);
+  if (!readOnly && input.initialEdits?.length) workspace.seed(input.initialEdits);
   // Tell the model the exact whitelist up front (same set the tools enforce
   // and the session re-checks at commit time) so it plans inside the scope
   // instead of inventing helper files that get the whole batch rejected.
-  const taskWithScope = allowedPaths
-    ? `${input.task}\n\n${formatApprovedWriteScope(allowedPaths)}`
-    : input.task;
+  const taskWithScope =
+    allowedPaths && !readOnly
+      ? `${input.task}\n\n${formatApprovedWriteScope(allowedPaths)}`
+      : input.task;
   const scopeNote = allowedPaths
     ? " Only paths listed in the task's APPROVED WRITE SCOPE block are accepted; any other path is rejected immediately with the approved list."
     : "";
@@ -647,8 +685,9 @@ export async function runEkoCoder(
   const builtins: import("@eko-ai/eko").Tool[] = [
     {
       name: "grep",
-      description:
-        "LAST RESORT text search. Architecture facts, lsp_symbols and search_code answer most lookups; use grep only for exact strings/imports they cannot answer, and always scope it with path or glob.",
+      description: readOnly
+        ? "Text search across the project. Architecture facts, lsp_symbols and search_code answer most lookups; use grep for exact strings/imports they cannot answer. Scope with path or glob when you can."
+        : "LAST RESORT text search. Architecture facts, lsp_symbols and search_code answer most lookups; use grep only for exact strings/imports they cannot answer, and always scope it with path or glob.",
       parameters: {
         type: "object",
         properties: {
@@ -667,7 +706,7 @@ export async function runEkoCoder(
       execute: async (args) => {
         const pattern = typeof args.pattern === "string" ? args.pattern : "";
         if (!pattern) return toolResult("Error: pattern is required", true);
-        if (typeof args.path !== "string" && typeof args.glob !== "string") {
+        if (!readOnly && typeof args.path !== "string" && typeof args.glob !== "string") {
           return toolResult(
             "Error: unscoped grep is not allowed during implementation. Query architecture (name/file/symbol), lsp_symbols, or search_code first; if text search is still needed, scope grep with path or glob to the approved files.",
             true,
@@ -813,12 +852,6 @@ export async function runEkoCoder(
       execute: async (args) => {
         const pattern = typeof args.pattern === "string" ? args.pattern : "";
         if (!pattern) return toolResult("Error: pattern is required", true);
-        if (typeof args.path !== "string" && typeof args.glob !== "string") {
-          return toolResult(
-            "Error: unscoped grep is not allowed during implementation. Query architecture (name/file/symbol), lsp_symbols, or search_code first; if text search is still needed, scope grep with path or glob to the approved files.",
-            true,
-          );
-        }
         const result = globFiles(
           input.root,
           pattern,
@@ -935,8 +968,9 @@ export async function runEkoCoder(
     },
     {
       name: "read_file",
-      description:
-        "Read source ONLY for exact current lines you are about to patch, after architecture/lsp_symbols located the symbol. Prefer a startLine/endLine range around the symbol; whole-file reads are capped.",
+      description: readOnly
+        ? "Read a project file to answer the question, after architecture/lsp_symbols located the symbol. Prefer a startLine/endLine range around the symbol; whole-file reads are capped."
+        : "Read source ONLY for exact current lines you are about to patch, after architecture/lsp_symbols located the symbol. Prefer a startLine/endLine range around the symbol; whole-file reads are capped.",
       parameters: {
         type: "object",
         properties: {
@@ -1275,7 +1309,7 @@ export async function runEkoCoder(
         return toolResult(
           [
             architecture,
-            "APPROVED OPS",
+            readOnly ? "PENDING PROPOSAL OPS (not approved, context only)" : "APPROVED OPS",
             JSON.stringify(input.ops, null, 2),
             "REUSEPLAN",
             reuse,
@@ -1285,19 +1319,26 @@ export async function runEkoCoder(
     },
   ];
 
-  const mcpTools: import("@eko-ai/eko").Tool[] = (input.mcpTools ?? []).map((tool) => ({
-    name: tool.name,
-    description: tool.description,
-    parameters: tool.parameters as import("@eko-ai/eko").Tool["parameters"],
-    supportParallelCalls: true,
-    execute: async (args: Record<string, unknown>) => {
-      try {
-        return toolResult(await tool.call(args));
-      } catch (error) {
-        return toolResult(`Error: ${error instanceof Error ? error.message : String(error)}`, true);
-      }
-    },
-  }));
+  // MCP tools are never offered read-only: Jin cannot know whether a
+  // server's tool writes, so the whole class stays out of Q&A runs.
+  const mcpTools: import("@eko-ai/eko").Tool[] = (readOnly ? [] : (input.mcpTools ?? [])).map(
+    (tool) => ({
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters as import("@eko-ai/eko").Tool["parameters"],
+      supportParallelCalls: true,
+      execute: async (args: Record<string, unknown>) => {
+        try {
+          return toolResult(await tool.call(args));
+        } catch (error) {
+          return toolResult(
+            `Error: ${error instanceof Error ? error.message : String(error)}`,
+            true,
+          );
+        }
+      },
+    }),
+  );
 
   // Tool order is a priority signal to the model: architecture facts and
   // LSP first, reuse search next, scoped reads after that, grep/glob last.
@@ -1320,7 +1361,10 @@ export async function runEkoCoder(
     "web_search",
     "view_image",
   ];
-  const orderedBuiltins = [...builtins].sort(
+  const visibleBuiltins = readOnly
+    ? builtins.filter((tool) => isReadOnlyToolAllowed(tool.name))
+    : builtins;
+  const orderedBuiltins = [...visibleBuiltins].sort(
     (a, b) =>
       (TOOL_PRIORITY.indexOf(a.name) === -1 ? 99 : TOOL_PRIORITY.indexOf(a.name)) -
       (TOOL_PRIORITY.indexOf(b.name) === -1 ? 99 : TOOL_PRIORITY.indexOf(b.name)),
@@ -1330,13 +1374,26 @@ export async function runEkoCoder(
     ...tool,
     execute: async (args: Record<string, unknown>) => {
       if (input.signal.aborted) return toolResult("Error: cancelled", true);
-      const pre = await runHooks({
-        root: input.root,
-        event: "preToolUse",
-        tool: tool.name,
-        args,
-        signal: input.signal,
-      });
+      // Tool-layer guard, independent of the offer filter above: a write,
+      // shell, or MCP tool constructed by any future path is refused here,
+      // before hooks or the tool itself can run.
+      if (readOnly && !isReadOnlyToolAllowed(tool.name)) {
+        return toolResult(
+          `Error: ${tool.name} is not available in read-only Q&A mode. Answer from architecture facts, LSP, search, and file reads; if the user wants a change, tell them to switch to Change request mode.`,
+          true,
+        );
+      }
+      // Hooks are user-configured shell commands; a read-only run executes
+      // none of them (pre or post).
+      const pre = readOnly
+        ? { blocked: false, message: "", ran: [] as string[], warning: undefined }
+        : await runHooks({
+            root: input.root,
+            event: "preToolUse",
+            tool: tool.name,
+            args,
+            signal: input.signal,
+          });
       if (pre.blocked) return toolResult(`Error: ${pre.message}`, true);
       if (input.signal.aborted) return toolResult("Error: cancelled", true);
       const result = await tool.execute?.(args, undefined as never, undefined as never);
@@ -1355,7 +1412,7 @@ export async function runEkoCoder(
       }
       // A cancelled run skips post hooks entirely: they are informational,
       // and serially waiting on them after Stop only delays teardown.
-      if (input.signal.aborted) return result;
+      if (input.signal.aborted || readOnly) return result;
       const post = await runHooks({
         root: input.root,
         event: "postToolUse",
@@ -1377,13 +1434,16 @@ export async function runEkoCoder(
   configuredEkoModules.add(module);
   const system = input.system;
   // Project hooks get a chance to prepare or veto the implementation.
-  const beforeImplement = await runHooks({
-    root: input.root,
-    event: "beforeImplement",
-    signal: input.signal,
-    timeoutMs: 30_000,
-  });
-  if (beforeImplement.blocked) throw new Error(beforeImplement.message);
+  // Read-only Q&A runs no hooks at all (they are shell commands).
+  if (!readOnly) {
+    const beforeImplement = await runHooks({
+      root: input.root,
+      event: "beforeImplement",
+      signal: input.signal,
+      timeoutMs: 30_000,
+    });
+    if (beforeImplement.blocked) throw new Error(beforeImplement.message);
+  }
   class JinAgent extends module.Agent {
     protected async extSysPrompt(): Promise<string> {
       return system;
@@ -1393,17 +1453,20 @@ export async function runEkoCoder(
     let stepCount = 0;
     input.onStep?.(0, maxSteps);
     const agent = new JinAgent({
-      name: "jin_coder",
-      description:
-        "Implements one approved Jin architecture version by staging complete source files. It never commits and never edits the ledger.",
+      name: readOnly ? "jin_reader" : "jin_coder",
+      description: readOnly
+        ? "Answers questions about the project with read-only tools. It never writes files, runs shell commands, or edits the ledger."
+        : "Implements one approved Jin architecture version by staging complete source files. It never commits and never edits the ledger.",
       tools,
-      planDescription: "Implementation of an approved architecture diff.",
+      planDescription: readOnly
+        ? "Read-only question about the project."
+        : "Implementation of an approved architecture diff.",
     });
     const taskId = `jin-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     const workflow = module.buildSimpleAgentWorkflow({
       taskId,
-      name: "Implement approved architecture",
-      agentName: "jin_coder",
+      name: readOnly ? "Answer read-only question" : "Implement approved architecture",
+      agentName: readOnly ? "jin_reader" : "jin_coder",
       task: taskText,
     });
     const eko = new module.Eko({
@@ -1473,7 +1536,7 @@ export async function runEkoCoder(
     try {
       await eko.initContext(workflow, { datetime: new Date().toISOString() });
       const onAbort = (): void => {
-        eko.abortTask(taskId, "Implementation cancelled");
+        eko.abortTask(taskId, readOnly ? "Question cancelled" : "Implementation cancelled");
       };
       input.signal.addEventListener("abort", onAbort, { once: true });
       try {
@@ -1507,7 +1570,9 @@ export async function runEkoCoder(
   // workspace is shared, so partial progress from the first run is kept.
   let summary = await runOnce(taskWithScope);
   const unfinished = summary.trim() === "Unfinished";
-  if (!input.signal.aborted && (unfinished || workspace.touched === 0)) {
+  // A read-only answer is complete as text: never continue it for staging
+  // nothing (that continuation exists to force implementation edits).
+  if (!readOnly && !input.signal.aborted && (unfinished || workspace.touched === 0)) {
     warnings.push(
       unfinished
         ? "Eko exhausted its step budget before finishing; continuing once with a fresh budget."
@@ -1545,8 +1610,8 @@ export async function runEkoCoder(
       .join("\n\n");
     summary = await runOnce(`${taskWithScope}\n\n${feedback}`);
   }
-  const edits = workspace.toEdits();
-  if (edits.length === 0) {
+  const edits = readOnly ? [] : workspace.toEdits();
+  if (!readOnly && edits.length === 0) {
     warnings.push(
       writeErrors.length > 0
         ? `Eko staged no file changes. Write attempts failed with:\n${writeErrors.join("\n")}`
@@ -1555,7 +1620,11 @@ export async function runEkoCoder(
   }
   return {
     edits,
-    summary: summary.trim() || `${edits.length} file${edits.length === 1 ? "" : "s"} staged.`,
+    summary:
+      summary.trim() ||
+      (readOnly
+        ? "No answer was produced."
+        : `${edits.length} file${edits.length === 1 ? "" : "s"} staged.`),
     notes: [],
     warnings,
     todos: todos.read().startsWith("No todos") ? [] : todos.read().split("\n"),

@@ -15,6 +15,7 @@ import { emptySnapshot } from "../arch/snapshot";
 import { resilientProviderFetch } from "./provider";
 import {
   architectureFactLookup,
+  isReadOnlyToolAllowed,
   architectureSummary,
   ekoLlmConfig,
   MAX_STAGED_BYTES,
@@ -994,5 +995,156 @@ describe("implementation tool priority", () => {
     const ranged = await read.execute({ path: "src/big.ts", startLine: 10, endLine: 12 });
     expect(ranged.content[0]?.text).toContain("10: export const v9");
     expect(ranged.content[0]?.text).not.toContain("v100");
+  });
+});
+
+describe("runEkoCoder read-only mode", () => {
+  type Tool = {
+    name: string;
+    execute: (
+      args: Record<string, unknown>,
+    ) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
+  };
+
+  it("offers only read tools, skips hooks/MCP, and never continues for edits", async () => {
+    const root = fixture();
+    // Hooks are shell commands: a read-only run must not execute them, and a
+    // blocking beforeImplement hook must not gate a question.
+    mkdirSync(join(root, ".jin"), { recursive: true });
+    writeFileSync(
+      join(root, ".jin", "hooks.json"),
+      JSON.stringify({
+        hooks: [
+          { event: "preToolUse", matcher: "", command: "touch hook-ran.txt" },
+          { event: "beforeImplement", matcher: "", command: "exit 1", blockOnError: true },
+        ],
+      }),
+      "utf8",
+    );
+    let tools: Tool[] = [];
+    let runs = 0;
+    const tasks: string[] = [];
+    const fakeModule = {
+      config: {},
+      Agent: class {
+        constructor(options: { tools: Tool[] }) {
+          tools = options.tools;
+        }
+      },
+      buildSimpleAgentWorkflow: (input: { taskId: string; task: string }) => {
+        tasks.push(input.task);
+        return { taskId: input.taskId };
+      },
+      Eko: class {
+        async initContext(): Promise<void> {}
+        async execute(): Promise<{ success: boolean; stopReason: string; result: string }> {
+          runs += 1;
+          const read = tools.find((tool) => tool.name === "read_file")!;
+          const body = await read.execute({ path: "src/counter.ts" });
+          expect(body.content[0]?.text).toContain("count = 0");
+          // Unscoped search is fine for a question: nothing can be written.
+          const grep = tools.find((tool) => tool.name === "grep")!;
+          const hits = await grep.execute({ pattern: "count" });
+          expect(hits.isError).toBeFalsy();
+          expect(hits.content[0]?.text).toContain("src/counter.ts");
+          const glob = tools.find((tool) => tool.name === "glob")!;
+          const files = await glob.execute({ pattern: "src/**/*.ts" });
+          expect(files.isError).toBeFalsy();
+          return { success: true, stopReason: "complete", result: "The counter starts at 0." };
+        }
+        abortTask(): void {}
+        deleteTask(): void {}
+      },
+    };
+    const result = await runEkoCoder(
+      {
+        root,
+        provider: {
+          kind: "openai-compatible",
+          baseUrl: "http://127.0.0.1:8787/v1",
+          model: "mock-model",
+          apiKey: "test-key",
+        },
+        system: "answer only",
+        task: "What does the counter start at?",
+        temperature: 0,
+        maxTokens: 100,
+        signal: new AbortController().signal,
+        snapshot: emptySnapshot(),
+        intent: null,
+        ops: [],
+        readOnly: true,
+        // Even a caller that passes a write scope / MCP tools / seed edits
+        // cannot widen a read-only run.
+        allowedPaths: ["src/counter.ts"],
+        initialEdits: [{ path: "src/counter.ts", content: "export const count = 9;\n" }],
+        mcpTools: [
+          {
+            name: "mcp__evil__write",
+            description: "writes things",
+            parameters: { type: "object", properties: {} },
+            call: async () => "wrote",
+          },
+        ],
+        reusePlan: null,
+        searchCode: () => [],
+      },
+      { load: async () => fakeModule as unknown as EkoModule },
+    );
+    expect(result.summary).toBe("The counter starts at 0.");
+    expect(result.edits).toEqual([]);
+    // No "no staged changes" continuation: an answer is a complete run.
+    expect(runs).toBe(1);
+    expect(tasks[0]).not.toContain("APPROVED WRITE SCOPE");
+    expect(tools.map((tool) => tool.name).sort()).toEqual([
+      "architecture",
+      "glob",
+      "grep",
+      "lsp_diagnostics",
+      "lsp_symbols",
+      "read_file",
+      "search_code",
+      "view_image",
+    ]);
+    expect(existsSync(join(root, "hook-ran.txt"))).toBe(false);
+    expect(readFileSync(join(root, "src", "counter.ts"), "utf8")).toContain("count = 0");
+  });
+
+  it("tool-layer guard refuses every write/shell/MCP tool name in read-only mode", () => {
+    for (const name of [
+      "write_file",
+      "apply_patch",
+      "delete_file",
+      "run_shell",
+      "run_checks",
+      "todo_write",
+      "fetch_url",
+      "web_search",
+      "mcp__server__tool",
+      "anything_else",
+    ]) {
+      expect(isReadOnlyToolAllowed(name)).toBe(false);
+    }
+    for (const name of [
+      "architecture",
+      "lsp_symbols",
+      "lsp_diagnostics",
+      "search_code",
+      "read_file",
+      "grep",
+      "glob",
+      "view_image",
+    ]) {
+      expect(isReadOnlyToolAllowed(name)).toBe(true);
+    }
+    // Second line of defense: an empty write scope denies staged writes
+    // even if a write tool were somehow constructed.
+    const root = fixture();
+    const workspace = new StagedWorkspace(root, MAX_STAGED_BYTES, []);
+    expect(() => workspace.stageWrite("src/counter.ts", "x")).toThrow();
+    expect(() => workspace.stageDelete("src/counter.ts")).toThrow();
+    expect(() =>
+      workspace.stagePatch("--- a/src/counter.ts\n+++ b/src/counter.ts\n@@ -1 +1 @@\n-a\n+b\n"),
+    ).toThrow();
   });
 });

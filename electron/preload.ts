@@ -6,6 +6,7 @@ import {
   type ConstraintRuleDraft,
   type ToolAuditEntry,
   type AppState,
+  type ChatMode,
   type FileContent,
   type FileNode,
   type GitActionResult,
@@ -47,8 +48,8 @@ const bridge: JinBridge = {
   amendArchitecture: (versionId: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.amendArchitecture, versionId) as Promise<AppState>,
   mergeIntent: () => ipcRenderer.invoke(IPC_CHANNELS.mergeIntent) as Promise<AppState>,
-  sendMessage: (text: string, images?: string[]) =>
-    ipcRenderer.invoke(IPC_CHANNELS.sendMessage, text, images) as Promise<AppState>,
+  sendMessage: (text: string, images?: string[], mode?: ChatMode) =>
+    ipcRenderer.invoke(IPC_CHANNELS.sendMessage, text, images, mode) as Promise<AppState>,
   approveProposal: (id: string, note?: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.approveProposal, id, note) as Promise<AppState>,
   rejectProposal: (id: string, note?: string) =>

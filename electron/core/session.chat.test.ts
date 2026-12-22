@@ -636,6 +636,79 @@ describe("compaction + proposal persistence (mid-change 15/16)", () => {
     expect(parsed.messages[2]?.reasoningMs).toBeUndefined();
   });
 
+  it("parseChatCache keeps a valid acceptance report, drops a malformed one, tolerates legacy", () => {
+    const report = {
+      version: 1,
+      outcome: "fail",
+      failureStage: "project-checks",
+      gates: [
+        {
+          id: "assertions",
+          status: "fail",
+          authority: "deterministic",
+          hardFailure: true,
+          checks: [{ name: "assertion: grep TODO", status: "fail", detail: "no match" }],
+          passed: 0,
+          failed: 1,
+          skipped: 0,
+        },
+        { id: "bogus-gate", status: "pass", checks: [] },
+      ],
+      intercepts: [],
+      otherChecks: [],
+      ledger: {
+        committed: false,
+        fileCount: 1,
+        files: ["src/a.ts"],
+        addedLines: 2,
+        deletedLines: 1,
+        tokens: null,
+        durationMs: 900,
+      },
+    };
+    const parsed = parseChatCache(
+      JSON.stringify({
+        version: 2,
+        messages: [
+          {
+            id: "old",
+            role: "assistant",
+            kind: "implementation",
+            content: "legacy",
+            details: "check lines",
+            createdAt: "x",
+          },
+          {
+            id: "new",
+            role: "assistant",
+            kind: "error",
+            content: "failed",
+            details: "evidence",
+            createdAt: "x",
+            acceptanceReport: report,
+          },
+          {
+            id: "junk",
+            role: "assistant",
+            kind: "error",
+            content: "junk report",
+            details: "still here",
+            createdAt: "x",
+            acceptanceReport: { version: 99, gates: "nope" },
+          },
+        ],
+      }),
+    );
+    expect(parsed.messages).toHaveLength(3);
+    expect(parsed.messages[0]?.acceptanceReport).toBeUndefined();
+    expect(parsed.messages[0]?.details).toBe("check lines");
+    expect(parsed.messages[1]?.acceptanceReport?.gates).toHaveLength(1);
+    expect(parsed.messages[1]?.acceptanceReport?.gates[0]?.hardFailure).toBe(true);
+    expect(parsed.messages[1]?.acceptanceReport?.ledger.tokens).toBeNull();
+    expect(parsed.messages[2]?.acceptanceReport).toBeUndefined();
+    expect(parsed.messages[2]?.details).toBe("still here");
+  });
+
   async function sessionWithProposal(): Promise<{ session: ProjectSession; proposalId: string }> {
     mkdirSync(join(tmpDir, "src"), { recursive: true });
     writeFileSync(join(tmpDir, "src", "a.ts"), "export const a = 1;\n", "utf8");

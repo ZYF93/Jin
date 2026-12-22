@@ -37,6 +37,7 @@ import type {
   AgentStatus,
   AppState,
   ChatMessage,
+  ChatMode,
   ChatStream,
   ChatStreamActivity,
   ContextUsage,
@@ -148,7 +149,7 @@ import { UsageLedger, type UsageSource } from "./metrics/usage";
 import { computeProjectMetrics } from "./metrics/metrics";
 import { TaskMetricsLedger, type TaskMetricEventInput } from "./metrics/task-metrics";
 import { EMPTY_DELIVERY_METRICS } from "../../shared/ipc";
-import { normalizeProjectPath, runEkoCoder } from "./agent/eko-runtime";
+import { architectureSummary, normalizeProjectPath, runEkoCoder } from "./agent/eko-runtime";
 import {
   formatFacetIntents,
   implementationScopePaths,
@@ -219,6 +220,11 @@ import {
 import { compactionThresholdTokens, selectHistoryWithinBudget } from "../../shared/context-budget";
 import { trimChatMessages } from "../../shared/chat";
 import {
+  buildAcceptanceReport,
+  sanitizeAcceptanceReport,
+  type AcceptanceReport,
+} from "../../shared/acceptance-report";
+import {
   advanceWaitProgress,
   renderWorkerSections,
   upsertWorkerSection,
@@ -235,6 +241,14 @@ import {
   type ToolActivityInput,
 } from "./chat/tool-events";
 import { StatePushCoalescer } from "./session/state-push";
+import {
+  loadRetained,
+  prepareRetainedForPersist,
+  pruneRetained,
+  retainedPath,
+  writeRetained,
+  type RetainedDropReason,
+} from "./session/retained-store";
 import { diffProposalRevision, type ProposalRevisionDiff } from "../../shared/plan-revision-diff";
 
 const CHAT_FILE = "chat.json";
@@ -449,6 +463,17 @@ function normalizeChatMessage(message: ChatMessage): ChatMessage {
   } else {
     delete normalized.reasoningMs;
   }
+  // Legacy messages carry no mode (they are change turns); a hand-edited or
+  // future mode value drops instead of rendering as a mode Jin does not know.
+  if (message.mode !== "change" && message.mode !== "readonly") {
+    delete normalized.mode;
+  }
+  // Structured acceptance report: malformed sub-entries drop inside the
+  // sanitizer; a fundamentally malformed field drops whole and the message
+  // degrades to its details text instead of being lost.
+  const acceptanceReport = sanitizeAcceptanceReport(message.acceptanceReport);
+  if (acceptanceReport) normalized.acceptanceReport = acceptanceReport;
+  else delete normalized.acceptanceReport;
   return normalized;
 }
 
@@ -667,9 +692,18 @@ export class ProjectSession {
    * Staged edits + failure evidence retained per version after a failed
    * implementation, so a retry seeds the staging back and injects the
    * failure reason instead of re-running blind, and an acceptance-call
-   * failure can be re-accepted alone. In-memory only, like checkpoints.
+   * failure can be re-accepted alone. Persisted to
+   * `.jin/cache/retained.json` (see retained-store) so a restart or
+   * project switch restores it — re-validated against WAL version state,
+   * never resurrecting a cancelled/rolled-back/implemented version.
    */
   private readonly retainedImplementations = new Map<string, RetainedImplementation>();
+  /**
+   * retained.json was corrupt/unsupported at open: preserved + announced,
+   * and persistRetained must not overwrite or delete it until the user
+   * fixes or removes it (same treatment as proposal.json).
+   */
+  private retainedPersistBlocked = false;
   /** Images attached to the most recent user turn, forwarded to implementations. */
   private lastUserImages: import("./agent/provider").ImageAttachment[] = [];
   /**
@@ -764,6 +798,10 @@ export class ProjectSession {
     // Restore a pending-review proposal left by a previous session/project
     // visit, re-validated against the current architecture + code baseline.
     this.proposal = this.loadPersistedProposal();
+    // Restore retained staging from a previous session/project visit,
+    // aligned with WAL version state (dead versions are discarded, not
+    // resurrected) so retry / re-accept work after a restart.
+    this.loadRetainedImplementations();
     this.lsp = detectLanguageServers([], this.marketplace.specs());
     this.startWatcher();
   }
@@ -887,6 +925,7 @@ export class ProjectSession {
     state.codeDriftCache = null;
     state.checkpoints = new Map();
     state.retainedImplementations = new Map();
+    state.retainedPersistBlocked = false;
     state.lastCheckpointVersionId = null;
     state.lastUserImages = [];
     state.closed = false;
@@ -1244,6 +1283,7 @@ export class ProjectSession {
     ) {
       this.markProposalStale("architecture");
     }
+    this.pruneRetainedAgainstWal();
     if (announce && previous.length > 0 && !this.closed) {
       const incoming = loaded.records.filter(
         (record) => !previousIds.has(record.id) && !this.localWrites.has(record.id),
@@ -1550,6 +1590,152 @@ export class ProjectSession {
     return proposal;
   }
 
+  private retainedDropLabel(reason: RetainedDropReason): string {
+    if (reason === "expired") return this.t("session.retainedDropExpired");
+    if (reason === "over-count") return this.t("session.retainedDropOverCount");
+    if (reason === "missing") return this.t("session.retainedDropMissing");
+    return this.t(`status.${reason}` as MessageKey);
+  }
+
+  /** Announce discarded retained staging; discards are never silent. */
+  private announceRetainedDropped(
+    dropped: { versionId: string; reason: RetainedDropReason }[],
+  ): void {
+    if (dropped.length === 0) return;
+    const details = dropped
+      .map((drop) => {
+        const ordinal = this.snapshot.versions[drop.versionId]?.ordinal;
+        const label = ordinal ? `v${ordinal}` : drop.versionId.slice(0, 8);
+        return `${label} (${this.retainedDropLabel(drop.reason)})`;
+      })
+      .join(", ");
+    this.addMessage("system", "text", this.t("session.retainedDropped", { details }));
+  }
+
+  /**
+   * Restore retained staging persisted by a previous session. Entries are
+   * aligned with WAL version state first: cancelled / rolled-back /
+   * implemented / missing versions, expired entries and over-count entries
+   * are discarded (and announced), never resurrected. A corrupt file is
+   * backed up, announced, and never overwritten. In WAL repair mode the
+   * snapshot cannot be trusted, so entries load unpruned and the file is
+   * left untouched until the ledger is repaired.
+   */
+  private loadRetainedImplementations(): void {
+    const loaded = loadRetained(cachePath(this.root));
+    if (loaded.corrupt) {
+      this.retainedPersistBlocked = true;
+      this.addMessage(
+        "system",
+        "text",
+        `${this.t("retained.cacheCorrupt", {
+          backup: loaded.corrupt.backup ?? ".jin/cache/retained.json",
+        })} (${loaded.corrupt.error})`,
+      );
+      return;
+    }
+    if (loaded.entries.length === 0) return;
+    if (this.walRepair) {
+      for (const entry of loaded.entries) {
+        this.retainedImplementations.set(entry.versionId, entry);
+      }
+      return;
+    }
+    const { kept, dropped } = pruneRetained(loaded.entries, {
+      now: Date.now(),
+      versionStatus: (versionId) => this.snapshot.versions[versionId]?.status,
+    });
+    for (const entry of kept) this.retainedImplementations.set(entry.versionId, entry);
+    if (dropped.length > 0) {
+      // Persist the pruned set so dead staging does not reappear (and get
+      // re-announced) on every open.
+      this.persistRetained();
+      this.announceRetainedDropped(dropped);
+    }
+    for (const entry of kept) {
+      // The failure message with its retry/re-accept button normally
+      // survives in chat.json; only re-post an entry point when it is gone
+      // (chat trimmed/cleared), so reopening a project does not spam chat.
+      const hasEntryPoint = this.messages.some(
+        (message) =>
+          message.proposalId === entry.versionId &&
+          (message.action === "retry-implementation" ||
+            message.action === "reaccept-implementation" ||
+            message.action === "continue-implementation"),
+      );
+      if (hasEntryPoint) continue;
+      this.addMessage(
+        "assistant",
+        "text",
+        entry.edits.length > 0
+          ? this.t("session.retainedRestored", { count: entry.edits.length })
+          : this.t("session.retainedRestoredEvidenceOnly"),
+        {
+          proposalId: entry.versionId,
+          action: entry.reacceptOnly
+            ? ("reaccept-implementation" as const)
+            : ("retry-implementation" as const),
+        },
+      );
+    }
+  }
+
+  /**
+   * Persist the retained map to `.jin/cache/retained.json` atomically,
+   * applying the size caps first so memory and disk stay identical.
+   * Returns whether the write landed and which versions degraded to
+   * evidence-only; callers surface both instead of pretending the staging
+   * is safely stored.
+   */
+  private persistRetained(): { ok: boolean; degraded: string[] } {
+    if (this.retainedPersistBlocked) {
+      // Corrupt retained.json preserved at open: never overwrite or delete
+      // it. The user fixing/removing the file unblocks persistence.
+      if (existsSync(retainedPath(cachePath(this.root)))) return { ok: false, degraded: [] };
+      this.retainedPersistBlocked = false;
+    }
+    const { entries, degraded } = prepareRetainedForPersist([
+      ...this.retainedImplementations.values(),
+    ]);
+    this.retainedImplementations.clear();
+    for (const entry of entries) this.retainedImplementations.set(entry.versionId, entry);
+    try {
+      writeRetained(cachePath(this.root), entries);
+      return { ok: true, degraded };
+    } catch {
+      return { ok: false, degraded };
+    }
+  }
+
+  /**
+   * Drop one version's retained staging (successful commit, cancel,
+   * rollback) from memory and disk. Only Jin's retained.json is touched —
+   * never the user's working tree. If the disk write fails, the stale
+   * entry is still discarded on next open by WAL alignment (implemented /
+   * cancelled versions never restore).
+   */
+  private dropRetained(versionId: string): void {
+    if (this.retainedImplementations.delete(versionId)) this.persistRetained();
+  }
+
+  /**
+   * Re-align retained staging after a WAL refresh (e.g. a cancel/rollback
+   * pulled from a teammate): dead versions lose their staging immediately
+   * instead of lingering until the next restart. Skipped in WAL repair
+   * mode, where the snapshot cannot be trusted to judge versions.
+   */
+  private pruneRetainedAgainstWal(): void {
+    if (this.walRepair || this.retainedImplementations.size === 0) return;
+    const { dropped } = pruneRetained([...this.retainedImplementations.values()], {
+      now: Date.now(),
+      versionStatus: (versionId) => this.snapshot.versions[versionId]?.status,
+    });
+    if (dropped.length === 0) return;
+    for (const drop of dropped) this.retainedImplementations.delete(drop.versionId);
+    this.persistRetained();
+    this.announceRetainedDropped(dropped);
+  }
+
   /** True while a proposal awaits a decision (in review or stale). */
   private hasPendingProposal(): boolean {
     return this.proposal?.status === "in_review" || this.proposal?.status === "stale";
@@ -1600,13 +1786,22 @@ export class ProjectSession {
     content: string,
     extra: Pick<
       ChatMessage,
-      "proposalId" | "details" | "images" | "action" | "toolEvents" | "reasoning" | "reasoningMs"
+      | "proposalId"
+      | "details"
+      | "images"
+      | "action"
+      | "toolEvents"
+      | "reasoning"
+      | "reasoningMs"
+      | "mode"
+      | "acceptanceReport"
     > = {},
   ): ChatMessage {
     // Structured turn data is re-validated/capped here so every persisted
     // message respects the chat.json volume budget, whoever built it.
-    const { toolEvents, reasoning, reasoningMs, ...rest } = extra;
+    const { toolEvents, reasoning, reasoningMs, acceptanceReport, ...rest } = extra;
     const sanitizedEvents = sanitizeToolEvents(toolEvents);
+    const sanitizedReport = sanitizeAcceptanceReport(acceptanceReport);
     const message: ChatMessage = {
       id: ulid(),
       role,
@@ -1615,6 +1810,7 @@ export class ProjectSession {
       createdAt: nowIso(),
       ...rest,
       ...(sanitizedEvents ? { toolEvents: sanitizedEvents } : {}),
+      ...(sanitizedReport ? { acceptanceReport: sanitizedReport } : {}),
       ...(reasoning?.trim() ? { reasoning: capReasoning(reasoning) } : {}),
       ...(reasoningMs !== undefined && reasoningMs >= 0
         ? { reasoningMs: Math.floor(reasoningMs) }
@@ -2384,8 +2580,313 @@ export class ProjectSession {
     });
   }
 
-  async sendMessage(text: string, images: readonly string[] = []): Promise<AppState> {
-    return this.sendMessageInternal(text, images, {});
+  async sendMessage(
+    text: string,
+    images: readonly string[] = [],
+    mode: ChatMode = "change",
+  ): Promise<AppState> {
+    // The mode is per-turn, captured at send time: switching the composer
+    // chip while a turn runs (or while turns queue) never rewrites a turn
+    // that was already sent.
+    return mode === "readonly"
+      ? this.sendReadonlyMessage(text, images)
+      : this.sendMessageInternal(text, images, {});
+  }
+
+  /** LSP symbol lookup shared by implementation workers and read-only Q&A. */
+  private lspSymbolsFor(
+    path: string,
+    query: string,
+    limit: number,
+  ): Array<{ name: string; kind: string; line?: number; detail: string }> {
+    const all = this.lastLspFacts?.symbols ?? [];
+    const byPath = all.filter((symbol) => symbol.path === path);
+    const filtered = query
+      ? byPath.filter((symbol) => symbol.name.toLowerCase().includes(query.toLowerCase()))
+      : byPath;
+    return filtered.slice(0, limit).map((symbol) => ({
+      name: symbol.name,
+      kind: symbol.kind,
+      ...(symbol.line !== undefined ? { line: symbol.line } : {}),
+      detail: symbol.detail,
+    }));
+  }
+
+  /** LSP diagnostics lookup shared by implementation workers and read-only Q&A. */
+  private lspDiagnosticsFor(
+    path?: string,
+    severity?: "error" | "warning" | "info",
+    limit?: number,
+  ): Array<{
+    path: string;
+    line: number;
+    character: number;
+    severity: string;
+    message: string;
+    source: string;
+  }> {
+    const all = this.lastLspFacts?.diagnostics ?? [];
+    let filtered = path ? all.filter((entry) => entry.path === path) : all;
+    if (severity) filtered = filtered.filter((entry) => entry.severity === severity);
+    return filtered.slice(0, limit ?? 30);
+  }
+
+  /**
+   * One read-only Q&A turn: pure consultation over the existing Eko tool
+   * loop, restricted to read tools. It never plans, never creates a
+   * proposal or WAL version, never compacts/deletes history, and never
+   * triggers a scan refresh (which writes manifest/LSP/RAG caches) — the
+   * only writes are the chat history itself, attached-image files, and the
+   * usage ledger. A pending proposal does not block it (asking about the
+   * proposal under review is a primary use) and is left untouched.
+   *
+   * WAL repair mode refuses it: the architecture facts it answers from are
+   * folded from the WAL, which is exactly what repair mode cannot trust
+   * (snapshot empty or fatally conflicted), so an answer could present a
+   * partial architecture as fact. The error tells the user how to repair.
+   */
+  private async sendReadonlyMessage(text: string, images: readonly string[]): Promise<AppState> {
+    const trimmed = text.trim();
+    const request = trimmed || (images.length ? this.t("chat.imageOnlyTurn") : "");
+    if (!request) return this.getState();
+    if (this.walRepair) {
+      throw new Error(this.t("error.readonlyWalRepair"));
+    }
+    if (!this.scanStatus.firstScanComplete) {
+      throw new Error(this.t("error.firstScanRequired"));
+    }
+    const operation = this.acquireOperation("readonly");
+    try {
+      const provider = this.deps.settings.providerConfig();
+      if (!isProviderConfigured(provider)) {
+        throw new Error(this.t("error.providerRequired"));
+      }
+      const signal = operation.signal;
+      const prepared = prepareChatImages(images, {
+        root: this.root,
+        cacheDir: cachePath(this.root),
+      });
+      if (!trimmed && images.length > 0 && prepared.refs.length === 0) {
+        throw new Error(this.t("session.imageRejected", { details: prepared.rejected.join("; ") }));
+      }
+      const userMessage = this.addMessage("user", "text", trimmed, {
+        mode: "readonly",
+        ...(prepared.refs.length ? { images: prepared.refs } : {}),
+      });
+      if (prepared.rejected.length > 0) {
+        this.addMessage(
+          "system",
+          "text",
+          this.t("session.imageRejected", { details: prepared.rejected.join("; ") }),
+        );
+      }
+      // Deliberately not lastUserImages: a question's attachments must not
+      // leak into a later implementation run.
+      this.agentStatus = { phase: "planning", message: this.t("session.readonlyAnswering") };
+      this.setAgentWait("readonly", this.t("wait.readonly"), { fresh: true });
+      this.emitEvent({ type: "agent", status: this.agentStatus, state: this.getState() });
+      // History by token budget, summary first — but no compaction: a
+      // read-only turn must not delete or rewrite earlier history. The
+      // budget selection caps the prompt; a later change turn compacts.
+      const policy: CompactionPolicy = {
+        contextWindow: provider.contextWindow,
+        ratio: provider.compactionRatio,
+        keepTurns: 8,
+      };
+      const selected = selectHistoryWithinBudget(
+        this.messages
+          .filter(
+            (message) =>
+              message.id !== userMessage.id &&
+              (message.kind === "text" || message.kind === "proposal"),
+          )
+          .map((message) => ({ role: message.role, content: message.content })),
+        compactionThreshold(policy),
+        { summary: summaryPrompt(this.conversationSummary) },
+      );
+      const pending = this.hasPendingProposal() ? this.proposal : null;
+      const proposalContext = pending
+        ? [
+            "PENDING PROPOSAL UNDER REVIEW (not approved; the user may be asking about it — do not treat it as decided, and do not modify it):",
+            `Title: ${pending.intent.title}`,
+            `Goal: ${pending.intent.goal}`,
+            ...pending.intent.tasks.map(
+              (task) =>
+                `- Task: ${task.title}${task.files?.length ? ` (files: ${task.files.join(", ")})` : ""}`,
+            ),
+            `Architecture ops in the proposal: ${pending.ops.length}`,
+          ].join("\n")
+        : "";
+      const historyBlock = selected.history.length
+        ? [
+            "CONVERSATION SO FAR (oldest first):",
+            ...selected.history.map((message) => `[${message.role}] ${message.content}`),
+          ].join("\n\n")
+        : "";
+      const task = [
+        historyBlock,
+        // Architecture facts injected up front (same summary the coder
+        // gets), so simple questions need no tool call at all.
+        architectureSummary(this.snapshot, pending?.intent ?? null),
+        proposalContext,
+        mentionContext(request, this.root).block,
+        `QUESTION:\n${request}`,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      const language = this.deps.settings.get().language;
+      const rules = this.agentRules();
+      const system = [
+        "You are Jin answering a read-only question about this project. You cannot change anything: no file writes, no shell, no proposal, no WAL entry. Your tools are read-only (architecture facts, LSP symbols/diagnostics, code search, file reads, grep/glob).",
+        "Rules:",
+        "- Answer the question directly, grounded in the architecture facts and code you inspect. Cite concrete file paths (and symbols/lines where useful).",
+        "- Tool hierarchy: architecture facts first, then lsp_symbols/lsp_diagnostics, then search_code, then read_file/grep/glob for exact text.",
+        "- If the facts do not answer it, say what you could not verify instead of guessing.",
+        "- If the user asks you to make a change, explain briefly that read-only mode cannot change anything and they should switch the composer to Change request mode; still answer any informational part.",
+        `- Reply in ${language === "zh" ? "Chinese" : "the user's language"}. Use Markdown where it helps.`,
+        ...(rules ? [`\nRULES FROM AGENTS.md (respect while answering):\n${rules}`] : []),
+      ].join("\n");
+      const settings = this.deps.settings.get();
+      let streamed = "";
+      let reasoning = "";
+      this.startStream(this.t("chat.streamReadonly"));
+      try {
+        const result = await runEkoCoder({
+          root: this.root,
+          readOnly: true,
+          allowedPaths: [],
+          provider: provider as ProviderConfig,
+          system,
+          task,
+          temperature: settings.agent.temperature,
+          maxTokens: settings.agent.maxTokens,
+          signal,
+          snapshot: this.snapshot,
+          intent: pending?.intent ?? null,
+          ops: pending?.ops ?? [],
+          reusePlan: null,
+          searchCode: (query, limit) => this.rag.search(query, limit ?? 8),
+          lspSymbols: (path, query, limit) => this.lspSymbolsFor(path, query, limit),
+          lspDiagnostics: (path, severity, limit) => this.lspDiagnosticsFor(path, severity, limit),
+          // No mcpTools, no web search: Q&A stays inside the project.
+          images: prepared.dataUrls,
+          maxSteps: settings.agent.maxSteps ?? 32,
+          onStep: (step, total) => {
+            if (signal.aborted) return;
+            this.setAgentWait("readonly", this.t("wait.readonlyStep", { current: step, total }), {
+              current: step,
+              total,
+            });
+            this.emitProgressState(`readonly-step:${step}/${total}`);
+          },
+          onRetryWait: (wait) => {
+            if (signal.aborted) return;
+            this.agentStatus = {
+              phase: "planning",
+              message: this.retryWaitMessage(wait.waitMs),
+            };
+            this.setAgentWait("retry-wait", this.retryWaitMessage(wait.waitMs));
+            this.emitState();
+          },
+          onUsage: (usage) => this.recordUsage("readonly", provider.model, usage),
+          onThinking: (thinking) => {
+            if (signal.aborted) return;
+            reasoning = thinking;
+            this.updateStream(streamed, {
+              reasoning,
+              label: this.t("chat.streamReadonly"),
+              ...(streamed ? {} : { phase: "thinking" as const }),
+            });
+          },
+          onText: (answer) => {
+            if (signal.aborted) return;
+            streamed = answer;
+            this.updateStream(streamed, {
+              reasoning,
+              label: this.t("chat.streamReadonly"),
+              phase: "responding",
+            });
+          },
+          onActivity: (entry) => {
+            if (signal.aborted) return;
+            this.pushActivity(entry);
+          },
+          onProgress: (message) => {
+            if (signal.aborted) return;
+            this.agentStatus = { phase: "planning", message };
+            this.updateStream(streamed, { reasoning, label: message, phase: "thinking" });
+            this.emitProgressState(`readonly-progress:${message}`);
+          },
+        });
+        const extras = this.captureStreamExtras();
+        this.finishStream();
+        if (signal.aborted) {
+          // Resolved just as the user stopped: keep the partial answer,
+          // labelled stopped, like a cancelled planning turn.
+          const draft = streamed.trim() || result.summary.trim();
+          if (draft) {
+            this.addMessage(
+              "assistant",
+              "text",
+              stoppedMessage(draft, this.t("session.turnStopped")),
+              { ...extras, mode: "readonly" },
+            );
+          }
+          this.agentStatus = this.emptyAgentStatus();
+          this.emitState();
+          return this.getState();
+        }
+        // Eko returns the literal "Unfinished" when the step budget runs
+        // out; never surface that as the answer.
+        const answer =
+          result.summary.trim() === "Unfinished"
+            ? (streamed.trim() !== "Unfinished" ? streamed.trim() : "") ||
+              this.t("session.readonlyUnfinished")
+            : result.summary;
+        this.addMessage("assistant", "text", answer, {
+          ...extras,
+          mode: "readonly",
+        });
+        this.agentStatus = this.emptyAgentStatus();
+        this.emitState();
+        return this.getState();
+      } catch (error) {
+        const extras = this.captureStreamExtras();
+        this.finishStream();
+        if (signal.aborted) {
+          const draft = streamed.trim();
+          if (draft) {
+            this.addMessage(
+              "assistant",
+              "text",
+              stoppedMessage(draft, this.t("session.turnStopped")),
+              { ...extras, mode: "readonly" },
+            );
+          }
+          this.agentStatus = this.emptyAgentStatus();
+          this.emitState();
+          return this.getState();
+        }
+        const message = this.errorMessage(error);
+        this.agentStatus = { phase: "error", message };
+        this.addMessage(
+          "assistant",
+          "error",
+          streamed.trim()
+            ? `${streamed.trim()}\n\n${this.t("session.readonlyFailed", { message })}`
+            : this.t("session.readonlyFailed", { message }),
+          {
+            details: error instanceof ProviderError ? error.details : undefined,
+            ...extras,
+            mode: "readonly",
+          },
+        );
+        this.emitState();
+        return this.getState();
+      }
+    } finally {
+      operation.release();
+    }
   }
 
   /**
@@ -2447,12 +2948,10 @@ export class ProjectSession {
       // The user's message goes on screen FIRST. Compaction (an LLM summary
       // can take up to 90s) runs after, inside the planning operation, so
       // the interface never looks unresponsive and Stop cancels it.
-      const userMessage = this.addMessage(
-        "user",
-        "text",
-        options.displayText ?? trimmed,
-        prepared.refs.length ? { images: prepared.refs } : {},
-      );
+      const userMessage = this.addMessage("user", "text", options.displayText ?? trimmed, {
+        mode: "change",
+        ...(prepared.refs.length ? { images: prepared.refs } : {}),
+      });
       if (prepared.rejected.length > 0) {
         this.addMessage(
           "system",
@@ -2492,7 +2991,9 @@ export class ProjectSession {
           if (signal.aborted) {
             // Stop during compaction: nothing was deleted, no proposal is
             // fabricated, and the user's message stays on screen.
-            this.addMessage("assistant", "text", this.t("session.compactionCancelled"));
+            this.addMessage("assistant", "text", this.t("session.compactionCancelled"), {
+              mode: "change",
+            });
             this.agentStatus = this.emptyAgentStatus();
             this.emitState();
             return this.getState();
@@ -2608,7 +3109,7 @@ export class ProjectSession {
                 "assistant",
                 "text",
                 stoppedMessage(draft, this.t("session.turnStopped")),
-                extras,
+                { ...extras, mode: "change" },
               );
             }
             this.agentStatus = this.emptyAgentStatus();
@@ -2631,7 +3132,7 @@ export class ProjectSession {
               "assistant",
               "text",
               stoppedMessage(draft, this.t("session.turnStopped")),
-              extras,
+              { ...extras, mode: "change" },
             );
           }
           this.agentStatus = this.emptyAgentStatus();
@@ -2654,7 +3155,7 @@ export class ProjectSession {
                   { message: plan.assistantMessage },
                 )
               : plan.assistantMessage,
-            extras,
+            { ...extras, mode: "change" },
           );
           this.agentStatus = this.emptyAgentStatus();
           this.emitState();
@@ -2688,7 +3189,7 @@ export class ProjectSession {
             `${options.replanOf ? `${this.t(options.replanKind === "changes" ? "session.revisionFailed" : "session.replanFailed", { message: "" })}\n\n` : ""}${plan.assistantMessage}\n\n${this.t("session.noPlanDowngrade")}${
               downgradeNotes.length ? `\n${downgradeNotes.join("\n")}` : ""
             }`,
-            extras,
+            { ...extras, mode: "change" },
           );
           this.agentStatus = this.emptyAgentStatus();
           this.emitState();
@@ -2740,7 +3241,7 @@ export class ProjectSession {
               "assistant",
               "text",
               this.t("session.revisionSupersededChat", { title: previous.intent.title }),
-              { proposalId: previous.id },
+              { proposalId: previous.id, mode: "change" },
             );
           }
         }
@@ -2804,7 +3305,7 @@ export class ProjectSession {
           "assistant",
           "proposal",
           `${plan.assistantMessage}\n\n${reuseText}${notes.length ? `\n\n${this.t("session.notes", { notes: notes.join(" ") })}` : ""}`,
-          { proposalId: proposal.id, ...extras },
+          { proposalId: proposal.id, ...extras, mode: "change" },
         );
         this.agentStatus = this.emptyAgentStatus();
         this.emitState();
@@ -2836,6 +3337,7 @@ export class ProjectSession {
             // Stream is still alive here (finished in finally): keep the
             // turn's reasoning/tool events on the failure message.
             ...this.captureStreamExtras(),
+            mode: "change",
           },
         );
         this.emitState();
@@ -4448,12 +4950,56 @@ export class ProjectSession {
     let latestChanged: StagedFileEdit[] = [];
     let latestProjectChecks: ImplementationCheck[] = retained?.projectChecks ?? [];
     let latestAcceptanceDetail: string | undefined = retained?.acceptanceDetail;
+    const metricTokensAtStart = this.usageTokensTotal();
+    let latestAcceptanceCheck: ImplementationCheck | null = null;
+    let latestConstraintRules: ConstraintRule[] = [];
+    const attemptStartedAt = Date.now();
+    // Structured acceptance report for the outcome chat message. Tokens are
+    // the usage-ledger delta over the attempt (same口径 as task metrics);
+    // duration is wall time of this attempt. Rules load on demand for the
+    // paths that never ran checks this round (reaccept / early failure) so
+    // intercepts still carry source/approval metadata when available.
+    const acceptanceReportFor = (input: {
+      outcome: "pass" | "fail";
+      failureStage?: string;
+      projectChecks: readonly ImplementationCheck[] | null;
+      acceptanceCheck?: ImplementationCheck | null;
+      acceptanceState: "ran" | "assertions-only" | "not-run" | "call-failed";
+      acceptanceCallError?: string;
+      otherChecks?: readonly ImplementationCheck[];
+      edits: readonly StagedFileEdit[];
+      committed: boolean;
+    }): AcceptanceReport => {
+      let rules = latestConstraintRules;
+      if (rules.length === 0) {
+        try {
+          rules = loadConstraints(this.root).file.rules.filter((rule) => rule.enabled);
+        } catch {
+          rules = [];
+        }
+      }
+      return buildAcceptanceReport({
+        ...input,
+        assertionCount: intentAssertions(proposal.intent).length,
+        constraintRules: rules,
+        tokens: Math.max(0, this.usageTokensTotal() - metricTokensAtStart),
+        durationMs: Date.now() - attemptStartedAt,
+      });
+    };
+    const acceptanceStateFor = (
+      check: ImplementationCheck | null,
+    ): "ran" | "assertions-only" | "not-run" =>
+      !check
+        ? "not-run"
+        : acceptanceCriteria(proposal.intent).length === 0 &&
+            intentAssertions(proposal.intent).length > 0
+          ? "assertions-only"
+          : "ran";
     let attemptSummary = retained?.summary ?? "";
     let attemptNotes: string[] = retained?.notes ?? [];
     let attemptWarnings: string[] = [];
     // Delivery-metric tracking for this attempt (recorded exactly once, on
     // success or failure, in the success path / catch block below).
-    const metricTokensAtStart = this.usageTokensTotal();
     let metricRepairRounds = 0;
     let metricAcceptance: "pass" | "fail" | "none" = "none";
     let metricRecorded = false;
@@ -4695,25 +5241,9 @@ Rules:
                   ops: proposal.ops,
                   reusePlan,
                   searchCode: (query, limit) => this.rag.search(query, limit ?? 8),
-                  lspSymbols: (path, query, limit) => {
-                    const all = this.lastLspFacts?.symbols ?? [];
-                    const byPath = all.filter((s) => s.path === path);
-                    const filtered = query
-                      ? byPath.filter((s) => s.name.toLowerCase().includes(query.toLowerCase()))
-                      : byPath;
-                    return filtered.slice(0, limit).map((s) => ({
-                      name: s.name,
-                      kind: s.kind,
-                      ...(s.line !== undefined ? { line: s.line } : {}),
-                      detail: s.detail,
-                    }));
-                  },
-                  lspDiagnostics: (path, severity, limit) => {
-                    const all = this.lastLspFacts?.diagnostics ?? [];
-                    let filtered = path ? all.filter((d) => d.path === path) : all;
-                    if (severity) filtered = filtered.filter((d) => d.severity === severity);
-                    return filtered.slice(0, limit ?? 30);
-                  },
+                  lspSymbols: (path, query, limit) => this.lspSymbolsFor(path, query, limit),
+                  lspDiagnostics: (path, severity, limit) =>
+                    this.lspDiagnosticsFor(path, severity, limit),
                   mcpTools: this.mcp.agentTools(signal),
                   images: this.lastUserImages,
                   rtk: settings.agent.rtkCompression,
@@ -5100,6 +5630,7 @@ Rules:
             const assertions = intentAssertions(proposal.intent);
             const loaded = loadConstraints(this.root);
             const enabledRules = loaded.file.rules.filter((rule) => rule.enabled);
+            latestConstraintRules = enabledRules;
             if (loaded.error) {
               checks.push({
                 name: "constraint: store",
@@ -5170,25 +5701,9 @@ Rules:
               ops: proposal.ops,
               reusePlan,
               searchCode: (query, limit) => this.rag.search(query, limit ?? 8),
-              lspSymbols: (path, query, limit) => {
-                const all = this.lastLspFacts?.symbols ?? [];
-                const byPath = all.filter((entry) => entry.path === path);
-                const filtered = query
-                  ? byPath.filter((entry) => entry.name.toLowerCase().includes(query.toLowerCase()))
-                  : byPath;
-                return filtered.slice(0, limit).map((entry) => ({
-                  name: entry.name,
-                  kind: entry.kind,
-                  ...(entry.line !== undefined ? { line: entry.line } : {}),
-                  detail: entry.detail,
-                }));
-              },
-              lspDiagnostics: (path, severity, limit) => {
-                const all = this.lastLspFacts?.diagnostics ?? [];
-                let filtered = path ? all.filter((entry) => entry.path === path) : all;
-                if (severity) filtered = filtered.filter((entry) => entry.severity === severity);
-                return filtered.slice(0, limit ?? 30);
-              },
+              lspSymbols: (path, query, limit) => this.lspSymbolsFor(path, query, limit),
+              lspDiagnostics: (path, severity, limit) =>
+                this.lspDiagnosticsFor(path, severity, limit),
               mcpTools: this.mcp.agentTools(signal),
               images: this.lastUserImages,
               rtk: settings.agent.rtkCompression,
@@ -5301,6 +5816,7 @@ Rules:
               onUsage: (usage) => this.recordUsage("implement", provider.model, usage),
             });
             latestAcceptanceDetail = check.detail;
+            latestAcceptanceCheck = check;
             metricAcceptance = check.status === "pass" ? "pass" : "fail";
             return check;
           },
@@ -5323,7 +5839,10 @@ Rules:
               });
             });
             committed = true;
-            this.retainedImplementations.delete(proposal.id);
+            // Landed: the retained staging has served its purpose; clear
+            // it from memory and disk so it cannot be retried over the
+            // code that just committed.
+            this.dropRetained(proposal.id);
           },
           isAborted: () => signal.aborted,
         },
@@ -5478,6 +5997,19 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
         {
           proposalId: proposal.id,
           details,
+          acceptanceReport: acceptanceReportFor({
+            outcome: verified ? "pass" : "fail",
+            projectChecks,
+            acceptanceCheck,
+            acceptanceState: acceptanceStateFor(acceptanceCheck),
+            otherChecks: [
+              verification.check,
+              reuseCheck,
+              ...(languageCheck ? [languageCheck] : []),
+            ],
+            edits: changedFinal,
+            committed: true,
+          }),
           ...extras,
           // Failed checks / incomplete: offer a retry affordance in the chat.
           ...(failed ? { action: "retry-implementation" as const } : {}),
@@ -5513,6 +6045,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       // acceptance-call failure can be re-accepted alone. A committed
       // attempt is never retained — its code already landed.
       let retainedNow: RetainedImplementation | null = null;
+      let retainedPersistOk = true;
       if (!cancelled && !committed) {
         const stagedNow = pipelineError ? pipelineError.staged : latestChanged;
         retainedNow = {
@@ -5533,6 +6066,12 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
           retainedAt: nowIso(),
         };
         this.retainedImplementations.set(proposal.id, retainedNow);
+        // Persist so a restart / project switch restores the staging and
+        // the retry/re-accept entry points. Size caps may degrade this
+        // entry to evidence-only; read back the stored copy so the
+        // message below (and the action button) match what was kept.
+        retainedPersistOk = this.persistRetained().ok;
+        retainedNow = this.retainedImplementations.get(proposal.id) ?? retainedNow;
         if (stage === "acceptance") {
           // A retained acceptance failure is correction-shaped evidence:
           // distill a pending constraint proposal from it (best effort,
@@ -5578,9 +6117,16 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       const extras = this.captureStreamExtras();
       this.finishStream();
       const retainedLine = retainedNow
-        ? retainedNow.edits.length > 0
-          ? this.t("session.retainedStaged", { count: retainedNow.edits.length })
-          : this.t("session.retainedEvidenceOnly")
+        ? [
+            retainedNow.editsDropped
+              ? this.t("session.retainedEditsTooLarge", {
+                  mb: (retainedNow.editsDropped.bytes / (1024 * 1024)).toFixed(1),
+                })
+              : retainedNow.edits.length > 0
+                ? this.t("session.retainedStaged", { count: retainedNow.edits.length })
+                : this.t("session.retainedEvidenceOnly"),
+            ...(retainedPersistOk ? [] : [this.t("session.retainedPersistFailed")]),
+          ].join("\n")
         : "";
       this.addMessage(
         "assistant",
@@ -5617,6 +6163,21 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
               ...(retainedNow?.warnings ?? []),
               ...(failedActivityLog ? ["\n---\n" + failedActivityLog] : []),
             ].join("\n") || undefined,
+          acceptanceReport: acceptanceReportFor({
+            outcome: "fail",
+            ...(committed ? {} : { failureStage: stage }),
+            projectChecks:
+              pipelineError?.projectChecks ??
+              (latestProjectChecks.length > 0 ? latestProjectChecks : null),
+            acceptanceCheck: pipelineError?.acceptanceCheck ?? latestAcceptanceCheck,
+            acceptanceState:
+              stage === "acceptance-call"
+                ? "call-failed"
+                : acceptanceStateFor(pipelineError?.acceptanceCheck ?? latestAcceptanceCheck),
+            ...(stage === "acceptance-call" ? { acceptanceCallError: rawMessage } : {}),
+            edits: pipelineError ? pipelineError.staged : latestChanged,
+            committed,
+          }),
           ...extras,
           // Acceptance call itself failed with staging retained: offer the
           // acceptance-only re-run. Other failures offer an evidence-fed retry.
@@ -5751,7 +6312,9 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       );
       appendRecord(walPath(this.root), record);
       this.localWrites.add(record.id);
-      this.retainedImplementations.delete(versionId);
+      // Cancel/rollback discards retained staging on disk too; the WAL
+      // decision above is the backstop if this write ever fails.
+      this.dropRetained(versionId);
       if (this.proposal?.id === versionId) this.setProposal(null);
       this.refreshFromWal();
       this.recordTaskMetric({ kind: "undo", versionId });

@@ -14,6 +14,7 @@
 
 export type OperationKind =
   | "planning"
+  | "readonly"
   | "scan"
   | "retry-semantic"
   | "merge"

@@ -83,6 +83,12 @@ describe("WAL repair mode", () => {
     expect(state.messages.map((m) => m.content).join("\n")).toMatch(/read-only|只读/);
     await expect(session.scan()).rejects.toThrow(/read-only|只读/);
     await expect(session.sendMessage("hello")).rejects.toThrow(/read-only|只读/);
+    // Read-only Q&A is refused too: its architecture facts come from the WAL
+    // fold, which is exactly what repair mode cannot trust. The error must
+    // say how to get unstuck, and the WAL stays untouched.
+    await expect(session.sendMessage("what does this module do?", [], "readonly")).rejects.toThrow(
+      /repair|修复/i,
+    );
     await expect(session.mergeIntent()).rejects.toThrow(/read-only|只读/);
     expect(readFileSync(walFile(), "utf8")).toBe(bad);
     session.close();

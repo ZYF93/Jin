@@ -252,6 +252,9 @@ const en = {
   "chat.requestChangesWithDraft": "Request changes with this draft",
   "chat.placeholder.working": "Jin is working — press Enter to queue the next message…",
   "chat.placeholder.project": "Describe an Intent, change, or refactor…",
+  "chat.placeholder.readonly": "Ask about this project… (read-only — nothing will be changed)",
+  "chat.placeholder.reviewReadonly":
+    "Ask about this proposal… (read-only — the review stays untouched)",
   "chat.placeholder.none": "Open a project first…",
   "chat.queued":
     "1 turn queued — sends when the current turn settles.|{count} turns queued — sends when the current turn settles.",
@@ -320,6 +323,33 @@ const en = {
   "chat.details": "Implementation & verification details",
   "chat.toolCalls": "Tool calls & details",
   "chat.toolCallLog": "{count} tool call|{count} tool calls",
+  "chat.acceptance.title": "Acceptance gates",
+  "chat.acceptance.gate.project-checks": "Project checks",
+  "chat.acceptance.gate.assertions": "Deterministic assertions",
+  "chat.acceptance.gate.constraints": "Standing constraints",
+  "chat.acceptance.gate.model-acceptance": "Model acceptance",
+  "chat.acceptance.status.pass": "passed",
+  "chat.acceptance.status.fail": "failed",
+  "chat.acceptance.status.skip": "skipped",
+  "chat.acceptance.status.not-run": "not run",
+  "chat.acceptance.hardFailure": "Hard failure — the model cannot release this",
+  "chat.acceptance.skip.no-assertions": "No deterministic assertions in this plan",
+  "chat.acceptance.skip.no-constraints": "No enabled standing constraints",
+  "chat.acceptance.skip.assertions-only":
+    "Assertions-only plan — no semantic criteria, model review skipped",
+  "chat.acceptance.skip.not-run": "The attempt stopped before this gate",
+  "chat.acceptance.skip.call-failed": "The acceptance call itself failed",
+  "chat.acceptance.interceptTitle": "Constraint intercept",
+  "chat.acceptance.interceptSource": "source: {source}",
+  "chat.acceptance.interceptApprovedBy": "approved by {name}",
+  "chat.acceptance.otherChecks": "Post-commit checks",
+  "chat.acceptance.ledgerFiles": "Files",
+  "chat.acceptance.ledgerLines": "Lines",
+  "chat.acceptance.ledgerTokens": "Tokens",
+  "chat.acceptance.ledgerDuration": "Duration",
+  "chat.acceptance.noData": "no data",
+  "chat.acceptance.landed": "landed in the project",
+  "chat.acceptance.notLanded": "not landed (staged only)",
   "chat.thinking": "Thinking",
   "chat.undo": "Recall",
   "chat.undoMessage": "Withdraw this message from the history and refill the input with it",
@@ -361,6 +391,7 @@ const en = {
   "chat.historical": "historical",
   "chat.cancelAgent": "Cancel agent",
   "chat.streamPlanning": "Planning the turn…",
+  "chat.streamReadonly": "Answering (read-only)…",
   "chat.streamImplementing": "Writing code…",
   "chat.streamWaiting": "Waiting for the first token…",
   "chat.messageRecalled": "Message recalled",
@@ -405,7 +436,10 @@ const en = {
   "chat.mentionButton": "Reference a project file (@)",
   "chat.modeChange": "Change request",
   "chat.modeReadonly": "Read-only Q&A",
-  "chat.modeReadonlyPending": "Read-only Q&A mode is not implemented yet",
+  "chat.modeChangeHint":
+    "Describe a change — Jin drafts a proposal for your review before anything is written. The mode applies to the next message you send; queued messages keep the mode they were sent with.",
+  "chat.modeReadonlyHint":
+    "Ask about the project — read-only tools only, no proposal and no WAL version. The mode applies to the next message you send; queued messages keep the mode they were sent with, and switching while Jin works affects the next message, not the running turn.",
   "chat.profiles": "Provider profiles",
   "chat.profilesHint":
     "Applying a profile switches kind, endpoint, model, effort and context window — not the stored API key.",
@@ -1222,6 +1256,8 @@ const en = {
   "scan.walRepairRecovered": "WAL is readable again; read-only repair mode is off.",
   "error.walRepairMode":
     "WAL is damaged and Jin is in read-only repair mode. Fix or restore .jin/wal.jsonl from Git, then reopen the project.",
+  "error.readonlyWalRepair":
+    "Read-only Q&A is unavailable while the WAL is in repair mode: its architecture facts come from the WAL fold, which is exactly what is damaged, so answers could present a partial architecture as fact. Repair .jin/wal.jsonl (fix the banner's lines, restore it from Git, or upgrade Jin if the banner says the ledger is newer), reopen the project, then ask again. Nothing was sent.",
   "scan.archProgressDiscarded":
     "Saved scan progress was discarded ({reason}), so the next scan may redo work already paid for. Reason: {detail}",
   "scan.archProgressWriteFailed":
@@ -1245,6 +1281,8 @@ const en = {
   "wait.designFacets": "Designing facets (batch {current}/{total})…",
   "wait.designDone": "Architecture designed: {count} nodes",
   "wait.planning": "Planning the turn…",
+  "wait.readonly": "Answering read-only…",
+  "wait.readonlyStep": "Answering read-only (step {current}/{total})…",
   "wait.planningRepair":
     "Model reply did not match the schema — asking it to repair the JSON (extra call)…",
   "wait.compacting": "Compacting conversation history…",
@@ -1396,6 +1434,10 @@ const en = {
   "session.rejectedWithNote": "Rejected the proposal: {note}",
   "session.proposalFailed": "I could not prepare a proposal: {message}",
   "session.planning": "Planning the turn…",
+  "session.readonlyAnswering": "Answering read-only…",
+  "session.readonlyFailed": "I could not answer that: {message}",
+  "session.readonlyUnfinished":
+    "I ran out of tool steps before finishing that answer — try a narrower question, or @-reference the file you mean.",
   "session.implementing": "Implementing {title}…",
   "session.ekoImplementing": "Eko is implementing the approved architecture…",
   "session.verifying": "Running project checks and architecture conformance…",
@@ -1412,6 +1454,21 @@ const en = {
     "{count} staged file retained with the failure evidence; retrying will seed it back and inject the failure reason.|{count} staged files retained with the failure evidence; retrying will seed them back and inject the failure reason.",
   "session.retainedEvidenceOnly":
     "The failure evidence was retained; retrying will inject the failure reason instead of re-running blind.",
+  "session.retainedEditsTooLarge":
+    "The staged edits ({mb} MB) exceeded the retained-staging size cap, so only the failure evidence was kept; retrying will inject the failure reason and re-derive the edits.",
+  "session.retainedPersistFailed":
+    "Retained staging could not be saved to .jin/cache/retained.json, so it only lives in memory this session and will not survive a restart.",
+  "session.retainedRestored":
+    "Retained staging from a failed implementation was restored ({count} staged file, failure evidence kept). Retry or re-run acceptance to pick up where it stopped.|Retained staging from a failed implementation was restored ({count} staged files, failure evidence kept). Retry or re-run acceptance to pick up where it stopped.",
+  "session.retainedRestoredEvidenceOnly":
+    "Retained failure evidence from a failed implementation was restored (no staged edits kept). Retrying will inject the failure reason instead of re-running blind.",
+  "session.retainedDropped":
+    "Retained staging was discarded and will not be restored: {details}. Your working tree was not touched.",
+  "session.retainedDropExpired": "expired (kept at most 30 days)",
+  "session.retainedDropOverCount": "over the retained-version limit (newest 20 kept)",
+  "session.retainedDropMissing": "version no longer in the WAL",
+  "retained.cacheCorrupt":
+    "The retained-staging file (retained.json) was corrupt or in an unsupported format, so no staging was restored. The original was preserved as {backup} and Jin will not overwrite it; fix or remove .jin/cache/retained.json to re-enable retained staging.",
   "constraint.title": "Standing constraints",
   "constraint.hint":
     "Corrections distilled into deterministic checks. A proposal is never enforced until you approve it; enabled rules run on every implementation next to the project checks, and a failure cannot be overridden by the model acceptance review.",
@@ -1545,6 +1602,7 @@ const en = {
   "error.operationBusy":
     "Cannot start {requested} while {current} is running. Wait for it to finish, or press Stop to cancel it first — the running operation was left untouched.",
   "operation.planning": "planning",
+  "operation.readonly": "a read-only question",
   "operation.scan": "a scan",
   "operation.retry-semantic": "a semantic retry",
   "operation.merge": "a merge-intent draft",
@@ -1932,6 +1990,8 @@ const zh: Record<MessageKey, string> = {
   "chat.requestChangesWithDraft": "用这份草稿请求修改",
   "chat.placeholder.working": "Jin 正在工作——按 Enter 排队下一条消息…",
   "chat.placeholder.project": "描述一个意图、变更或重构…",
+  "chat.placeholder.readonly": "就这个项目提问…（只读，不会改任何东西）",
+  "chat.placeholder.reviewReadonly": "就这个提案提问…（只读，不影响审阅）",
   "chat.placeholder.none": "请先打开项目…",
   "chat.queued": "已排队 1 条。|已排队 {count} 条。",
   "chat.queued.note": "当前任务结束后自动发送；点击停止则暂停队列。",
@@ -1993,6 +2053,32 @@ const zh: Record<MessageKey, string> = {
   "chat.details": "实现与验证详情",
   "chat.toolCalls": "工具调用与详情",
   "chat.toolCallLog": "{count} 次工具调用",
+  "chat.acceptance.title": "验收四关",
+  "chat.acceptance.gate.project-checks": "项目检查",
+  "chat.acceptance.gate.assertions": "确定性断言",
+  "chat.acceptance.gate.constraints": "常驻约束",
+  "chat.acceptance.gate.model-acceptance": "模型验收",
+  "chat.acceptance.status.pass": "通过",
+  "chat.acceptance.status.fail": "失败",
+  "chat.acceptance.status.skip": "跳过",
+  "chat.acceptance.status.not-run": "未运行",
+  "chat.acceptance.hardFailure": "硬失败——模型无权放行",
+  "chat.acceptance.skip.no-assertions": "本计划没有确定性断言",
+  "chat.acceptance.skip.no-constraints": "没有启用的常驻约束",
+  "chat.acceptance.skip.assertions-only": "纯断言计划——无语义标准，跳过模型验收",
+  "chat.acceptance.skip.not-run": "本次尝试在此关之前已停止",
+  "chat.acceptance.skip.call-failed": "验收调用本身失败",
+  "chat.acceptance.interceptTitle": "约束拦截",
+  "chat.acceptance.interceptSource": "来源：{source}",
+  "chat.acceptance.interceptApprovedBy": "批准人 {name}",
+  "chat.acceptance.otherChecks": "落盘后检查",
+  "chat.acceptance.ledgerFiles": "文件",
+  "chat.acceptance.ledgerLines": "增删行",
+  "chat.acceptance.ledgerTokens": "Token",
+  "chat.acceptance.ledgerDuration": "耗时",
+  "chat.acceptance.noData": "无数据",
+  "chat.acceptance.landed": "已落盘到项目",
+  "chat.acceptance.notLanded": "未落盘（仅暂存）",
   "chat.thinking": "思考过程",
   "chat.undo": "撤回",
   "chat.undoMessage": "将本条消息从聊天历史中撤回，并把原文回填到输入框",
@@ -2027,6 +2113,7 @@ const zh: Record<MessageKey, string> = {
   "chat.historical": "历史",
   "chat.cancelAgent": "取消 Agent",
   "chat.streamPlanning": "正在规划本轮…",
+  "chat.streamReadonly": "正在只读回答…",
   "chat.streamImplementing": "正在写代码…",
   "chat.streamWaiting": "等待第一个 token…",
   "chat.messageRecalled": "消息已撤回",
@@ -2066,7 +2153,10 @@ const zh: Record<MessageKey, string> = {
   "chat.mentionButton": "引用项目文件（@）",
   "chat.modeChange": "提变更",
   "chat.modeReadonly": "只读提问",
-  "chat.modeReadonlyPending": "只读提问模式尚未落地",
+  "chat.modeChangeHint":
+    "描述一个变更——Jin 先起草提案供你审阅，批准前不写任何东西。模式随下一条发送的消息生效；已排队的消息保留发送时的模式。",
+  "chat.modeReadonlyHint":
+    "就项目提问——只有只读工具，不产生提案、不建 WAL 版本。模式随下一条发送的消息生效；已排队的消息保留发送时的模式，运行中切换只影响下一条，不影响正在跑的这一轮。",
   "chat.profiles": "配置档案",
   "chat.profilesHint": "应用档案只切换协议、地址、模型、努力度与上下文窗口，不切换已存密钥。",
   "chat.profilesManage": "去设置页管理",
@@ -2844,6 +2934,8 @@ const zh: Record<MessageKey, string> = {
   "scan.walRepairRecovered": "WAL 已恢复可读，只读修复模式已关闭。",
   "error.walRepairMode":
     "WAL 已损坏，Jin 处于只读修复模式。请修复或从 Git 恢复 .jin/wal.jsonl，然后重新打开项目。",
+  "error.readonlyWalRepair":
+    "WAL 修复模式下只读提问不可用：它的架构事实来自 WAL 折叠，而损坏的正是 WAL，回答可能把残缺架构当事实。请先修复 .jin/wal.jsonl（按横幅修行、从 Git 恢复，或横幅提示账本更新时升级 Jin），重新打开项目后再问。本条没有发送。",
   "scan.archProgressDiscarded":
     "已保存的扫描进度被丢弃（{reason}），下次扫描可能重做已付费的工作。原因：{detail}",
   "scan.archProgressWriteFailed":
@@ -2867,6 +2959,8 @@ const zh: Record<MessageKey, string> = {
   "wait.designFacets": "正在设计 facet（批次 {current}/{total}）…",
   "wait.designDone": "架构设计完成：{count} 个节点",
   "wait.planning": "正在规划本轮…",
+  "wait.readonly": "正在只读回答…",
+  "wait.readonlyStep": "正在只读回答（第 {current}/{total} 步）…",
   "wait.planningRepair": "模型回复不符合 schema，正在让它修复 JSON（额外一次调用）…",
   "wait.compacting": "正在压缩对话历史…",
   "wait.implementingStep": "正在实现（第 {current}/{total} 步）…",
@@ -3002,6 +3096,9 @@ const zh: Record<MessageKey, string> = {
   "session.rejectedWithNote": "已拒绝提案：{note}",
   "session.proposalFailed": "无法准备提案：{message}",
   "session.planning": "正在规划本轮…",
+  "session.readonlyAnswering": "正在只读回答…",
+  "session.readonlyFailed": "没能回答这个问题：{message}",
+  "session.readonlyUnfinished": "工具步数用完了还没答完——换个更窄的问题，或用 @ 引用你指的文件。",
   "session.implementing": "正在实现 {title}…",
   "session.ekoImplementing": "Eko 正在实现已批准的架构…",
   "session.verifying": "正在运行项目检查与架构一致性验证…",
@@ -3017,6 +3114,20 @@ const zh: Record<MessageKey, string> = {
   "session.retainedStaged":
     "已保留 {count} 个暂存文件与失败证据；重试时会把暂存种子回去并注入失败原因。",
   "session.retainedEvidenceOnly": "已保留失败证据；重试时会注入失败原因，不再盲重跑。",
+  "session.retainedEditsTooLarge":
+    "暂存编辑（{mb} MB）超过保留暂存的大小上限，因此只保留了失败证据；重试时会注入失败原因并重新生成编辑。",
+  "session.retainedPersistFailed":
+    "保留暂存未能保存到 .jin/cache/retained.json，本会话只存在内存中，重启后不会保留。",
+  "session.retainedRestored":
+    "已恢复失败实现的保留暂存（{count} 个暂存文件与失败证据）。重试或仅重新验收即可接着上次继续。",
+  "session.retainedRestoredEvidenceOnly":
+    "已恢复失败实现的保留证据（未保留暂存编辑）。重试时会注入失败原因，不再盲重跑。",
+  "session.retainedDropped": "保留暂存已被丢弃、不会再恢复：{details}。你的工作区文件未被触碰。",
+  "session.retainedDropExpired": "已过期（最多保留 30 天）",
+  "session.retainedDropOverCount": "超过保留版本数量上限（只保留最新 20 个）",
+  "session.retainedDropMissing": "版本已不在 WAL 中",
+  "retained.cacheCorrupt":
+    "保留暂存文件（retained.json）已损坏或为不支持的格式，因此没有恢复任何暂存。原文已保留为 {backup}，Jin 不会覆盖它；修复或删除 .jin/cache/retained.json 后可重新启用保留暂存。",
   "constraint.title": "常驻约束",
   "constraint.hint":
     "把纠正沉淀为确定性检查。提议在你批准前不会生效；启用的规则会在每次实现时与项目检查一起运行，失败不能被模型验收放行。",
@@ -3137,6 +3248,7 @@ const zh: Record<MessageKey, string> = {
   "error.operationBusy":
     "无法在{current}运行期间开始{requested}。请等待其完成，或先点停止取消它——正在运行的操作未受影响。",
   "operation.planning": "规划",
+  "operation.readonly": "只读提问",
   "operation.scan": "扫描",
   "operation.retry-semantic": "语义重试",
   "operation.merge": "合并意图起草",

@@ -6,6 +6,7 @@ import type {
   AgentPhase,
   ArchSnapshot,
   ChatMessage,
+  ChatMode,
   ProposalView,
   VersionStatus,
 } from "../../shared/ipc";
@@ -268,9 +269,14 @@ export function shouldFlushQueue(state: {
   reviewing: boolean;
   heldAfterStop: boolean;
   queueLength: number;
+  /** Mode of the queue head; a read-only question may run during review. */
+  nextMode?: ChatMode;
 }): boolean {
   if (state.queueLength === 0 || state.heldAfterStop) return false;
-  if (state.busy || state.reviewing) return false;
+  if (state.busy) return false;
+  // A pending review holds change turns (they would collide with the
+  // proposal decision) but not read-only questions about that proposal.
+  if (state.reviewing && state.nextMode !== "readonly") return false;
   return isAgentSettledPhase(state.phase);
 }
 

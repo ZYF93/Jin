@@ -20,7 +20,7 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import type { ChatMessage } from "../../shared/ipc";
+import type { ChatMessage, ChatMode } from "../../shared/ipc";
 import type { MessageKey } from "../../shared/i18n";
 import { useT } from "../lib/i18n";
 import {
@@ -39,6 +39,7 @@ import { WaitProgressRow } from "./WaitProgress";
 import { MarkdownContent } from "./MarkdownContent";
 import { Spinner } from "./ui";
 import { LegacyDetails, ReasoningBlock, ToolEventList } from "./chat/ToolEventCard";
+import { AcceptanceReportCard } from "./chat/AcceptanceReportCard";
 
 /**
  * Message identity (chat design 2026-12-21): four-way distinction so the
@@ -118,11 +119,14 @@ const ChatBubble = memo(function ChatBubble({
   message,
   retryText,
   retryImages,
+  retryMode,
 }: {
   message: ChatMessage;
   /** Preceding user turn, offered as "retry this turn" on error rows. */
   retryText?: string;
   retryImages?: string[];
+  /** Mode of that preceding turn; a retry re-runs in the same mode. */
+  retryMode?: ChatMode;
 }) {
   const t = useT();
   const isCurrentProposal = useJin(
@@ -205,6 +209,9 @@ const ChatBubble = memo(function ChatBubble({
             {ROLE_KEYS[message.role] ? t(ROLE_KEYS[message.role]) : message.role}
           </span>
           <span className="font-mono-ui text-[var(--faint)]">{formatTime(message.createdAt)}</span>
+          {message.mode === "readonly" ? (
+            <span className="chip h-[17px] px-1.5 text-[10px]">{t("chat.modeReadonly")}</span>
+          ) : null}
           {message.proposalId && !isCurrentProposal && !reviewing ? (
             <span className="text-[var(--faint)]">· {t("chat.historical")}</span>
           ) : null}
@@ -325,12 +332,15 @@ const ChatBubble = memo(function ChatBubble({
               </>
             ) : null}
           </div>
-          {message.reasoning || hasToolEvents || message.details ? (
+          {message.reasoning || hasToolEvents || message.details || message.acceptanceReport ? (
             <div className="mt-1.5 space-y-1.5">
               {message.reasoning ? (
                 <ReasoningBlock text={message.reasoning} durationMs={message.reasoningMs} />
               ) : null}
               {hasToolEvents ? <ToolEventList events={message.toolEvents ?? []} /> : null}
+              {message.acceptanceReport ? (
+                <AcceptanceReportCard report={message.acceptanceReport} />
+              ) : null}
               {message.details ? (
                 <div className="ml-1 border-l-2 border-[var(--border)] pl-2.5">
                   <LegacyDetails
@@ -345,8 +355,8 @@ const ChatBubble = memo(function ChatBubble({
           {message.kind === "error" && !message.action && (retryText || retryImages?.length) ? (
             <button
               className="btn btn-primary mt-2.5 h-8 w-full text-[11.5px]"
-              disabled={retryDisabled || reviewing}
-              onClick={() => void sendMessage(retryText ?? "", retryImages)}
+              disabled={retryDisabled || (reviewing && retryMode !== "readonly")}
+              onClick={() => void sendMessage(retryText ?? "", retryImages, retryMode)}
             >
               {busy ? <Spinner size={12} /> : <RotateCcw size={12} />}
               {busy ? t("chat.retryingTurn") : t("chat.retryTurn")}
@@ -584,7 +594,7 @@ function AgentActivity({
                 onClick={() => {
                   const messages = useJin.getState().app?.messages ?? [];
                   const lastUser = precedingUserMessage(messages, messages.length);
-                  if (lastUser) void sendMessage(lastUser.content, lastUser.images);
+                  if (lastUser) void sendMessage(lastUser.content, lastUser.images, lastUser.mode);
                 }}
               >
                 {busy ? <Spinner size={12} /> : <RotateCcw size={12} />}
@@ -800,11 +810,15 @@ export function ChatPanel() {
     if (stickToBottom.current) scrollToBottom();
   }, [scrollToBottom]);
 
-  const submit = async (request: string, images?: string[]): Promise<boolean> => {
-    if ((!request && !images?.length) || disabled || reviewing) return false;
+  const submit = async (
+    request: string,
+    images?: string[],
+    mode: ChatMode = "change",
+  ): Promise<boolean> => {
+    if ((!request && !images?.length) || disabled || (reviewing && mode === "change")) return false;
     stickToBottom.current = true;
     forceScrollToBottom.current = true;
-    return sendMessage(request, images);
+    return sendMessage(request, images, mode);
   };
 
   const stopAgent = (): void => {
@@ -831,7 +845,7 @@ export function ChatPanel() {
             ? cancelling
               ? t("chat.cancelling")
               : agent?.phase === "planning"
-                ? t("chat.planning")
+                ? agent.message || t("chat.planning")
                 : agent?.phase === "implementing"
                   ? t("chat.implementing")
                   : t("chat.verifying")
@@ -916,6 +930,7 @@ export function ChatPanel() {
                   message={message}
                   retryText={retry?.content}
                   retryImages={retry?.images}
+                  retryMode={retry?.mode}
                 />
               );
             })
@@ -1016,6 +1031,11 @@ export function ChatPanel() {
                     {index + 1}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-[var(--muted)]">{turn.text}</span>
+                  {turn.mode === "readonly" ? (
+                    <span className="chip h-[17px] shrink-0 px-1.5 text-[10px]">
+                      {t("chat.modeReadonly")}
+                    </span>
+                  ) : null}
                   <button
                     className="shrink-0 text-[var(--faint)] transition-colors hover:text-[var(--text)] disabled:opacity-30"
                     onClick={() => moveQueued(index, index - 1)}

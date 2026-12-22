@@ -15,6 +15,7 @@ export type WaitStage =
   | "compacting"
   | "planning"
   | "planning-repair"
+  | "readonly"
   | "implementing"
   | "project-checks"
   | "repair"

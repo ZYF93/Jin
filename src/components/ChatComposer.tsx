@@ -13,7 +13,7 @@ import {
   Square,
   X,
 } from "lucide-react";
-import type { FileNode, ProviderModel, ReasoningEffort } from "../../shared/ipc";
+import type { ChatMode, FileNode, ProviderModel, ReasoningEffort } from "../../shared/ipc";
 import { compactionThresholdTokens } from "../../shared/context-budget";
 import { MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES, selectAttachments } from "../../shared/chat";
 import { useT } from "../lib/i18n";
@@ -372,7 +372,7 @@ export function ChatComposer({
   disabled: boolean;
   reviewing: boolean;
   working: boolean;
-  onSend: (text: string, images?: string[]) => Promise<boolean>;
+  onSend: (text: string, images?: string[], mode?: ChatMode) => Promise<boolean>;
   onStop: () => void;
 }) {
   const t = useT();
@@ -386,6 +386,11 @@ export function ChatComposer({
   const projectRoot = app?.project?.root ?? null;
   const drafts = useJin((state) => state.drafts);
   const setDraft = useJin((state) => state.setDraft);
+  // Mode is per project, like drafts: switching projects never carries a
+  // read-only (or change) intent into the other project's composer.
+  const chatModes = useJin((state) => state.chatModes);
+  const setChatMode = useJin((state) => state.setChatMode);
+  const mode: ChatMode = chatModes[projectRoot ?? ""] ?? "change";
   const cancelling = useJin((state) => state.cancelling);
   const requestProposalChanges = useJin((state) => state.requestProposalChanges);
   const text = draftForProject(drafts, projectRoot);
@@ -518,10 +523,17 @@ export function ChatComposer({
 
   const submit = async (): Promise<void> => {
     const request = text.trim();
-    // Reviewing only blocks sending: the textarea stays editable so the
-    // next turn can be drafted while the proposal is decided. The
+    // Reviewing blocks change turns only: the textarea stays editable so
+    // the next turn can be drafted while the proposal is decided, and a
+    // read-only question about the proposal may send right away. The
     // submitting guard covers the image-read window: no double submits.
-    if ((!request && attachments.length === 0) || disabled || reviewing || submitting) return;
+    if (
+      (!request && attachments.length === 0) ||
+      disabled ||
+      (reviewing && mode === "change") ||
+      submitting
+    )
+      return;
     setSubmitting(true);
     try {
       const images = await Promise.all(attachments.map(readAsDataUrl));
@@ -532,7 +544,7 @@ export function ChatComposer({
         );
         return;
       }
-      const sent = await onSend(request, images.length ? images : undefined);
+      const sent = await onSend(request, images.length ? images : undefined, mode);
       if (!sent) {
         // Failure keeps the text and attachments instead of losing them.
         setAttachmentNotice(t("chat.sendFailedKept"));
@@ -585,13 +597,18 @@ export function ChatComposer({
     }
   };
 
-  const placeholder = reviewing
-    ? t("chat.placeholder.review")
-    : working
-      ? t("chat.placeholder.working")
-      : app?.project
-        ? t("chat.placeholder.project")
-        : t("chat.placeholder.none");
+  const placeholder =
+    reviewing && mode === "readonly"
+      ? t("chat.placeholder.reviewReadonly")
+      : reviewing
+        ? t("chat.placeholder.review")
+        : working
+          ? t("chat.placeholder.working")
+          : app?.project
+            ? mode === "readonly"
+              ? t("chat.placeholder.readonly")
+              : t("chat.placeholder.project")
+            : t("chat.placeholder.none");
 
   return (
     <div className="relative">
@@ -735,7 +752,11 @@ export function ChatComposer({
             }
           }}
         />
-        {reviewing && text.trim() && app?.proposal && app.proposal.status === "in_review" ? (
+        {reviewing &&
+        mode === "change" &&
+        text.trim() &&
+        app?.proposal &&
+        app.proposal.status === "in_review" ? (
           // The review-time draft doubles as requested-changes feedback:
           // one click revises the pending plan incrementally instead of
           // the draft waiting for a reject-and-redescribe round. The draft
@@ -783,19 +804,25 @@ export function ChatComposer({
           </div>
         ) : null}
         {/* Row 3: mode, attachments, @ reference, shortcut hint, send/stop.
-            Read-only Q&A is a design addition with no backend flow yet, so
-            it renders disabled and labelled instead of as a fake switch. */}
+            The mode applies to the next message sent; switching while a
+            turn runs (or while turns queue) never rewrites those turns. */}
         <div className="mt-1 flex items-center gap-1.5 px-0.5 pt-1">
           <div className="segmented shrink-0" role="group" aria-label={t("chat.modeChange")}>
-            <button type="button" className="active px-2" aria-pressed="true">
+            <button
+              type="button"
+              className={`px-2 ${mode === "change" ? "active" : ""}`}
+              aria-pressed={mode === "change"}
+              title={t("chat.modeChangeHint")}
+              onClick={() => setChatMode(projectRoot, "change")}
+            >
               {t("chat.modeChange")}
             </button>
             <button
               type="button"
-              className="px-2 opacity-45"
-              disabled
-              title={t("chat.modeReadonlyPending")}
-              aria-disabled="true"
+              className={`px-2 ${mode === "readonly" ? "active" : ""}`}
+              aria-pressed={mode === "readonly"}
+              title={t("chat.modeReadonlyHint")}
+              onClick={() => setChatMode(projectRoot, "readonly")}
             >
               {t("chat.modeReadonly")}
             </button>
@@ -842,7 +869,10 @@ export function ChatComposer({
             disabled={
               working
                 ? disabled || cancelling
-                : disabled || reviewing || submitting || (!text.trim() && attachments.length === 0)
+                : disabled ||
+                  (reviewing && mode === "change") ||
+                  submitting ||
+                  (!text.trim() && attachments.length === 0)
             }
             onClick={() => (working ? onStop() : void submit())}
             title={
@@ -850,7 +880,7 @@ export function ChatComposer({
                 ? cancelling
                   ? t("chat.cancelling")
                   : t("chat.cancelAgent")
-                : reviewing
+                : reviewing && mode === "change"
                   ? t("chat.placeholder.review")
                   : t("chat.send")
             }

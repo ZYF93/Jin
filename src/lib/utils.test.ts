@@ -412,6 +412,19 @@ describe("shouldFlushQueue (Stop holds the queue)", () => {
     expect(shouldFlushQueue({ ...base, reviewing: true })).toBe(false);
     expect(shouldFlushQueue({ ...base, queueLength: 0 })).toBe(false);
   });
+
+  it("a queued read-only question may flush during review; a change may not", () => {
+    expect(shouldFlushQueue({ ...base, reviewing: true, nextMode: "readonly" })).toBe(true);
+    expect(shouldFlushQueue({ ...base, reviewing: true, nextMode: "change" })).toBe(false);
+    expect(shouldFlushQueue({ ...base, reviewing: true, nextMode: undefined })).toBe(false);
+    // Read-only does not bypass Stop-hold or a running agent.
+    expect(
+      shouldFlushQueue({ ...base, reviewing: true, nextMode: "readonly", heldAfterStop: true }),
+    ).toBe(false);
+    expect(
+      shouldFlushQueue({ ...base, reviewing: true, nextMode: "readonly", phase: "planning" }),
+    ).toBe(false);
+  });
 });
 
 describe("project drafts", () => {

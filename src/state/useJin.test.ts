@@ -13,6 +13,7 @@ const jin = {
   gitFetch: vi.fn(),
   gitStage: vi.fn(),
   undoImplementation: vi.fn(),
+  sendMessage: vi.fn(),
 };
 
 let useJin: typeof import("./useJin").useJin;
@@ -44,6 +45,7 @@ beforeEach(() => {
   jin.gitBranches.mockResolvedValue({ local: [], remote: [], current: null, upstream: null });
   jin.gitFetch.mockResolvedValue({ status: { isRepo: true, root: "/a" } });
   jin.gitStage.mockResolvedValue({ status: { isRepo: true, root: "/a" } });
+  jin.sendMessage.mockResolvedValue(appWith("/a"));
   useJin.setState({
     app: appWith("/a"),
     page: "workspace",
@@ -58,6 +60,8 @@ beforeEach(() => {
     gitError: null,
     busy: null,
     queue: [],
+    queueHeldAfterStop: false,
+    chatModes: {},
   });
 });
 
@@ -147,5 +151,58 @@ describe("git freshness", () => {
     );
     await useJin.getState().undoImplementation("v1");
     expect(jin.gitStatus).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("chat mode (change vs read-only Q&A)", () => {
+  it("composer mode is isolated per project, like drafts", () => {
+    useJin.getState().setChatMode("/a", "readonly");
+    expect(useJin.getState().chatModes["/a"]).toBe("readonly");
+    expect(useJin.getState().chatModes["/b"]).toBeUndefined();
+    useJin.getState().setChatMode("/a", "change");
+    expect(useJin.getState().chatModes["/a"]).toBe("change");
+  });
+
+  it("passes the mode through IPC on a direct send", async () => {
+    await useJin.getState().sendMessage("why is it like this?", undefined, "readonly");
+    expect(jin.sendMessage).toHaveBeenCalledWith("why is it like this?", undefined, "readonly");
+    await useJin.getState().sendMessage("change it");
+    expect(jin.sendMessage).toHaveBeenLastCalledWith("change it", undefined, "change");
+  });
+
+  it("queued turns keep the mode they were sent with", async () => {
+    useJin.setState({ busy: "working" });
+    await useJin.getState().sendMessage("queued question", undefined, "readonly");
+    await useJin.getState().sendMessage("queued change");
+    expect(useJin.getState().queue).toEqual([
+      { text: "queued question", mode: "readonly" },
+      { text: "queued change", mode: "change" },
+    ]);
+    // Settling flushes the head with its original mode, not the composer's.
+    useJin.setState({ busy: null });
+    await useJin.getState().flushQueue();
+    expect(jin.sendMessage).toHaveBeenCalledWith("queued question", undefined, "readonly");
+  });
+
+  it("a queued read-only question flushes during review; a change waits", async () => {
+    const reviewing = {
+      ...appWith("/a"),
+      proposal: { status: "in_review" },
+    } as unknown as AppState;
+    useJin.setState({
+      app: reviewing,
+      busy: null,
+      queue: [{ text: "about this proposal?", mode: "readonly" }],
+    });
+    await useJin.getState().flushQueue();
+    expect(jin.sendMessage).toHaveBeenCalledWith("about this proposal?", undefined, "readonly");
+    expect(useJin.getState().queue).toEqual([]);
+
+    jin.sendMessage.mockClear();
+    // The readonly send resolved with a proposal-less app; restore review.
+    useJin.setState({ app: reviewing, queue: [{ text: "another change", mode: "change" }] });
+    await useJin.getState().flushQueue();
+    expect(jin.sendMessage).not.toHaveBeenCalled();
+    expect(useJin.getState().queue).toHaveLength(1);
   });
 });
