@@ -943,6 +943,16 @@ describe("implementation tool priority", () => {
     expect(shellLookupError("pnpm test | wc -l")).toBeNull();
     expect(shellLookupError("pnpm test | sort | uniq -c")).toBeNull();
     expect(shellLookupError("pnpm test | sed -n '1,5p'")).toBeNull();
+    // Positional script/pattern written before -e is still output
+    // filtering, not a file operand (models write this form).
+    expect(shellLookupError("pnpm test | sed -n '1,5p' -e 's/a/b/'")).toBeNull();
+    expect(shellLookupError("pnpm test | sed 's/fail/FAIL/' --expression='1,5p'")).toBeNull();
+    expect(shellLookupError("pnpm test | grep fail -e error")).toBeNull();
+    expect(shellLookupError("pnpm test | awk -e '{print $1}' -e '{print $2}'")).toBeNull();
+    expect(shellLookupError("pnpm test | awk '{print $1}' --source='{print $2}'")).toBeNull();
+    expect(shellLookupError("pnpm test | sed -n '$d' -e 's/a/b/'")).toBeNull();
+    expect(shellLookupError("pnpm test | sed '/error/d' -es/a/b/")).toBeNull();
+    expect(shellLookupError("pnpm test | sed -ne '1,5p' -e 's/a/b/'")).toBeNull();
     expect(shellLookupError("pnpm test | cut -d: -f1")).toBeNull();
     expect(shellLookupError("pnpm test | tr 'a-z' 'A-Z'")).toBeNull();
     expect(shellLookupError("git diff | head -n 100")).toBeNull();
@@ -953,6 +963,21 @@ describe("implementation tool priority", () => {
     expect(shellLookupError("pnpm test | grep fail src/session.ts")).toContain("rejected");
     expect(shellLookupError("pnpm test | grep -f patterns.txt")).toContain("rejected");
     expect(shellLookupError("pnpm test | awk '{print}' src/session.ts")).toContain("rejected");
+    // -e does not launder a file operand, in either position.
+    expect(shellLookupError("pnpm test | sed -e 's/a/b/' src/session.ts")).toContain("rejected");
+    expect(shellLookupError("pnpm test | sed '1,5p' -e 's/a/b/' src/session.ts")).toContain(
+      "rejected",
+    );
+    expect(shellLookupError("pnpm test | sed 'src/session.ts' -e 's/a/b/'")).toContain("rejected");
+    expect(shellLookupError("pnpm test | sed -e '1r src/session.ts'")).toContain("rejected");
+    expect(shellLookupError("pnpm test | grep -e fail src/session.ts")).toContain("rejected");
+    expect(shellLookupError("pnpm test | grep src/session.ts -e fail")).toContain("rejected");
+    expect(shellLookupError("pnpm test | awk -e '{print}' src/session.ts")).toContain("rejected");
+    expect(
+      shellLookupError(
+        `pnpm test | awk --source='{while((getline l < "src/session.ts")>0) print l}'`,
+      ),
+    ).toContain("rejected");
     expect(shellLookupError("pnpm test | wc -l src/session.ts")).toContain("rejected");
     expect(shellLookupError("pnpm test | sort src/session.ts")).toContain("rejected");
     expect(shellLookupError("tail -n 50 src/session.ts")).toContain("rejected");

@@ -380,10 +380,11 @@ const FILTER_ARG_SPECS: Record<string, FilterArgSpec> = {
     patternLong: "expression",
   },
   awk: {
-    shortArg: "FvW",
+    shortArg: "FveW",
     longArg: new Set(["field-separator", "variable", "assign", "source"]),
     dangerousShort: "fEi",
     dangerousLong: new Set(["file", "exec", "include"]),
+    patternShort: "e",
     patternLong: "source",
   },
 };
@@ -401,7 +402,13 @@ FILTER_ARG_SPECS.nawk = FILTER_ARG_SPECS.awk!;
 function isStdinOnlyFilter(head: string, args: string[]): boolean {
   const spec = FILTER_ARG_SPECS[head];
   if (!spec) return false;
-  const operands: string[] = [];
+  // Operands remember whether they appeared before the first pattern
+  // option (-e/--expression/--source/--regexp). A script/pattern written
+  // before -e (`sed -n '1,5p' -e 's/a/b/'`, `grep fail -e error`) is
+  // output filtering the model intended, not a file operand; an operand
+  // after -e is a file in the real tools and stays rejected.
+  const operands: Array<{ value: string; beforePattern: boolean }> = [];
+  const patternScripts: string[] = [];
   let patternFromOption = false;
   let optionsDone = false;
   for (let i = 0; i < args.length; i++) {
@@ -423,11 +430,12 @@ function isStdinOnlyFilter(head: string, args: string[]): boolean {
       const eq = token.indexOf("=");
       const name = eq === -1 ? token.slice(2) : token.slice(2, eq);
       if (spec.dangerousLong.has(name)) return false;
-      if (name === spec.patternLong) patternFromOption = true;
-      if (spec.longArg.has(name) && eq === -1) {
-        if (i + 1 >= args.length) return false;
-        i++;
+      if (spec.longArg.has(name) && eq === -1 && i + 1 >= args.length) return false;
+      if (name === spec.patternLong) {
+        patternFromOption = true;
+        patternScripts.push(eq === -1 ? args[i + 1]! : token.slice(eq + 1));
       }
+      if (spec.longArg.has(name) && eq === -1) i++;
       continue;
     }
     if (!optionsDone && token.startsWith("-") && token.length > 1) {
@@ -435,57 +443,121 @@ function isStdinOnlyFilter(head: string, args: string[]): boolean {
       for (let j = 1; j < token.length; j++) {
         const flag = token[j]!;
         if (spec.dangerousShort.includes(flag)) return false;
-        if (flag === spec.patternShort) patternFromOption = true;
         if (spec.shortArg.includes(flag)) {
           // Rest of the token is the argument, else the next token is.
-          if (j === token.length - 1) {
-            if (i + 1 >= args.length) return false;
-            consumedNext = true;
+          const value = j < token.length - 1 ? token.slice(j + 1) : args[i + 1];
+          if (value === undefined) return false;
+          if (flag === spec.patternShort) {
+            patternFromOption = true;
+            patternScripts.push(value);
           }
+          if (j === token.length - 1) consumedNext = true;
           break;
         }
+        if (flag === spec.patternShort) patternFromOption = true;
       }
       if (consumedNext) i++;
       continue;
     }
-    operands.push(token);
+    operands.push({ value: token, beforePattern: !patternFromOption });
   }
 
+  const values = operands.map((operand) => operand.value);
   const stdinOnly = (list: string[]) => list.every((operand) => operand === "-");
+  const looksLikeFilePath = (value: string): boolean =>
+    /^(\/|\.\/|\.\.\/|~\/)/.test(value) ||
+    /\/[^/\s]+\.[A-Za-z0-9]{1,10}$/.test(value) ||
+    /^[^/\s]+\.[A-Za-z0-9]{1,10}$/.test(value);
+  // Split operands around the pattern option for script/pattern tools:
+  // at most one pre-option operand may be the script/pattern (checked by
+  // the caller); everything else must be stdin ("-") or a var assignment.
+  const splitAroundPattern = (): { script: string | null; rest: string[] } | null => {
+    if (!patternFromOption) {
+      if (values.length === 0) return null;
+      return { script: values[0]!, rest: values.slice(1) };
+    }
+    const before = operands.filter((operand) => operand.beforePattern);
+    const after = operands.filter((operand) => !operand.beforePattern).map((o) => o.value);
+    if (before.length > 1) return null;
+    return { script: before[0]?.value ?? null, rest: after };
+  };
+
   switch (head) {
     case "tr":
       return true; // operands are character sets, never files
     case "grep":
     case "egrep":
     case "fgrep":
-    case "rg":
+    case "rg": {
       // One operand is the pattern; a second (other than "-" stdin) is a file.
-      if (patternFromOption) return stdinOnly(operands);
-      return operands.length === 1 || (operands.length === 2 && operands[1] === "-");
+      if (!patternFromOption) {
+        return values.length === 1 || (values.length === 2 && values[1] === "-");
+      }
+      const split = splitAroundPattern();
+      if (!split) return false;
+      if (split.script !== null && looksLikeFilePath(split.script)) return false;
+      return stdinOnly(split.rest);
+    }
     case "awk":
     case "gawk":
     case "mawk":
     case "nawk": {
-      const rest = patternFromOption ? operands : operands.slice(1);
-      if (!patternFromOption && operands.length === 0) return false;
-      const program = patternFromOption ? "" : operands[0]!;
-      // getline/system() inside the program reads files / runs commands
-      // no matter what stdin holds.
-      if (/\bgetline\b|\bsystem\s*\(/.test(program)) return false;
-      return rest.every((operand) => operand === "-" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(operand));
+      const isVarAssign = (value: string) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(value);
+      let scripts = [...patternScripts];
+      let rest: string[];
+      if (!patternFromOption) {
+        if (values.length === 0) return false;
+        scripts.push(values[0]!);
+        rest = values.slice(1);
+      } else {
+        const before = operands.filter((operand) => operand.beforePattern);
+        const programs = before.filter((o) => o.value !== "-" && !isVarAssign(o.value));
+        if (programs.length > 1) return false;
+        if (programs.length === 1) {
+          const program = programs[0]!.value;
+          if (!/[{}$]|\b(BEGIN|END|print|printf)\b|^\//.test(program)) return false;
+          scripts.push(program);
+        }
+        rest = [
+          ...before.filter((o) => o.value === "-" || isVarAssign(o.value)).map((o) => o.value),
+          ...operands.filter((operand) => !operand.beforePattern).map((o) => o.value),
+        ];
+      }
+      // getline/system() inside any program (positional or -e/--source)
+      // reads files / runs commands no matter what stdin holds.
+      if (scripts.some((program) => /\bgetline\b|\bsystem\s*\(/.test(program))) return false;
+      return rest.every((operand) => operand === "-" || isVarAssign(operand));
     }
     case "sed": {
-      const rest = patternFromOption ? operands : operands.slice(1);
-      if (!patternFromOption && operands.length === 0) return false;
-      const script = patternFromOption ? "" : operands[0]!;
-      // r/w/e commands and s///e, s///w reach files or execute.
-      if (/(^|[;{}])\s*[rRwWe]\s/.test(script)) return false;
-      if (/\/[a-z]*[ew](\s|;|$)/.test(script)) return false;
-      return stdinOnly(rest);
+      const split = splitAroundPattern();
+      if (!split) return false;
+      const scripts = [...patternScripts];
+      if (split.script !== null) {
+        if (patternFromOption) {
+          // The pre--e operand only counts as a script when it looks
+          // like one; a path there is a file the real sed would read.
+          const scriptLike =
+            /^\/[^/]+\/[a-z!](;|$)/.test(split.script) ||
+            (!looksLikeFilePath(split.script) &&
+              (/^[\d$]/.test(split.script) ||
+                /^s[^\w\s]/.test(split.script) ||
+                /^y[^\w\s]/.test(split.script) ||
+                /^[a-z]$/.test(split.script)));
+          if (!scriptLike) return false;
+        }
+        scripts.push(split.script);
+      }
+      // r/w/e commands (optionally address-prefixed) and s///e, s///w
+      // reach files or execute, in positional and -e scripts alike.
+      for (const script of scripts) {
+        if (/(^|[;{}])\s*(?:\d+|\$|\/[^/]*\/)?\s*[rRwWe](\s|;|$)/.test(script)) return false;
+        if (/\/[a-z]*[ew](\s|;|$)/.test(script)) return false;
+      }
+      return stdinOnly(split.rest);
     }
     default:
       // head/tail/wc/sort/uniq/cut: every operand is an input file.
-      return stdinOnly(operands);
+      return stdinOnly(values);
   }
 }
 
