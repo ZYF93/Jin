@@ -34,6 +34,86 @@ const MAX_READ_BYTES = 200 * 1024;
 const MAX_ARCHITECTURE_NODES = 320;
 const MAX_ARCHITECTURE_EDGES = 480;
 export const MAX_EKO_STEPS = 32;
+
+/**
+ * Hard lookup sequence shared by implementation and read-only prompts.
+ * Wording is deliberately imperative: a soft "prefer" hierarchy was
+ * observed in real runs to lose to the model's grep/read_file habits, so
+ * the prompt states a mandatory order, names what each tier answers, and
+ * gives the anti-pattern explicitly. The tool wrapper enforces the first
+ * step (see lookupGateError) so this is not prompt-only.
+ */
+export const TOOL_HIERARCHY_RULES = [
+  "TOOL HIERARCHY — MANDATORY LOOKUP ORDER (not a preference). For every information need, walk the tiers in order and stop at the first tier that answers it:",
+  "TIER 1 architecture facts: FIRST call architecture with a query (module name, file path, or symbol) before any other lookup. It answers: which module owns a file, module boundaries and responsibilities, parent/child structure, relations/dependencies, which symbol a node maps to, approved ops and scope. The injected graph summary counts as context, not as this call.",
+  "TIER 2 LSP: lsp_symbols answers what a file defines and the exact line of each symbol; lsp_diagnostics answers what is broken in a file. Use these before opening any file — never read a file to find out what it contains.",
+  "TIER 3 search_code: only for 'how is X already implemented / what can I reuse' after tiers 1-2.",
+  "TIER 4 read_file: ONLY exact lines you are about to patch or quote, always with startLine/endLine around the line LSP gave you. Whole-file reads to explore are forbidden.",
+  "TIER 5 grep/glob: LAST RESORT for exact strings or genuinely unmapped files tiers 1-4 cannot answer. Every grep/glob call must carry a why argument stating what tiers 1-4 failed to answer, and grep must be scoped with path or glob.",
+  "FORBIDDEN anti-patterns: starting with grep/glob/read_file to explore; reading a whole file to learn its structure; re-searching ownership, boundaries, symbol locations or relations the architecture facts already state; using run_shell (cat/head/tail/grep/rg/find/ls) as a lookup tool — shell is for checks/builds only.",
+  "Correct example: need to change session handling -> architecture(query='session') -> lsp_symbols(path from tier 1) -> read_file(startLine/endLine around the symbol) -> patch. Wrong example: grep('session') across the repo, then read three whole files.",
+  "The tool layer enforces this: search_code/read_file/grep/glob are rejected until architecture or an LSP tool has been called in this run, and grep/glob without a why are rejected. Do not fight the gate; call tier 1.",
+].join("\n");
+
+/** Tools that count as consulting tier 1/2 for the lookup gate. */
+const PRIMARY_LOOKUP_TOOLS: ReadonlySet<string> = new Set([
+  "architecture",
+  "lsp_symbols",
+  "lsp_diagnostics",
+]);
+/** Lower-tier lookups gated behind a tier 1/2 call in the same run. */
+const GATED_LOOKUP_TOOLS: ReadonlySet<string> = new Set([
+  "search_code",
+  "read_file",
+  "grep",
+  "glob",
+]);
+
+export function lookupGateError(toolName: string, consultedPrimary: boolean): string | null {
+  if (consultedPrimary || !GATED_LOOKUP_TOOLS.has(toolName)) return null;
+  return `Error: ${toolName} is a lower-tier lookup and no architecture/LSP fact has been consulted in this run yet. Call architecture first with a query (module name, file path, or symbol), or lsp_symbols if you already know the file. Only then use search_code, ranged read_file, or scoped grep/glob with a why.`;
+}
+
+/**
+ * Shell commands that are really code lookup in disguise. run_shell is for
+ * checks/builds; letting cat/grep/find through it silently bypasses the
+ * whole hierarchy, which is exactly the habit this gate exists to break.
+ */
+const SHELL_LOOKUP_COMMANDS: ReadonlySet<string> = new Set([
+  "cat",
+  "head",
+  "tail",
+  "less",
+  "more",
+  "grep",
+  "egrep",
+  "fgrep",
+  "rg",
+  "ag",
+  "ack",
+  "find",
+  "ls",
+  "tree",
+  "wc",
+]);
+
+export function shellLookupError(command: string): string | null {
+  const segments = command.split(/&&|\|\||;|\|/);
+  for (const segment of segments) {
+    const tokens = segment.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    const head = tokens[0]!.split("/").pop()!.toLowerCase();
+    const isGitLookup =
+      head === "git" && ["grep", "ls-files", "show", "cat-file"].includes(tokens[1] ?? "");
+    const isSedPrint = head === "sed" && tokens.some((t) => t === "-n" || t.startsWith("-n"));
+    const isAwkPrint = head === "awk";
+    if (SHELL_LOOKUP_COMMANDS.has(head) || isGitLookup || isSedPrint || isAwkPrint) {
+      return `Error: run_shell is for checks/builds, not code lookup ("${head}" rejected). Use architecture(query) first, then lsp_symbols/lsp_diagnostics, then ranged read_file; scoped grep/glob with a why is the last resort.`;
+    }
+  }
+  return null;
+}
+
 const configuredEkoModules = new WeakSet<object>();
 export { configuredEkoModules };
 
@@ -685,9 +765,8 @@ export async function runEkoCoder(
   const builtins: import("@eko-ai/eko").Tool[] = [
     {
       name: "grep",
-      description: readOnly
-        ? "Text search across the project. Architecture facts, lsp_symbols and search_code answer most lookups; use grep for exact strings/imports they cannot answer. Scope with path or glob when you can."
-        : "LAST RESORT text search. Architecture facts, lsp_symbols and search_code answer most lookups; use grep only for exact strings/imports they cannot answer, and always scope it with path or glob.",
+      description:
+        "TIER 5 LAST RESORT text search — do NOT start here. architecture(query), lsp_symbols and search_code must be tried first; grep is only for exact strings/imports they cannot answer. Requires a why argument stating what tiers 1-4 failed to answer, and must be scoped with path or glob.",
       parameters: {
         type: "object",
         properties: {
@@ -699,16 +778,27 @@ export async function runEkoCoder(
           glob: { type: "string", description: "Optional file filter, e.g. *.ts or src/**/*.tsx." },
           ignoreCase: { type: "boolean", description: "Case-insensitive search." },
           limit: { type: "number", description: "Maximum matches, 1-500 (default 80)." },
+          why: {
+            type: "string",
+            description:
+              "REQUIRED: what architecture/LSP/search_code failed to answer that forces text search.",
+          },
         },
-        required: ["pattern"],
+        required: ["pattern", "why"],
       },
       supportParallelCalls: true,
       execute: async (args) => {
         const pattern = typeof args.pattern === "string" ? args.pattern : "";
         if (!pattern) return toolResult("Error: pattern is required", true);
-        if (!readOnly && typeof args.path !== "string" && typeof args.glob !== "string") {
+        if (typeof args.why !== "string" || args.why.trim().length < 8) {
           return toolResult(
-            "Error: unscoped grep is not allowed during implementation. Query architecture (name/file/symbol), lsp_symbols, or search_code first; if text search is still needed, scope grep with path or glob to the approved files.",
+            "Error: grep requires a why argument stating what architecture/LSP/search_code failed to answer. Query architecture (name/file/symbol) and lsp_symbols first; only then grep, scoped, with why.",
+            true,
+          );
+        }
+        if (typeof args.path !== "string" && typeof args.glob !== "string") {
+          return toolResult(
+            "Error: unscoped grep is not allowed. Query architecture (name/file/symbol), lsp_symbols, or search_code first; if text search is still needed, scope grep with path or glob.",
             true,
           );
         }
@@ -736,7 +826,7 @@ export async function runEkoCoder(
     {
       name: "lsp_symbols",
       description:
-        "PRIMARY lookup: language-server symbol index for a file (names, kinds, line numbers). Always use this before read_file/grep to learn what a file defines or where a symbol lives.",
+        "TIER 2 PRIMARY lookup: language-server symbol index for a file (names, kinds, exact line numbers). This — not read_file/grep — answers what a file defines and where a symbol lives. Call after architecture(query) names the file, before any read_file.",
       parameters: {
         type: "object",
         properties: {
@@ -766,7 +856,7 @@ export async function runEkoCoder(
           const symbols = input.lspSymbols?.(path, query, limit) ?? [];
           if (symbols.length === 0) {
             return toolResult(
-              `No LSP symbols found for ${path}${query ? ` matching "${query}"` : ""}. Use read_file to inspect the content.`,
+              `No LSP symbols found for ${path}${query ? ` matching "${query}"` : ""}. Architecture facts may still map this file; only then use ranged read_file.`,
             );
           }
           const lines = symbols.map(
@@ -786,7 +876,7 @@ export async function runEkoCoder(
     {
       name: "lsp_diagnostics",
       description:
-        "PRIMARY check: language-server diagnostics for files you edit. Use before run_checks/full typecheck to see problems in specific files.",
+        "TIER 2 PRIMARY check: language-server diagnostics (errors/warnings with locations) for specific files. Use before run_checks/full typecheck and instead of reading a file to find what is broken.",
       parameters: {
         type: "object",
         properties: {
@@ -839,19 +929,29 @@ export async function runEkoCoder(
     {
       name: "glob",
       description:
-        "LAST RESORT file discovery. The approved scope and architecture facts already name the files; use glob only when a file is genuinely unmapped, with a narrow pattern.",
+        "TIER 5 LAST RESORT file discovery — do NOT start here. Architecture facts and the approved scope already name the files; glob only when a file is genuinely unmapped, narrow pattern, with a why stating what architecture failed to map.",
       parameters: {
         type: "object",
         properties: {
           pattern: { type: "string", description: "Glob pattern, e.g. src/**/*.ts." },
           limit: { type: "number", description: "Maximum paths, 1-1000 (default 200)." },
+          why: {
+            type: "string",
+            description: "REQUIRED: what architecture facts failed to map that forces glob.",
+          },
         },
-        required: ["pattern"],
+        required: ["pattern", "why"],
       },
       supportParallelCalls: true,
       execute: async (args) => {
         const pattern = typeof args.pattern === "string" ? args.pattern : "";
         if (!pattern) return toolResult("Error: pattern is required", true);
+        if (typeof args.why !== "string" || args.why.trim().length < 8) {
+          return toolResult(
+            "Error: glob requires a why argument stating what architecture facts failed to map. Query architecture first; only then glob, narrow, with why.",
+            true,
+          );
+        }
         const result = globFiles(
           input.root,
           pattern,
@@ -968,9 +1068,8 @@ export async function runEkoCoder(
     },
     {
       name: "read_file",
-      description: readOnly
-        ? "Read a project file to answer the question, after architecture/lsp_symbols located the symbol. Prefer a startLine/endLine range around the symbol; whole-file reads are capped."
-        : "Read source ONLY for exact current lines you are about to patch, after architecture/lsp_symbols located the symbol. Prefer a startLine/endLine range around the symbol; whole-file reads are capped.",
+      description:
+        "TIER 4 exact-lines read — never for exploration or to learn a file's structure (architecture + lsp_symbols answer that). Only after tiers 1-2 located the symbol, always with startLine/endLine around its line; whole-file reads are capped and count as a hierarchy violation.",
       parameters: {
         type: "object",
         properties: {
@@ -1087,7 +1186,7 @@ export async function runEkoCoder(
     {
       name: "run_shell",
       description:
-        `Run one bounded shell command inside the project (timeout ${input.commandTimeoutSeconds ?? 120}s from settings, 32 KB output). Use for tests, builds and read-only inspection. Absolute paths, home shortcuts and destructive commands are rejected; every call is audited.` +
+        `Run one bounded shell command inside the project (timeout ${input.commandTimeoutSeconds ?? 120}s from settings, 32 KB output). Use ONLY for tests/builds/checks — never for code lookup (cat/head/tail/grep/rg/find/ls are rejected; use architecture/LSP/ranged read_file). Absolute paths, home shortcuts and destructive commands are rejected; every call is audited.` +
         (input.sandbox
           ? " Sandbox mode is ON: the environment is whitelisted (secret-looking variables are stripped), HOME/TMPDIR point inside the workspace, network access is blocked where the platform supports it (the result reports the isolation level achieved), and any file the command writes outside the approved paths is detected and reported as an error — use write_file/apply_patch for edits, not shell redirection."
           : ""),
@@ -1116,6 +1215,8 @@ export async function runEkoCoder(
             ? Math.min(args.timeoutMs, capMs)
             : capMs;
         if (!command.trim()) return toolResult("Error: command is required", true);
+        const lookupError = shellLookupError(command);
+        if (lookupError) return toolResult(lookupError, true);
         try {
           // Materialize staged edits so tests/builds judge the new code.
           const result = await workspace.withMaterialized(() =>
@@ -1171,7 +1272,7 @@ export async function runEkoCoder(
     {
       name: "search_code",
       description:
-        "Search the reuse index for existing implementations. Prefer this (with architecture/lsp_symbols) over grep/read_file when looking for how something is already done.",
+        "TIER 3 reuse search: existing implementations to reuse, after architecture(query) and lsp_symbols. Answers how something is already done; not a substitute for tier 1-2 ownership/symbol facts, and still ahead of read_file/grep.",
       parameters: {
         type: "object",
         properties: {
@@ -1290,7 +1391,7 @@ export async function runEkoCoder(
     {
       name: "architecture",
       description:
-        "PRIMARY fact source: approved L0/L1/facet graph, file ownership, symbols, responsibilities and relations. Pass query (module name, file path, or symbol) to match existing facts before any read_file/grep/glob; omit query for the full graph + intent + ops + ReusePlan.",
+        "TIER 1 FIRST CALL for every lookup: approved L0/L1/facet graph — file ownership, module boundaries, responsibilities, parent/child structure, relations, symbol mapping, approved ops/scope. Always pass query (module name, file path, or symbol) first; omit query only for the full graph + intent + ops + ReusePlan. Lower-tier lookups are rejected until this or an LSP tool has been called.",
       parameters: {
         type: "object",
         properties: {
@@ -1370,10 +1471,18 @@ export async function runEkoCoder(
       (TOOL_PRIORITY.indexOf(b.name) === -1 ? 99 : TOOL_PRIORITY.indexOf(b.name)),
   );
   // Every tool runs the project's hooks; pre-tool hooks can veto a call.
+  // Lookup gate state for this run: lower-tier lookups stay rejected until
+  // architecture or an LSP tool has actually been called. One tier-1/2 call
+  // unlocks the run (not per-file), so the cost is a single cheap query and
+  // there is no loop: the rejection itself names the unlocking call.
+  let consultedPrimaryLookup = false;
   const tools: import("@eko-ai/eko").Tool[] = [...orderedBuiltins, ...mcpTools].map((tool) => ({
     ...tool,
     execute: async (args: Record<string, unknown>) => {
       if (input.signal.aborted) return toolResult("Error: cancelled", true);
+      const gateError = lookupGateError(tool.name, consultedPrimaryLookup);
+      if (gateError) return toolResult(gateError, true);
+      if (PRIMARY_LOOKUP_TOOLS.has(tool.name)) consultedPrimaryLookup = true;
       // Tool-layer guard, independent of the offer filter above: a write,
       // shell, or MCP tool constructed by any future path is refused here,
       // before hooks or the tool itself can run.

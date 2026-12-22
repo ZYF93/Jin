@@ -16,6 +16,9 @@ import { resilientProviderFetch } from "./provider";
 import {
   architectureFactLookup,
   isReadOnlyToolAllowed,
+  lookupGateError,
+  shellLookupError,
+  TOOL_HIERARCHY_RULES,
   architectureSummary,
   ekoLlmConfig,
   MAX_STAGED_BYTES,
@@ -913,6 +916,23 @@ describe("implementation tool priority", () => {
     expect(architectureFactLookup(snapshot, null, "nope")).toContain("No architecture fact");
   });
 
+  it("hierarchy rules are imperative and gate/shell guards name the unlock", () => {
+    expect(TOOL_HIERARCHY_RULES).toContain("MANDATORY LOOKUP ORDER");
+    expect(TOOL_HIERARCHY_RULES).toContain("TIER 1 architecture");
+    expect(TOOL_HIERARCHY_RULES).toContain("FORBIDDEN anti-patterns");
+    expect(lookupGateError("grep", false)).toContain("architecture");
+    expect(lookupGateError("read_file", false)).toContain("lsp_symbols");
+    expect(lookupGateError("grep", true)).toBeNull();
+    expect(lookupGateError("architecture", false)).toBeNull();
+    expect(lookupGateError("apply_patch", false)).toBeNull();
+    expect(shellLookupError("cat src/session.ts")).toContain("architecture");
+    expect(shellLookupError("grep -rn count src")).toContain("rejected");
+    expect(shellLookupError("git grep count")).toContain("rejected");
+    expect(shellLookupError("ls src && pnpm test")).toContain("rejected");
+    expect(shellLookupError("pnpm test")).toBeNull();
+    expect(shellLookupError("pnpm build:app")).toBeNull();
+  });
+
   it("orders architecture/LSP first, rejects unscoped grep, ranges read_file", async () => {
     const root = fixture();
     writeFileSync(
@@ -984,12 +1004,31 @@ describe("implementation tool priority", () => {
     ]);
     expect(names.indexOf("grep")).toBeGreaterThan(names.indexOf("read_file"));
     const grep = captured.find((tool) => tool.name === "grep")!;
-    const unscoped = await grep.execute({ pattern: "count" });
-    expect(unscoped.isError).toBe(true);
-    expect(unscoped.content[0]?.text).toContain("architecture");
-    const scoped = await grep.execute({ pattern: "count", path: "src" });
-    expect(scoped.isError).toBeFalsy();
     const read = captured.find((tool) => tool.name === "read_file")!;
+    // Lookup gate: lower tiers are rejected until architecture/LSP consulted.
+    const gated = await grep.execute({
+      pattern: "count",
+      path: "src",
+      why: "exact string tier1 missed",
+    });
+    expect(gated.isError).toBe(true);
+    expect(gated.content[0]?.text).toContain("architecture");
+    const gatedRead = await read.execute({ path: "src/big.ts", startLine: 1, endLine: 2 });
+    expect(gatedRead.isError).toBe(true);
+    const arch = captured.find((tool) => tool.name === "architecture")!;
+    await arch.execute({ query: "counter" });
+    const unscoped = await grep.execute({ pattern: "count", why: "exact string tier1 missed" });
+    expect(unscoped.isError).toBe(true);
+    expect(unscoped.content[0]?.text).toContain("unscoped");
+    const noWhy = await grep.execute({ pattern: "count", path: "src" });
+    expect(noWhy.isError).toBe(true);
+    expect(noWhy.content[0]?.text).toContain("why");
+    const scoped = await grep.execute({
+      pattern: "count",
+      path: "src",
+      why: "exact string tier1 missed",
+    });
+    expect(scoped.isError).toBeFalsy();
     const whole = await read.execute({ path: "src/big.ts" });
     expect(whole.content[0]?.text).toContain("whole read capped");
     const ranged = await read.execute({ path: "src/big.ts", startLine: 10, endLine: 12 });
@@ -1040,15 +1079,26 @@ describe("runEkoCoder read-only mode", () => {
         async execute(): Promise<{ success: boolean; stopReason: string; result: string }> {
           runs += 1;
           const read = tools.find((tool) => tool.name === "read_file")!;
+          // Gate applies read-only too: no lower-tier lookup before tier 1/2.
+          const gated = await read.execute({ path: "src/counter.ts" });
+          expect(gated.isError).toBe(true);
+          const arch = tools.find((tool) => tool.name === "architecture")!;
+          await arch.execute({ query: "counter" });
           const body = await read.execute({ path: "src/counter.ts" });
           expect(body.content[0]?.text).toContain("count = 0");
-          // Unscoped search is fine for a question: nothing can be written.
           const grep = tools.find((tool) => tool.name === "grep")!;
-          const hits = await grep.execute({ pattern: "count" });
+          const hits = await grep.execute({
+            pattern: "count",
+            path: "src",
+            why: "exact string tier1 missed",
+          });
           expect(hits.isError).toBeFalsy();
           expect(hits.content[0]?.text).toContain("src/counter.ts");
           const glob = tools.find((tool) => tool.name === "glob")!;
-          const files = await glob.execute({ pattern: "src/**/*.ts" });
+          const files = await glob.execute({
+            pattern: "src/**/*.ts",
+            why: "architecture did not map it",
+          });
           expect(files.isError).toBeFalsy();
           return { success: true, stopReason: "complete", result: "The counter starts at 0." };
         }

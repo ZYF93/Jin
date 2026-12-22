@@ -149,7 +149,12 @@ import { UsageLedger, type UsageSource } from "./metrics/usage";
 import { computeProjectMetrics } from "./metrics/metrics";
 import { TaskMetricsLedger, type TaskMetricEventInput } from "./metrics/task-metrics";
 import { EMPTY_DELIVERY_METRICS } from "../../shared/ipc";
-import { architectureSummary, normalizeProjectPath, runEkoCoder } from "./agent/eko-runtime";
+import {
+  architectureSummary,
+  normalizeProjectPath,
+  runEkoCoder,
+  TOOL_HIERARCHY_RULES,
+} from "./agent/eko-runtime";
 import {
   formatFacetIntents,
   implementationScopePaths,
@@ -2740,7 +2745,8 @@ export class ProjectSession {
         "You are Jin answering a read-only question about this project. You cannot change anything: no file writes, no shell, no proposal, no WAL entry. Your tools are read-only (architecture facts, LSP symbols/diagnostics, code search, file reads, grep/glob).",
         "Rules:",
         "- Answer the question directly, grounded in the architecture facts and code you inspect. Cite concrete file paths (and symbols/lines where useful).",
-        "- Tool hierarchy: architecture facts first, then lsp_symbols/lsp_diagnostics, then search_code, then read_file/grep/glob for exact text.",
+        TOOL_HIERARCHY_RULES,
+        "- If the injected architecture summary already answers the question, answer directly with no tool call. If you need any lookup, your first tool call MUST be architecture with a query (or lsp_symbols for a known file) — lower-tier lookups are rejected by the tool layer until then.",
         "- If the facts do not answer it, say what you could not verify instead of guessing.",
         "- If the user asks you to make a change, explain briefly that read-only mode cannot change anything and they should switch the composer to Change request mode; still answer any informational part.",
         `- Reply in ${language === "zh" ? "Chinese" : "the user's language"}. Use Markdown where it helps.`,
@@ -5078,16 +5084,15 @@ export class ProjectSession {
       const skills = this.skills.promptFor(`${proposal.intent.title}\n${proposal.intent.goal}`);
       const ekoSystem = `You are Jin's implementation agent running inside Eko. The architecture has already been approved by a human; code must conform to it.
 Rules:
-- Start by writing a todo_write list covering the implementation steps; keep it updated as you work (mark exactly one item in_progress).
-- TOOL HIERARCHY (strict): (1) architecture facts — the task already carries the approved L0/L1/facet graph, ops, touches, ReusePlan and symbol-narrowed source context; query the architecture tool by module/file/symbol to match existing facts. (2) lsp_symbols / lsp_diagnostics for symbol locations and file problems. (3) search_code for reusable implementations. (4) read_file ONLY for exact lines you are about to patch, with startLine/endLine around the symbol LSP located. (5) grep/glob are last resorts for genuinely unmapped text/files and must be scoped to approved paths — unscoped search is rejected.
-- Never re-read or re-search what the architecture facts, LSP index, or injected context already answer (file ownership, module boundaries, symbol locations, relations). Reading whole files to "explore" wastes the architecture layer and the step budget.
+${TOOL_HIERARCHY_RULES}
+- Your first lookup call MUST be architecture with a query for the module/file/symbol you are about to touch (todo_write does not count as a lookup and does not unlock lower tiers). Write the todo_write list after that first fact call; keep it updated (exactly one item in_progress).
 - Use apply_patch for existing files; every edit is a unified diff and is staged virtually.
 - Keep unified-diff hunk line counts exact. Never use placeholder hunk headers; if apply_patch rejects a patch, regenerate it from the current file contents.
 - Use write_file only for new files or when a patch cannot represent the change.
 - Use delete_file for approved removals. All edits are staged virtually; they are applied atomically after the run.
-- Use run_shell for bounded project checks or inspection. Commands must stay inside the project, time out quickly, and are audited in .jin/cache/shell-audit.jsonl.
+- Use run_shell ONLY for bounded project checks/builds/tests — never for inspection or lookup (cat/head/tail/grep/rg/find/ls are rejected by the tool layer). Commands must stay inside the project, time out quickly, and are audited in .jin/cache/shell-audit.jsonl.
 - Use fetch_url to read public documentation when unsure about an API; use web_search only if a search endpoint is configured. Never guess API signatures you can verify.
-- MCP tools may be available with names like mcp__server__tool; prefer them for the capabilities they expose.
+- MCP tools (mcp__server__tool) are for external capabilities architecture/LSP cannot provide; they never substitute for tier 1-2 code facts and must not be used to explore the codebase.
 - Never modify .jin/, .git/, node_modules/, dist/, dist-electron/, or release/. The tools reject those paths.
 - Keep the change within approved files or their conventional test companions. Do not add helper files unless they are explicitly present in the approved architecture scope.
 - Before finishing, run run_checks and fix any failing typecheck/test/lint check.
@@ -5146,7 +5151,7 @@ Rules:
         const notesForWorker: string[] = [];
         if (unresolved.length > 0) {
           notesForWorker.push(
-            `Architecture nodes without a resolved file (locate them with grep/glob): ${unresolved.join(", ")}`,
+            `Architecture nodes without a resolved file: query architecture by name/symbol and lsp_symbols first; only if both fail, scoped grep/glob with a why. Nodes: ${unresolved.join(", ")}`,
           );
         }
         // Only this worker's facet/L1 intents, rendered prominently so the model
