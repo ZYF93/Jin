@@ -18,12 +18,13 @@ import { compactionThresholdTokens } from "../../shared/context-budget";
 import { MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES, selectAttachments } from "../../shared/chat";
 import { useT } from "../lib/i18n";
 import {
+  attachmentsAfterDispatch,
   draftAfterFailedDispatch,
   draftForProject,
+  draftWithRestoredTexts,
   errorMessage,
   formatCount,
   isImeComposing,
-  shouldRestoreSentDraft,
   shouldSubmitOnEnter,
 } from "../lib/utils";
 import { useJin } from "../state/useJin";
@@ -404,15 +405,22 @@ export function ChatComposer({
     [projectRoot, setDraft, text],
   );
   const [attachments, setAttachments] = useState<File[]>([]);
+  const attachmentsRef = useRef<File[]>([]);
+  useEffect(() => {
+    attachmentsRef.current = attachments;
+  }, [attachments]);
   const [attachmentNotice, setAttachmentNotice] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const composerSeed = useJin((state) => state.composerSeed);
   const setComposerSeed = useJin((state) => state.setComposerSeed);
   useEffect(() => {
     if (!composerSeed) return;
-    setText((current) => (current.trim() ? current : composerSeed));
+    // The seed is a recalled message whose history was already truncated:
+    // append it after any existing draft instead of dropping either.
+    const current = draftForProject(useJin.getState().drafts, projectRoot);
+    setDraft(projectRoot, draftWithRestoredTexts(current, [composerSeed]));
     setComposerSeed("");
-  }, [composerSeed, setComposerSeed, setText]);
+  }, [composerSeed, projectRoot, setComposerSeed, setDraft]);
   // Attachments belong to the project they were picked in.
   const previousRoot = useRef(projectRoot);
   useEffect(() => {
@@ -526,54 +534,73 @@ export function ChatComposer({
   const submit = async (): Promise<void> => {
     const request = text.trim();
     const sentRoot = projectRoot;
+    const sentMode = mode;
+    const sentAttachments = attachments;
     // Reviewing blocks change turns only: the textarea stays editable so
     // the next turn can be drafted while the proposal is decided, and a
     // read-only question about the proposal may send right away. The
     // submitting guard covers the image-read window: no double submits.
     if (
-      (!request && attachments.length === 0) ||
+      (!request && sentAttachments.length === 0) ||
       disabled ||
-      (reviewing && mode === "change") ||
+      (reviewing && sentMode === "change") ||
       submitting
     )
       return;
     setSubmitting(true);
+    // Clear at dispatch, BEFORE reading images: the read window can last
+    // hundreds of ms with large images, and clearing afterwards wiped
+    // whatever the user typed (or attached) meanwhile. Only the dispatched
+    // attachments are removed; failure restores text by appending after
+    // fresh input, never overwriting it.
+    setDraft(sentRoot, "");
+    setAttachments((current) => attachmentsAfterDispatch(current, sentAttachments));
+    setAttachmentNotice("");
+    setMention(null);
+    setConfigOpen(false);
+    const restore = (notice: string): void => {
+      const state = useJin.getState();
+      setDraft(
+        sentRoot,
+        draftAfterFailedDispatch(draftForProject(state.drafts, sentRoot), request),
+      );
+      // Attachments restore only into the project they were picked in, and
+      // only within the attachment cap alongside anything added meanwhile.
+      let attachmentsRestored = sentAttachments.length === 0;
+      if ((state.app?.project?.root ?? null) === sentRoot) {
+        const current = attachmentsRef.current;
+        if (current.length + sentAttachments.length <= MAX_CHAT_IMAGES) {
+          attachmentsRestored = true;
+          setAttachments([...sentAttachments, ...current]);
+        }
+      }
+      setAttachmentNotice(attachmentsRestored ? notice : t("chat.sendFailedKeptNoAttachments"));
+    };
     let images: string[];
     try {
-      images = await Promise.all(attachments.map(readAsDataUrl));
+      images = await Promise.all(sentAttachments.map(readAsDataUrl));
     } finally {
       // The guard covers only the image-read window. The send itself runs
       // for the whole turn (or queues), and the composer must stay usable
       // for drafting and queueing the next turn meanwhile.
       setSubmitting(false);
     }
-    const sentAttachments = attachments;
     const failed = sentAttachments.filter((_, index) => !images[index]);
     if (failed.length > 0) {
-      setAttachmentNotice(
+      restore(
         t("chat.attachmentReadFailed", { names: failed.map((file) => file.name).join(", ") }),
       );
       return;
     }
-    // Clear at dispatch, not on resolve: the send promise settles only
-    // when the entire turn finishes, so clearing afterwards left the sent
-    // text in the box for the whole turn (and then wiped whatever the
-    // user had typed next). Failure restores the sent text/attachments,
-    // but never over fresh input typed meanwhile.
-    setDraft(sentRoot, "");
-    setAttachments([]);
-    setAttachmentNotice("");
-    setMention(null);
-    setConfigOpen(false);
-    const sent = await onSend(request, images.length ? images : undefined, mode);
-    if (!sent) {
-      const currentDraft = draftForProject(useJin.getState().drafts, sentRoot);
-      if (shouldRestoreSentDraft(currentDraft)) {
-        setDraft(sentRoot, request);
-        setAttachments((current) => (current.length ? current : sentAttachments));
-      }
-      setAttachmentNotice(t("chat.sendFailedKept"));
+    // Switched projects during the read window: the backend would receive
+    // this as the new project's turn. Do not dispatch; restore to the
+    // project it was written in.
+    if ((useJin.getState().app?.project?.root ?? null) !== sentRoot) {
+      restore(t("chat.sendFailedKept"));
+      return;
     }
+    const sent = await onSend(request, images.length ? images : undefined, sentMode);
+    if (!sent) restore(t("chat.sendFailedKept"));
   };
 
   const readAsDataUrl = (file: File): Promise<string> =>
@@ -777,8 +804,8 @@ export function ChatComposer({
           // one click revises the pending plan incrementally instead of
           // the draft waiting for a reject-and-redescribe round. Clear at
           // dispatch like a normal send (the revision round is long);
-          // an unsuccessful revision restores the feedback only into an
-          // untouched box, never over fresh input typed meanwhile.
+          // an unsuccessful revision appends the feedback after any fresh
+          // input typed meanwhile, losing neither.
           <div className="mt-1.5 flex justify-end">
             <button
               className="btn h-7 px-2.5 text-[11px]"

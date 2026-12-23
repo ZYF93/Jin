@@ -201,8 +201,26 @@ export function ConstraintLibrarySection() {
 
   const [form, setFormState] = useState<DraftForm>(EMPTY_FORM);
   const [manualMode, setManualMode] = useState<"template" | "correction" | "invariant">("template");
-  const [correction, setCorrection] = useState("");
-  const [invariant, setInvariant] = useState("");
+  // Drafting inputs live in the store per project: switching projects
+  // unmounts this section, and a failed draft must still restore into the
+  // project it was written in.
+  const draftRoot = app?.project?.root ?? null;
+  const constraintDrafts = useJin((state) => state.constraintDrafts);
+  const setConstraintDraft = useJin((state) => state.setConstraintDraft);
+  const correction = draftRoot ? (constraintDrafts[draftRoot]?.correction ?? "") : "";
+  const invariant = draftRoot ? (constraintDrafts[draftRoot]?.invariant ?? "") : "";
+  const setCorrection = (next: string | ((current: string) => string)): void => {
+    const current = draftRoot
+      ? (useJin.getState().constraintDrafts[draftRoot]?.correction ?? "")
+      : "";
+    setConstraintDraft(draftRoot, "correction", typeof next === "function" ? next(current) : next);
+  };
+  const setInvariant = (next: string | ((current: string) => string)): void => {
+    const current = draftRoot
+      ? (useJin.getState().constraintDrafts[draftRoot]?.invariant ?? "")
+      : "";
+    setConstraintDraft(draftRoot, "invariant", typeof next === "function" ? next(current) : next);
+  };
   const [preview, setPreview] = useState<ConstraintPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ id: string; form: DraftForm } | null>(null);
@@ -237,9 +255,15 @@ export function ConstraintLibrarySection() {
   };
 
   const saveManual = async (): Promise<void> => {
-    if (await run(() => window.jin.addConstraintRule(draftFromForm(form)))) {
-      setFormState(EMPTY_FORM);
-      setPreview(null);
+    const snapshot = form;
+    const previewSnapshot = preview;
+    if (await run(() => window.jin.addConstraintRule(draftFromForm(snapshot)))) {
+      // Only reset when untouched during the save; edits made meanwhile
+      // are the next rule's draft, not this save's to wipe.
+      setFormState((current) =>
+        JSON.stringify(current) === JSON.stringify(snapshot) ? EMPTY_FORM : current,
+      );
+      setPreview((current) => (current === previewSnapshot ? null : current));
       notify("success", L(lang, "约束已保存并启用", "Constraint saved and enabled"));
     }
   };
@@ -256,11 +280,17 @@ export function ConstraintLibrarySection() {
 
   const saveEditedAndApprove = async (proposal: ConstraintProposal): Promise<void> => {
     if (!editing || editing.id !== proposal.id) return;
+    const snapshot = editing.form;
     const ok = await run(async () => {
-      await window.jin.updateConstraintProposal(proposal.id, draftFromForm(editing.form));
+      await window.jin.updateConstraintProposal(proposal.id, draftFromForm(snapshot));
       await window.jin.approveConstraintProposal(proposal.id);
     });
-    if (ok) setEditing(null);
+    // Close only when untouched during the save; meanwhile edits stay open.
+    if (ok) {
+      setEditing((current) =>
+        current && JSON.stringify(current.form) === JSON.stringify(snapshot) ? null : current,
+      );
+    }
   };
 
   const toggle = async (rule: ConstraintRule, next: boolean, reason?: string): Promise<void> => {
@@ -615,11 +645,21 @@ export function ConstraintLibrarySection() {
                 disabled={Boolean(busy) || !correction.trim()}
                 onClick={() => {
                   // Clear at dispatch (drafting waits on the model); a
-                  // failed draft restores only into an untouched box.
+                  // failed draft appends back into this project's box,
+                  // even after a project switch unmounted this section.
                   const sent = correction;
-                  setCorrection("");
+                  const sentRoot = draftRoot;
+                  setConstraintDraft(sentRoot, "correction", "");
                   void proposeConstraint(sent).then((ok) => {
-                    if (!ok) setCorrection((current) => draftAfterFailedDispatch(current, sent));
+                    if (!ok && sentRoot) {
+                      const current =
+                        useJin.getState().constraintDrafts[sentRoot]?.correction ?? "";
+                      setConstraintDraft(
+                        sentRoot,
+                        "correction",
+                        draftAfterFailedDispatch(current, sent),
+                      );
+                    }
                   });
                 }}
               >
@@ -644,9 +684,17 @@ export function ConstraintLibrarySection() {
                 disabled={Boolean(busy) || !invariant.trim()}
                 onClick={() => {
                   const sent = invariant;
-                  setInvariant("");
+                  const sentRoot = draftRoot;
+                  setConstraintDraft(sentRoot, "invariant", "");
                   void proposeInvariantTest(sent).then((ok) => {
-                    if (!ok) setInvariant((current) => draftAfterFailedDispatch(current, sent));
+                    if (!ok && sentRoot) {
+                      const current = useJin.getState().constraintDrafts[sentRoot]?.invariant ?? "";
+                      setConstraintDraft(
+                        sentRoot,
+                        "invariant",
+                        draftAfterFailedDispatch(current, sent),
+                      );
+                    }
                   });
                 }}
               >

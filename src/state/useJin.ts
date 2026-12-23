@@ -27,12 +27,15 @@ import type {
 } from "../../shared/ipc";
 import { setLanguage, t } from "../lib/i18n";
 import {
+  draftForProject,
+  draftWithRestoredTexts,
   enqueueTurn,
   errorMessage,
   isAgentSettledPhase,
   isAgentWorkingPhase,
   isReviewing,
   shouldAcceptJinEvent,
+  shouldApplyExecuteResult,
   shouldFlushQueue,
   stripIpcErrorPrefix,
   withProjectDraft,
@@ -131,6 +134,12 @@ interface JinStore {
   drafts: ProjectDrafts;
   /** Composer mode per project root (absent = "change"), like drafts. */
   chatModes: Record<string, ChatMode>;
+  /**
+   * Constraint drafting inputs per project root. Kept in the store (not
+   * component state) so a failed draft restores even after switching
+   * projects unmounted the constraint library.
+   */
+  constraintDrafts: Record<string, { correction: string; invariant: string }>;
   /** Text to refill the composer with (e.g. after undoing a message). */
   composerSeed: string;
   update: UpdateState | null;
@@ -172,14 +181,19 @@ interface JinStore {
   resumeQueue: () => void;
   /** Store the composer draft for one project (isolated from other projects). */
   setDraft: (root: string | null, text: string) => void;
+  setConstraintDraft: (
+    root: string | null,
+    field: "correction" | "invariant",
+    text: string,
+  ) => void;
   /** Drop one queued turn without sending. */
   removeQueued: (index: number) => void;
   /** Swap two queued turns so the user controls the send order. */
   moveQueued: (from: number, to: number) => void;
-  approveProposal: (note?: string) => Promise<void>;
-  rejectProposal: (note?: string) => Promise<void>;
+  approveProposal: (note?: string) => Promise<boolean>;
+  rejectProposal: (note?: string) => Promise<boolean>;
   /** One-click re-plan of the stale proposal with its original plan as context. */
-  replanStaleProposal: (note?: string) => Promise<void>;
+  replanStaleProposal: (note?: string) => Promise<boolean>;
   /**
    * Request changes to the pending proposal: incremental revision from the
    * original plan + feedback. Resolves true only when a revised proposal
@@ -288,6 +302,10 @@ let unsubscribe: (() => void) | null = null;
 let toastSequence = 0;
 /** Last applied project-event seq; older events are dropped as stale. */
 let lastEventSeq = 0;
+/** Latest intentional project switch; older switch results never apply. */
+let latestSwitchSeq = 0;
+/** Which execute() call currently owns the busy flag. */
+let busyOwnerSeq = 0;
 
 export const useJin = create<JinStore>((set, get) => {
   const notify = (kind: ToastKind, rawMessage: string): void => {
@@ -298,24 +316,51 @@ export const useJin = create<JinStore>((set, get) => {
     window.setTimeout(() => get().dismissToast(id), kind === "error" ? 7200 : 4200);
   };
 
-  const execute = async (
+  const executeDetailed = async (
     label: string,
     action: () => Promise<AppState>,
-  ): Promise<AppState | undefined> => {
+    options?: { allowProjectChange?: boolean; switchSeq?: number },
+  ): Promise<{ app: AppState; applied: boolean } | undefined> => {
+    const startRoot = get().app?.project?.root ?? null;
+    const owner = ++busyOwnerSeq;
     set({ busy: label });
     try {
       const app = await action();
-      set({ app });
-      return app;
+      const applied = shouldApplyExecuteResult({
+        startRoot,
+        currentRoot: get().app?.project?.root ?? null,
+        resultRoot: app.project?.root ?? null,
+        allowProjectChange: options?.allowProjectChange,
+        switchSeq: options?.switchSeq,
+        latestSwitchSeq,
+      });
+      // A result from a project the user switched away from must not paint
+      // over the current one; callers that only need "did it succeed"
+      // (send, propose) use `applied: false` + a defined result instead of
+      // treating the completed work as a failure and restoring drafts.
+      if (applied) acceptState(app);
+      return { app, applied };
     } catch (error) {
       notify("error", errorMessage(error));
       return undefined;
     } finally {
-      set({ busy: null });
-      // The busy flag just released: if turns were queued behind it (agent
-      // settled meanwhile), this is the moment they can finally go out.
-      if (get().queue.length > 0) void get().flushQueue();
+      // Only the execute that owns the busy flag may clear it: a long turn
+      // finishing after a project switch must not clear the new project's
+      // busy label or flush its queue.
+      if (busyOwnerSeq === owner) {
+        set({ busy: null });
+        if (get().queue.length > 0) void get().flushQueue();
+      }
     }
+  };
+
+  const execute = async (
+    label: string,
+    action: () => Promise<AppState>,
+    options?: { allowProjectChange?: boolean; switchSeq?: number },
+  ): Promise<AppState | undefined> => {
+    const result = await executeDetailed(label, action, options);
+    return result?.applied ? result.app : undefined;
   };
 
   const runGit = async (
@@ -367,6 +412,29 @@ export const useJin = create<JinStore>((set, get) => {
     // project switch) clears it.
     patch.cancelling = Boolean(next.agent?.cancelling) && isAgentWorking(next.agent?.phase);
     if (projectChanged) {
+      // Queued turns belong to the project being left: never silently drop
+      // them. Their text returns to that project's composer draft (images
+      // cannot be restored as attachments, which the toast states).
+      const queued = get().queue;
+      if (queued.length > 0 && previousProject) {
+        patch.drafts = withProjectDraft(
+          get().drafts,
+          previousProject,
+          draftWithRestoredTexts(
+            draftForProject(get().drafts, previousProject),
+            queued.map((turn) => turn.text),
+          ),
+        );
+        notify(
+          "info",
+          t(
+            queued.some((turn) => turn.images?.length)
+              ? "chat.queueRestoredNoImages"
+              : "chat.queueRestored",
+            { count: queued.length },
+          ),
+        );
+      }
       patch.queue = [];
       patch.queueHeldAfterStop = false;
       patch.cancelling = false;
@@ -457,6 +525,7 @@ export const useJin = create<JinStore>((set, get) => {
     cancelling: false,
     drafts: {},
     chatModes: {},
+    constraintDrafts: {},
     intentsCollapsed: false,
     expandedL0: {},
     leftTab: "intents",
@@ -575,17 +644,29 @@ export const useJin = create<JinStore>((set, get) => {
     },
 
     openProject: async (path) => {
-      await execute(t("busy.openingProject"), () => window.jin.openProject(path));
-      set({ reviewOpen: false, demoGraph: false });
+      const switchSeq = ++latestSwitchSeq;
+      const app = await execute(t("busy.openingProject"), () => window.jin.openProject(path), {
+        allowProjectChange: true,
+        switchSeq,
+      });
+      if (app) set({ reviewOpen: false, demoGraph: false });
     },
 
     createProject: async () => {
-      await execute(t("busy.creatingProject"), () => window.jin.createProject());
-      set({ reviewOpen: false, demoGraph: false });
+      const switchSeq = ++latestSwitchSeq;
+      const app = await execute(t("busy.creatingProject"), () => window.jin.createProject(), {
+        allowProjectChange: true,
+        switchSeq,
+      });
+      if (app) set({ reviewOpen: false, demoGraph: false });
     },
 
     closeProject: async () => {
-      const app = await execute(t("busy.closingProject"), () => window.jin.closeProject());
+      const switchSeq = ++latestSwitchSeq;
+      const app = await execute(t("busy.closingProject"), () => window.jin.closeProject(), {
+        allowProjectChange: true,
+        switchSeq,
+      });
       if (app) {
         set({
           fileTree: null,
@@ -662,10 +743,12 @@ export const useJin = create<JinStore>((set, get) => {
         notify("info", t("chat.queued", { count }));
         return true;
       }
-      const app = await execute(t("busy.thinking"), () =>
+      const result = await executeDetailed(t("busy.thinking"), () =>
         window.jin.sendMessage(request, images?.length ? images : undefined, mode),
       );
-      return app !== undefined;
+      // Completed in the project it was sent to, even if the user switched
+      // away mid-turn and the result was not applied to the UI.
+      return result !== undefined;
     },
 
     setChatMode: (root, mode) => {
@@ -691,9 +774,22 @@ export const useJin = create<JinStore>((set, get) => {
       }
       const next = state.queue[0];
       if (!next) return;
+      const root = state.app?.project?.root ?? null;
       // Take the turn out first so a re-entrant flush cannot send it twice.
       set((current) => ({ queue: current.queue.slice(1) }));
-      await get().sendMessage(next.text, next.images, next.mode);
+      const sent = await get().sendMessage(next.text, next.images, next.mode);
+      if (!sent) {
+        // The turn already left the queue; its text goes back to this
+        // project's draft instead of vanishing with only an error toast.
+        get().setDraft(
+          root,
+          draftWithRestoredTexts(draftForProject(get().drafts, root), [next.text]),
+        );
+        notify(
+          "error",
+          t(next.images?.length ? "chat.queueFlushFailedNoImages" : "chat.queueFlushFailed"),
+        );
+      }
     },
 
     clearQueue: () => {
@@ -707,6 +803,20 @@ export const useJin = create<JinStore>((set, get) => {
 
     setDraft: (root, text) => {
       set((state) => ({ drafts: withProjectDraft(state.drafts, root, text) }));
+    },
+
+    setConstraintDraft: (root, field, text) => {
+      if (!root) return;
+      set((state) => ({
+        constraintDrafts: {
+          ...state.constraintDrafts,
+          [root]: {
+            correction: state.constraintDrafts[root]?.correction ?? "",
+            invariant: state.constraintDrafts[root]?.invariant ?? "",
+            [field]: text,
+          },
+        },
+      }));
     },
 
     removeQueued: (index) => {
@@ -740,11 +850,11 @@ export const useJin = create<JinStore>((set, get) => {
       const proposal = get().app?.proposal;
       if (!proposal) {
         notify("info", t("toast.noProposalApprove"));
-        return;
+        return false;
       }
       if (proposal.status !== "in_review") {
         notify("error", t("toast.notApprovable"));
-        return;
+        return false;
       }
       const app = await execute(t("busy.approving"), () =>
         window.jin.approveProposal(proposal.id, note),
@@ -762,17 +872,18 @@ export const useJin = create<JinStore>((set, get) => {
               : t("toast.approvedImplementationPaused"),
         );
       }
+      return app !== undefined;
     },
 
     rejectProposal: async (note) => {
       const proposal = get().app?.proposal;
       if (!proposal) {
         notify("info", t("toast.noProposalReject"));
-        return;
+        return false;
       }
       if (!isReviewing(proposal)) {
         notify("error", t("toast.notRejectable"));
-        return;
+        return false;
       }
       const app = await execute(t("busy.rejecting"), () =>
         window.jin.rejectProposal(proposal.id, note),
@@ -781,13 +892,14 @@ export const useJin = create<JinStore>((set, get) => {
         set({ reviewOpen: false });
         notify("info", t("toast.rejected"));
       }
+      return app !== undefined;
     },
 
     replanStaleProposal: async (note) => {
       const proposal = get().app?.proposal;
       if (!proposal || proposal.status !== "stale") {
         notify("info", t("toast.noProposalReject"));
-        return;
+        return false;
       }
       const app = await execute(t("busy.replanning"), () =>
         window.jin.replanStaleProposal(proposal.id, note),
@@ -795,6 +907,7 @@ export const useJin = create<JinStore>((set, get) => {
       if (app?.proposal && app.proposal.id !== proposal.id) {
         set({ reviewOpen: false });
       }
+      return app !== undefined;
     },
 
     requestProposalChanges: async (feedback) => {
@@ -804,34 +917,40 @@ export const useJin = create<JinStore>((set, get) => {
         notify("info", t("toast.noProposalReject"));
         return false;
       }
-      const app = await execute(t("busy.revising"), () =>
+      const result = await executeDetailed(t("busy.revising"), () =>
         window.jin.requestProposalChanges(proposal.id, requested),
       );
-      if (!app) return false;
-      const revised = Boolean(app.proposal && app.proposal.id !== proposal.id);
-      notify(revised ? "success" : "info", t(revised ? "toast.revised" : "toast.revisionKept"));
+      if (!result) return false;
+      const revised = Boolean(result.app.proposal && result.app.proposal.id !== proposal.id);
+      if (result.applied) {
+        notify(revised ? "success" : "info", t(revised ? "toast.revised" : "toast.revisionKept"));
+      }
       return revised;
     },
 
     proposeConstraint: async (correctionText) => {
       const text = correctionText.trim();
       if (!text) return false;
-      const app = await execute(t("busy.proposingConstraint"), () =>
+      const result = await executeDetailed(t("busy.proposingConstraint"), () =>
         window.jin.proposeConstraint(text, "manual"),
       );
-      if (!app) return false;
-      notify("success", t("toast.constraintProposed"));
+      if (!result) return false;
+      // The proposal landed in the project it was drafted for, even if the
+      // user switched away while the model worked.
+      if (result.applied) notify("success", t("toast.constraintProposed"));
       return true;
     },
 
     proposeInvariantTest: async (invariantText) => {
       const text = invariantText.trim();
       if (!text) return false;
-      const app = await execute(t("busy.proposingConstraint"), () =>
+      const result = await executeDetailed(t("busy.proposingConstraint"), () =>
         window.jin.proposeInvariantTest(text),
       );
-      if (!app) return false;
-      notify("success", t("toast.constraintProposed"));
+      if (!result) return false;
+      // The proposal landed in the project it was drafted for, even if the
+      // user switched away while the model worked.
+      if (result.applied) notify("success", t("toast.constraintProposed"));
       return true;
     },
 

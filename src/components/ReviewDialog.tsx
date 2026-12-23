@@ -18,6 +18,7 @@ import { describeAssertion } from "../../shared/constraints";
 import { useT } from "../lib/i18n";
 import {
   diffVisibleCounts,
+  draftAfterFailedDispatch,
   formatRelative,
   isReviewing,
   localizeReuseReason,
@@ -870,9 +871,11 @@ export function ReviewDialog() {
   const requestProposalChanges = useJin((state) => state.requestProposalChanges);
   const [note, setNote] = useState("");
   // A note belongs to one proposal; never carry it into the next review.
+  // Exception: a note typed while a revision round was running is the
+  // user's next draft, and the revised proposal landing must not wipe it.
   const proposalId = proposal?.id;
   useEffect(() => {
-    setNote("");
+    if (!useJin.getState().busy) setNote("");
   }, [proposalId]);
 
   const reviewing = isReviewing(proposal);
@@ -881,6 +884,19 @@ export function ReviewDialog() {
   const canApprove = Boolean(proposal && reviewing && !stale && !planBlocked);
 
   const close = (): void => setReviewOpen(false);
+
+  // Clear the note at dispatch like every other feedback box: it must not
+  // sit in a disabled field for the whole round. The input stays editable
+  // for the next note; a failed action appends the sent note back.
+  const dispatchWithNote = (action: (note: string | undefined) => Promise<boolean>): void => {
+    const sent = note;
+    setNote("");
+    void action(sent.trim() || undefined).then((ok) => {
+      if (!ok && sent.trim()) {
+        setNote((current) => draftAfterFailedDispatch(current, sent));
+      }
+    });
+  };
 
   return (
     <Modal
@@ -928,12 +944,11 @@ export function ReviewDialog() {
               placeholder={t("review.feedbackPlaceholder")}
               value={note}
               onChange={(event) => setNote(event.target.value)}
-              disabled={Boolean(busy)}
             />
             <button
               className="btn h-9"
               disabled={Boolean(busy)}
-              onClick={() => void rejectProposal(note.trim() || undefined)}
+              onClick={() => dispatchWithNote(rejectProposal)}
             >
               <X size={13} />
               {t("common.reject")}
@@ -942,7 +957,7 @@ export function ReviewDialog() {
               <button
                 className="btn btn-primary h-9 px-4"
                 disabled={Boolean(busy)}
-                onClick={() => void replanStaleProposal(note.trim() || undefined)}
+                onClick={() => dispatchWithNote(replanStaleProposal)}
                 title={t("review.replanHint")}
               >
                 {busy === t("busy.replanning") ? <Spinner size={13} /> : <RefreshCw size={14} />}
@@ -956,7 +971,7 @@ export function ReviewDialog() {
               <button
                 className="btn h-9 px-4"
                 disabled={Boolean(busy) || !note.trim()}
-                onClick={() => void requestProposalChanges(note)}
+                onClick={() => dispatchWithNote((sent) => requestProposalChanges(sent ?? ""))}
                 title={t("review.requestChangesHint")}
               >
                 {busy === t("busy.revising") ? <Spinner size={13} /> : <Pencil size={14} />}
@@ -966,7 +981,7 @@ export function ReviewDialog() {
             <button
               className="btn btn-primary h-9 px-4"
               disabled={!canApprove || Boolean(busy)}
-              onClick={() => void approveProposal(note.trim() || undefined)}
+              onClick={() => dispatchWithNote(approveProposal)}
               title={
                 stale
                   ? t("review.staleApproveHint")

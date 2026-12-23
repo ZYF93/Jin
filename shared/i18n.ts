@@ -1301,7 +1301,16 @@ const en = {
   "chat.attachmentRejectedType": "Not attached: {names}. Only image files can be attached.",
   "chat.attachmentReadFailed":
     "Could not read {names}; nothing was sent. Your text and attachments are kept — try again.",
-  "chat.sendFailedKept": "Send failed; your text and attachments are kept in the composer.",
+  "chat.sendFailedKept": "Send failed; your text is back in the composer.",
+  "chat.sendFailedKeptNoAttachments":
+    "Send failed; your text is back in the composer, but the attachments could not be restored.",
+  "chat.queueFlushFailed": "A queued turn failed to send; its text is back in the composer.",
+  "chat.queueFlushFailedNoImages":
+    "A queued turn failed to send; its text is back in the composer, but its images could not be restored.",
+  "chat.queueRestored":
+    "Project switched; {count} queued turn(s) returned to that project's draft.",
+  "chat.queueRestoredNoImages":
+    "Project switched; {count} queued turn(s) returned to that project's draft (images not restored).",
   "chat.historyTruncated":
     "Chat history keeps the latest {max} messages; {count} older message(s) were trimmed and are no longer shown.",
   "chat.cacheCorrupt":
@@ -2975,7 +2984,12 @@ const zh: Record<MessageKey, string> = {
   "chat.attachmentRejectedSize": "未附加：{names}。每张图片最多 {maxMb} MB，请缩小后重试。",
   "chat.attachmentRejectedType": "未附加：{names}。只能附加图片文件。",
   "chat.attachmentReadFailed": "无法读取 {names}，未发送任何内容。文本与附件已保留，请重试。",
-  "chat.sendFailedKept": "发送失败；文本与附件已保留在输入框中。",
+  "chat.sendFailedKept": "发送失败；文本已回到输入框。",
+  "chat.sendFailedKeptNoAttachments": "发送失败；文本已回到输入框，但附件未能恢复。",
+  "chat.queueFlushFailed": "一条排队消息发送失败；文本已回到输入框。",
+  "chat.queueFlushFailedNoImages": "一条排队消息发送失败；文本已回到输入框，但图片未能恢复。",
+  "chat.queueRestored": "已切换项目；{count} 条排队消息已回到原项目草稿。",
+  "chat.queueRestoredNoImages": "已切换项目；{count} 条排队消息已回到原项目草稿（图片未恢复）。",
   "chat.historyTruncated":
     "聊天记录只保留最近 {max} 条；已有 {count} 条更早的消息被截断，不再显示。",
   "chat.cacheCorrupt":

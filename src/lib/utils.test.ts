@@ -3,7 +3,9 @@ import type { ArchDiff, RiskHint } from "../../shared/arch/diff";
 import { translate, type Language } from "../../shared/i18n";
 import {
   diffVisibleCounts,
+  attachmentsAfterDispatch,
   draftAfterFailedDispatch,
+  draftWithRestoredTexts,
   draftForProject,
   enqueueTurn,
   isAgentSettledPhase,
@@ -20,6 +22,7 @@ import {
   proposalWarnings,
   riskText,
   shouldAcceptJinEvent,
+  shouldApplyExecuteResult,
   shouldRestoreSentDraft,
   shouldFlushQueue,
   shouldSubmitOnEnter,
@@ -214,7 +217,63 @@ describe("shouldRestoreSentDraft", () => {
     // nothing new was typed meanwhile.
     expect(draftAfterFailedDispatch("", "please revise")).toBe("please revise");
     expect(draftAfterFailedDispatch("  ", "please revise")).toBe("please revise");
-    expect(draftAfterFailedDispatch("next draft", "please revise")).toBe("next draft");
+    // Fresh input is kept AND the failed text is appended, never lost.
+    expect(draftAfterFailedDispatch("next draft", "please revise")).toBe(
+      "next draft\n\nplease revise",
+    );
+    expect(draftAfterFailedDispatch("please revise", "please revise")).toBe("please revise");
+  });
+});
+
+describe("dispatch-window guards (2026-12-23 evening review)", () => {
+  it("removes only the dispatched attachments, keeping ones added meanwhile", () => {
+    const sent = [{ name: "a.png" }, { name: "b.png" }];
+    const added = { name: "c.png" };
+    expect(attachmentsAfterDispatch([...sent, added], sent)).toEqual([added]);
+    expect(attachmentsAfterDispatch(sent, sent)).toEqual([]);
+  });
+
+  it("appends restored texts (seed / queued turns) without eating the draft", () => {
+    expect(draftWithRestoredTexts("", ["one", "two"])).toBe("one\n\ntwo");
+    expect(draftWithRestoredTexts("draft", ["one"])).toBe("draft\n\none");
+    expect(draftWithRestoredTexts("one", ["one"])).toBe("one");
+    expect(draftWithRestoredTexts("draft", [])).toBe("draft");
+  });
+
+  it("applies an execute result only for the project it was dispatched in", () => {
+    const base = { startRoot: "/a", currentRoot: "/a", resultRoot: "/a" };
+    expect(shouldApplyExecuteResult(base)).toBe(true);
+    // Switched away mid-turn: the old project's state must not paint over B.
+    expect(shouldApplyExecuteResult({ ...base, currentRoot: "/b" })).toBe(false);
+    expect(shouldApplyExecuteResult({ ...base, resultRoot: "/b" })).toBe(false);
+    // No project at dispatch and none in the result (settings saves).
+    expect(shouldApplyExecuteResult({ startRoot: null, currentRoot: null, resultRoot: null })).toBe(
+      true,
+    );
+    expect(shouldApplyExecuteResult({ startRoot: null, currentRoot: "/b", resultRoot: null })).toBe(
+      false,
+    );
+    // Intentional project switch: only the latest switch may apply.
+    expect(
+      shouldApplyExecuteResult({
+        startRoot: "/a",
+        currentRoot: "/a",
+        resultRoot: "/b",
+        allowProjectChange: true,
+        switchSeq: 2,
+        latestSwitchSeq: 2,
+      }),
+    ).toBe(true);
+    expect(
+      shouldApplyExecuteResult({
+        startRoot: "/a",
+        currentRoot: "/c",
+        resultRoot: "/b",
+        allowProjectChange: true,
+        switchSeq: 1,
+        latestSwitchSeq: 2,
+      }),
+    ).toBe(false);
   });
 });
 

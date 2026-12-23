@@ -1381,18 +1381,38 @@ function McpEditor({ server, scope, inline = false, onClose }: McpEditorProps) {
 
   const isAdding = server.name === "";
 
+  // Snapshot at dispatch: closing after the save must not wipe edits made
+  // during the IPC window. If the form changed meanwhile, stay open with
+  // those edits (the saved snapshot is already persisted).
+  const formRef = useRef({ name, config });
+  formRef.current = { name, config };
+  const [saving, setSaving] = useState(false);
+
   const save = async (): Promise<void> => {
     const trimmed = name.trim();
-    if (!trimmed) return;
+    if (!trimmed || saving) return;
+    const snapshot = JSON.stringify({ name, config });
     const next: McpServerConfig = { ...config };
     if (!next.command && !next.url) next.disabled = true;
-    await mcpUpsert(scope, trimmed, next);
-    onClose();
+    setSaving(true);
+    try {
+      await mcpUpsert(scope, trimmed, next);
+      if (JSON.stringify(formRef.current) === snapshot) onClose();
+    } finally {
+      setSaving(false);
+    }
   };
 
   const remove = async (): Promise<void> => {
-    await mcpRemove(scope, server.name);
-    onClose();
+    if (saving) return;
+    const snapshot = JSON.stringify({ name, config });
+    setSaving(true);
+    try {
+      await mcpRemove(scope, server.name);
+      if (JSON.stringify(formRef.current) === snapshot) onClose();
+    } finally {
+      setSaving(false);
+    }
   };
 
   const patch = (delta: Partial<McpServerConfig>): void =>
@@ -1549,7 +1569,7 @@ function McpEditor({ server, scope, inline = false, onClose }: McpEditorProps) {
               <button
                 className="btn btn-primary h-8 px-3 text-[11px]"
                 onClick={() => void save()}
-                disabled={name.trim() === ""}
+                disabled={name.trim() === "" || saving}
               >
                 <Check size={10} /> {t("settings.mcp.save")}
               </button>

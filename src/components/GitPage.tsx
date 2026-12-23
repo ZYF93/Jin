@@ -471,7 +471,8 @@ export function GitPage() {
     }
     if (await checkoutGit(name, create)) {
       setBranchesOpen(false);
-      setNewBranch("");
+      // Clear only the dispatched name; a different name typed meanwhile stays.
+      setNewBranch((current) => (current.trim() === name ? "" : current));
     }
   };
 
@@ -481,7 +482,7 @@ export function GitPage() {
     if (await checkoutGit(target.name, target.create, dirtyAction)) {
       setPendingBranch(null);
       setBranchesOpen(false);
-      setNewBranch("");
+      setNewBranch((current) => (current.trim() === target.name ? "" : current));
     }
   };
 
@@ -521,6 +522,7 @@ export function GitPage() {
   const toStage = selectedRows.filter((row) => !row.staged || row.unstaged);
 
   const confirmCommit = async (): Promise<void> => {
+    const dispatchedMessage = message;
     const clean = message.trim();
     if (!clean || selectedRows.length === 0 || gitBusy) return;
     setCommitting(true);
@@ -536,7 +538,9 @@ export function GitPage() {
       }
       if (await commitGit(clean)) {
         setPrepareOpen(false);
-        setMessage("");
+        // The textarea is disabled while committing; the snapshot guard is
+        // belt-and-braces so a meanwhile edit can never be wiped.
+        setMessage((current) => (current === dispatchedMessage ? "" : current));
         setMessageEdited(false);
         setSelected(new Set());
       }
@@ -1171,6 +1175,7 @@ export function GitPage() {
                           id="git-page-new-branch"
                           className="field h-8 min-w-0 flex-1 font-mono-ui text-[11.5px]"
                           value={newBranch}
+                          disabled={gitBusy}
                           onChange={(event) => setNewBranch(event.target.value)}
                           placeholder={t("git.newBranchPlaceholder")}
                         />
@@ -1300,6 +1305,7 @@ export function GitPage() {
                     id="git-page-commit-message"
                     className="field min-h-[64px] resize-none text-[12.5px]"
                     value={message}
+                    disabled={gitBusy}
                     onChange={(event) => {
                       setMessage(event.target.value);
                       setMessageEdited(true);

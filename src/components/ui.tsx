@@ -127,7 +127,8 @@ export function Modal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      // Escape during IME composition cancels the composition, not the modal.
+      if (event.key === "Escape" && !event.isComposing && event.keyCode !== 229) {
         event.preventDefault();
         onClose();
       }

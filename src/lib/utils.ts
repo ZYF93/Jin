@@ -333,12 +333,58 @@ export function shouldRestoreSentDraft(currentDraft: string): boolean {
 
 /**
  * Value for a draft box after a dispatch that did not succeed: the sent
- * text returns only into an untouched (empty) box; fresh input typed
- * while the round ran is kept as-is. Shared by every optimistic-clear
+ * text returns into an untouched box, or is appended after fresh input
+ * typed while the round ran — neither is lost. Shared by every optimistic-clear
  * surface (composer send, request-changes draft, constraint drafting).
  */
 export function draftAfterFailedDispatch(currentDraft: string, sentText: string): string {
-  return shouldRestoreSentDraft(currentDraft) ? sentText : currentDraft;
+  return draftWithRestoredTexts(currentDraft, [sentText]);
+}
+
+/**
+ * Append texts that must not be lost (a failed dispatch, an undo seed,
+ * queued turns dropped by a project switch) to whatever draft exists now.
+ * Fresh input is never overwritten and the restored text is never dropped;
+ * exact duplicates already in the box are not repeated.
+ */
+export function draftWithRestoredTexts(currentDraft: string, restored: readonly string[]): string {
+  let result = currentDraft;
+  for (const text of restored) {
+    const trimmed = text.trim();
+    if (!trimmed || result.trim() === trimmed) continue;
+    result = result.trim() ? `${result}\n\n${trimmed}` : trimmed;
+  }
+  return result;
+}
+
+/**
+ * Attachments left after dispatching `sent`: only the dispatched files are
+ * removed, so files added during the image-read window survive.
+ */
+export function attachmentsAfterDispatch<T>(current: readonly T[], sent: readonly T[]): T[] {
+  const sentSet = new Set(sent);
+  return current.filter((file) => !sentSet.has(file));
+}
+
+/**
+ * Whether an execute() result may paint over the current app state. A
+ * result dispatched in project A must never apply after switching to B
+ * (the backend emit path is already sealed; this seals the IPC return
+ * path). Intentional project switches apply only when they are still the
+ * latest switch, so a slow open of B cannot drag the UI back from C.
+ */
+export function shouldApplyExecuteResult(state: {
+  startRoot: string | null;
+  currentRoot: string | null;
+  resultRoot: string | null;
+  allowProjectChange?: boolean;
+  switchSeq?: number;
+  latestSwitchSeq?: number;
+}): boolean {
+  if (state.allowProjectChange) {
+    return state.switchSeq !== undefined && state.switchSeq === state.latestSwitchSeq;
+  }
+  return state.currentRoot === state.startRoot && state.resultRoot === state.startRoot;
 }
 
 export function draftForProject(drafts: ProjectDrafts, root: string | null): string {

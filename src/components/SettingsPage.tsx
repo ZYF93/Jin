@@ -21,7 +21,7 @@ import {
 } from "lucide-react";
 import type { AppSettings, ProviderModel, SettingsPatch, ToolAuditEntry } from "../../shared/ipc";
 import { useT } from "../lib/i18n";
-import { copyText, errorMessage, formatCount } from "../lib/utils";
+import { copyText, errorMessage, formatCount, isImeComposing } from "../lib/utils";
 import { useJin } from "../state/useJin";
 import { ConstraintLibrarySection } from "./ConstraintLibrary";
 import { RulesSection, TeamTab, ToolsTab, updateStatusText } from "./SettingsDialog";
@@ -211,7 +211,9 @@ function CommitText({
         commit();
       }}
       onKeyDown={(event) => {
-        if (event.key === "Enter") (event.target as HTMLInputElement).blur();
+        if (event.key === "Enter" && !isImeComposing(event.nativeEvent)) {
+          (event.target as HTMLInputElement).blur();
+        }
       }}
     />
   );
@@ -263,7 +265,9 @@ function CommitNumber({
           commit();
         }}
         onKeyDown={(event) => {
-          if (event.key === "Enter") (event.target as HTMLInputElement).blur();
+          if (event.key === "Enter" && !isImeComposing(event.nativeEvent)) {
+            (event.target as HTMLInputElement).blur();
+          }
         }}
       />
       {suffix ? <span className="text-[11.5px] text-[var(--faint)]">{suffix}</span> : null}
