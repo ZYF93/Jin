@@ -18,6 +18,7 @@ import { compactionThresholdTokens } from "../../shared/context-budget";
 import { MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES, selectAttachments } from "../../shared/chat";
 import { useT } from "../lib/i18n";
 import {
+  draftAfterFailedDispatch,
   draftForProject,
   errorMessage,
   formatCount,
@@ -774,16 +775,22 @@ export function ChatComposer({
         app.proposal.status === "in_review" ? (
           // The review-time draft doubles as requested-changes feedback:
           // one click revises the pending plan incrementally instead of
-          // the draft waiting for a reject-and-redescribe round. The draft
-          // clears only when a revised proposal actually replaced the
-          // original, so a failed revision loses nothing.
+          // the draft waiting for a reject-and-redescribe round. Clear at
+          // dispatch like a normal send (the revision round is long);
+          // an unsuccessful revision restores the feedback only into an
+          // untouched box, never over fresh input typed meanwhile.
           <div className="mt-1.5 flex justify-end">
             <button
               className="btn h-7 px-2.5 text-[11px]"
               disabled={disabled || Boolean(busy)}
               onClick={() => {
-                void requestProposalChanges(text).then((revised) => {
-                  if (revised) setText("");
+                const feedback = text;
+                const feedbackRoot = projectRoot;
+                setDraft(feedbackRoot, "");
+                void requestProposalChanges(feedback).then((revised) => {
+                  if (revised) return;
+                  const currentDraft = draftForProject(useJin.getState().drafts, feedbackRoot);
+                  setDraft(feedbackRoot, draftAfterFailedDispatch(currentDraft, feedback));
                 });
               }}
               title={t("review.requestChangesHint")}

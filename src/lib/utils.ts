@@ -331,6 +331,16 @@ export function shouldRestoreSentDraft(currentDraft: string): boolean {
   return currentDraft.trim() === "";
 }
 
+/**
+ * Value for a draft box after a dispatch that did not succeed: the sent
+ * text returns only into an untouched (empty) box; fresh input typed
+ * while the round ran is kept as-is. Shared by every optimistic-clear
+ * surface (composer send, request-changes draft, constraint drafting).
+ */
+export function draftAfterFailedDispatch(currentDraft: string, sentText: string): string {
+  return shouldRestoreSentDraft(currentDraft) ? sentText : currentDraft;
+}
+
 export function draftForProject(drafts: ProjectDrafts, root: string | null): string {
   if (!root) return "";
   return drafts[root] ?? "";

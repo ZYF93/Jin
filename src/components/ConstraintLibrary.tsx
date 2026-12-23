@@ -7,7 +7,7 @@ import {
   type ConstraintRuleKind,
 } from "../../shared/constraints";
 import type { ConstraintPreview, ConstraintRuleDraft } from "../../shared/ipc";
-import { copyText, errorMessage } from "../lib/utils";
+import { copyText, draftAfterFailedDispatch, errorMessage } from "../lib/utils";
 import { useJin } from "../state/useJin";
 import { ToggleSwitch } from "./ui";
 
@@ -613,11 +613,15 @@ export function ConstraintLibrarySection() {
                 type="button"
                 className="btn btn-primary mt-2 h-8 text-[11.5px]"
                 disabled={Boolean(busy) || !correction.trim()}
-                onClick={() =>
-                  void proposeConstraint(correction).then((ok) => {
-                    if (ok) setCorrection("");
-                  })
-                }
+                onClick={() => {
+                  // Clear at dispatch (drafting waits on the model); a
+                  // failed draft restores only into an untouched box.
+                  const sent = correction;
+                  setCorrection("");
+                  void proposeConstraint(sent).then((ok) => {
+                    if (!ok) setCorrection((current) => draftAfterFailedDispatch(current, sent));
+                  });
+                }}
               >
                 {L(lang, "生成提议待批", "Draft proposal")}
               </button>
@@ -638,11 +642,13 @@ export function ConstraintLibrarySection() {
                 type="button"
                 className="btn btn-primary mt-2 h-8 text-[11.5px]"
                 disabled={Boolean(busy) || !invariant.trim()}
-                onClick={() =>
-                  void proposeInvariantTest(invariant).then((ok) => {
-                    if (ok) setInvariant("");
-                  })
-                }
+                onClick={() => {
+                  const sent = invariant;
+                  setInvariant("");
+                  void proposeInvariantTest(sent).then((ok) => {
+                    if (!ok) setInvariant((current) => draftAfterFailedDispatch(current, sent));
+                  });
+                }}
               >
                 {L(lang, "生成不变量提议", "Draft invariant proposal")}
               </button>

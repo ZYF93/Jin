@@ -3,6 +3,7 @@ import type { ArchDiff, RiskHint } from "../../shared/arch/diff";
 import { translate, type Language } from "../../shared/i18n";
 import {
   diffVisibleCounts,
+  draftAfterFailedDispatch,
   draftForProject,
   enqueueTurn,
   isAgentSettledPhase,
@@ -205,6 +206,15 @@ describe("shouldRestoreSentDraft", () => {
     expect(shouldRestoreSentDraft("   ")).toBe(true);
     // Fresh input typed while the turn ran must never be overwritten.
     expect(shouldRestoreSentDraft("next question")).toBe(false);
+  });
+
+  it("restores dispatched text only into an untouched box", () => {
+    // Request-changes draft / constraint correction / invariant inputs
+    // clear at dispatch; a failed round brings the text back only when
+    // nothing new was typed meanwhile.
+    expect(draftAfterFailedDispatch("", "please revise")).toBe("please revise");
+    expect(draftAfterFailedDispatch("  ", "please revise")).toBe("please revise");
+    expect(draftAfterFailedDispatch("next draft", "please revise")).toBe("next draft");
   });
 });
 

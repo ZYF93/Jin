@@ -225,7 +225,7 @@ pnpm dist               # 生成当前平台的安装包
 
 基于 LSP 的符号发现依赖用户环境中安装的语言服务器。没有语言服务器时，架构扫描仍可运行，但对应语言的符号跳转和诊断会受限。
 
-顺带一提：Electron 主进程、React 渲染层与共享 IPC 层合计约 50,000 行 TypeScript，87 个测试文件、822 个测试，三平台桌面打包（Windows / macOS / Linux）。
+顺带一提：Electron 主进程、React 渲染层与共享 IPC 层合计约 50,000 行 TypeScript，87 个测试文件、823 个测试，三平台桌面打包（Windows / macOS / Linux）。
 
 ## 发布
 
