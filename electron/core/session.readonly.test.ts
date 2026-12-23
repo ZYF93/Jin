@@ -209,6 +209,34 @@ describe("read-only Q&A turns", () => {
     expect(input.task).toContain("Add reset");
   });
 
+  it("reports phase answering (never planning) while the reply streams", async () => {
+    const session = readySession();
+    const phases: string[] = [];
+    ekoMock.run.mockImplementation(
+      async (input: { onText?: (text: string, done: boolean) => void }) => {
+        phases.push(session.getState().agent.phase);
+        input.onText?.("Partial answer", false);
+        phases.push(session.getState().agent.phase);
+        return { edits: [], summary: "Done.", notes: [], warnings: [], todos: [] };
+      },
+    );
+    const state = await session.sendMessage("why is it like this?", [], "readonly");
+    expect(phases).toEqual(["answering", "answering"]);
+    expect(state.agent.phase).toBe("idle");
+  });
+
+  it("system prompt keeps Jin's identity; read-only is the mode, not the agent", async () => {
+    ekoMock.run.mockImplementation(ekoAnswer("你好！"));
+    const session = readySession();
+    await session.sendMessage("你好", [], "readonly");
+    const input = ekoMock.run.mock.calls[0]?.[0] as { system: string };
+    expect(input.system).toContain("You are Jin, an architecture-oriented coding agent");
+    expect(input.system).toContain("currently in read-only Q&A mode");
+    expect(input.system).toContain("never describe yourself as a read-only Q&A agent");
+    expect(input.system).toContain("Do not recite the mode restrictions");
+    expect(input.system).not.toContain("You are Jin answering a read-only question");
+  });
+
   it("failure lands as a readonly error message, still no proposal", async () => {
     ekoMock.run.mockRejectedValue(new Error("provider exploded"));
     const session = readySession();

@@ -6,6 +6,7 @@ import {
   draftForProject,
   enqueueTurn,
   isAgentSettledPhase,
+  isAgentWorkingPhase,
   isImeComposing,
   isRetryDisabled,
   localizeCheckDetail,
@@ -18,6 +19,7 @@ import {
   proposalWarnings,
   riskText,
   shouldAcceptJinEvent,
+  shouldRestoreSentDraft,
   shouldFlushQueue,
   shouldSubmitOnEnter,
   stripIpcErrorPrefix,
@@ -180,6 +182,11 @@ describe("agent settled / queue", () => {
     expect(isAgentSettledPhase("idle")).toBe(true);
     expect(isAgentSettledPhase(undefined)).toBe(true);
     expect(isAgentSettledPhase("planning")).toBe(false);
+    // Read-only answering owns the conversation (turns queue behind it)
+    // but is not planning: the UI renders it as a message, not a plan box.
+    expect(isAgentSettledPhase("answering")).toBe(false);
+    expect(isAgentWorkingPhase("answering")).toBe(true);
+    expect(isAgentWorkingPhase("idle")).toBe(false);
     expect(isAgentSettledPhase("implementing")).toBe(false);
     expect(isAgentSettledPhase("verifying")).toBe(false);
   });
@@ -189,6 +196,15 @@ describe("agent settled / queue", () => {
     expect(first).toEqual({ queue: ["a"], count: 1 });
     const second = enqueueTurn(first.queue, "b");
     expect(second).toEqual({ queue: ["a", "b"], count: 2 });
+  });
+});
+
+describe("shouldRestoreSentDraft", () => {
+  it("restores a failed send only into an untouched composer", () => {
+    expect(shouldRestoreSentDraft("")).toBe(true);
+    expect(shouldRestoreSentDraft("   ")).toBe(true);
+    // Fresh input typed while the turn ran must never be overwritten.
+    expect(shouldRestoreSentDraft("next question")).toBe(false);
   });
 });
 

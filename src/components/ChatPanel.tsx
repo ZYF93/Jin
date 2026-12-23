@@ -25,6 +25,7 @@ import type { MessageKey } from "../../shared/i18n";
 import { useT } from "../lib/i18n";
 import {
   formatTime,
+  isAgentWorkingPhase,
   isRetryDisabled,
   isReviewing,
   ordinalLabel,
@@ -523,8 +524,11 @@ function AgentActivity({
     return null;
   }
   const retryDisabled = isRetryDisabled({ busy, phase: agent.phase, scanPhase });
-  const working =
-    agent.phase === "planning" || agent.phase === "implementing" || agent.phase === "verifying";
+  const working = isAgentWorkingPhase(agent.phase);
+  // A read-only turn never plans: it renders as a plain assistant message
+  // from the first streamed token (no planning box, no approval flow),
+  // matching the message it becomes when the turn lands.
+  const answering = agent.phase === "answering";
   const flow = [
     {
       key: "approvalFlow.plan",
@@ -557,10 +561,14 @@ function AgentActivity({
       </div>
       <div className="min-w-0 flex-1">
         <div
-          className={`flex items-center gap-2 rounded-xl border px-3 py-2.5 ${
-            agent.phase === "error"
-              ? "border-[var(--danger)]/30 bg-[var(--danger)]/[0.06]"
-              : "border-[var(--border)] bg-[var(--panel-strong)]"
+          className={`flex items-center gap-2 ${
+            answering
+              ? "px-0.5 py-0.5"
+              : `rounded-xl border px-3 py-2.5 ${
+                  agent.phase === "error"
+                    ? "border-[var(--danger)]/30 bg-[var(--danger)]/[0.06]"
+                    : "border-[var(--border)] bg-[var(--panel-strong)]"
+                }`
           }`}
         >
           <div className="min-w-0 flex-1">
@@ -568,15 +576,22 @@ function AgentActivity({
               {working ? <Spinner size={11} className="shrink-0 text-[var(--accent)]" /> : null}
               <span className="text-[var(--accent)]">{t("role.assistant")}</span>
               <span className="text-[var(--faint)]">·</span>
-              {agent.phase === "planning"
-                ? t("chat.planning")
-                : agent.phase === "implementing"
-                  ? t("chat.implementing")
-                  : agent.phase === "verifying"
-                    ? t("chat.verifying")
-                    : t("chat.agentError")}
+              {answering ? (
+                <>
+                  {t("chat.streamReadonly")}
+                  <span className="chip h-[17px] px-1.5 text-[10px]">{t("chat.modeReadonly")}</span>
+                </>
+              ) : agent.phase === "planning" ? (
+                t("chat.planning")
+              ) : agent.phase === "implementing" ? (
+                t("chat.implementing")
+              ) : agent.phase === "verifying" ? (
+                t("chat.verifying")
+              ) : (
+                t("chat.agentError")
+              )}
             </div>
-            {agent.message ? (
+            {agent.message && !answering ? (
               <details className="agent-message-details mt-1">
                 <summary className="cursor-pointer text-[11px] text-[var(--muted)]">
                   {agent.message}
@@ -657,7 +672,7 @@ function AgentActivity({
             ) : null}
           </div>
         </div>
-        {working ? (
+        {working && !answering ? (
           <ol className="mt-2 grid grid-cols-4 gap-1.5" aria-label={t("approvalFlow.title")}>
             {flow.map((step) => (
               <li
@@ -680,7 +695,7 @@ function AgentActivity({
             ))}
           </ol>
         ) : null}
-        {working ? (
+        {working && !answering ? (
           <div className="mt-1.5 flex items-center gap-1.5 px-1 text-[11px] text-[var(--faint)]">
             <span className="typing-dots">
               <span />
@@ -708,8 +723,7 @@ function ScanActivity() {
   const agentPhase = useJin((state) => state.app?.agent.phase);
   // The agent card already shows progress while a turn owns the session.
   if (!project || !scan || scan.phase !== "scanning") return null;
-  if (agentPhase === "planning" || agentPhase === "implementing" || agentPhase === "verifying")
-    return null;
+  if (isAgentWorkingPhase(agentPhase)) return null;
   return (
     <div className="fade-in flex gap-2.5 px-0.5">
       <div
@@ -759,8 +773,7 @@ export function ChatPanel() {
   const agent = app?.agent;
   const proposal = app?.proposal ?? null;
   const reviewing = isReviewing(proposal);
-  const working =
-    agent?.phase === "planning" || agent?.phase === "implementing" || agent?.phase === "verifying";
+  const working = isAgentWorkingPhase(agent?.phase);
   const configured = isProviderConfigured(app?.settings.provider);
   const firstScanPending = Boolean(app?.project) && !app?.scan.firstScanComplete;
   const latestMessage = messages[messages.length - 1];
@@ -844,11 +857,13 @@ export function ChatPanel() {
           {working
             ? cancelling
               ? t("chat.cancelling")
-              : agent?.phase === "planning"
-                ? agent.message || t("chat.planning")
-                : agent?.phase === "implementing"
-                  ? t("chat.implementing")
-                  : t("chat.verifying")
+              : agent?.phase === "answering"
+                ? t("chat.streamReadonly")
+                : agent?.phase === "planning"
+                  ? agent.message || t("chat.planning")
+                  : agent?.phase === "implementing"
+                    ? t("chat.implementing")
+                    : t("chat.verifying")
             : agent?.phase === "error"
               ? t("chat.error")
               : configured

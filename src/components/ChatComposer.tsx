@@ -22,6 +22,7 @@ import {
   errorMessage,
   formatCount,
   isImeComposing,
+  shouldRestoreSentDraft,
   shouldSubmitOnEnter,
 } from "../lib/utils";
 import { useJin } from "../state/useJin";
@@ -523,6 +524,7 @@ export function ChatComposer({
 
   const submit = async (): Promise<void> => {
     const request = text.trim();
+    const sentRoot = projectRoot;
     // Reviewing blocks change turns only: the textarea stays editable so
     // the next turn can be drafted while the proposal is decided, and a
     // read-only question about the proposal may send right away. The
@@ -535,28 +537,41 @@ export function ChatComposer({
     )
       return;
     setSubmitting(true);
+    let images: string[];
     try {
-      const images = await Promise.all(attachments.map(readAsDataUrl));
-      const failed = attachments.filter((_, index) => !images[index]);
-      if (failed.length > 0) {
-        setAttachmentNotice(
-          t("chat.attachmentReadFailed", { names: failed.map((file) => file.name).join(", ") }),
-        );
-        return;
-      }
-      const sent = await onSend(request, images.length ? images : undefined, mode);
-      if (!sent) {
-        // Failure keeps the text and attachments instead of losing them.
-        setAttachmentNotice(t("chat.sendFailedKept"));
-        return;
-      }
-      setText("");
-      setAttachments([]);
-      setAttachmentNotice("");
-      setMention(null);
-      setConfigOpen(false);
+      images = await Promise.all(attachments.map(readAsDataUrl));
     } finally {
+      // The guard covers only the image-read window. The send itself runs
+      // for the whole turn (or queues), and the composer must stay usable
+      // for drafting and queueing the next turn meanwhile.
       setSubmitting(false);
+    }
+    const sentAttachments = attachments;
+    const failed = sentAttachments.filter((_, index) => !images[index]);
+    if (failed.length > 0) {
+      setAttachmentNotice(
+        t("chat.attachmentReadFailed", { names: failed.map((file) => file.name).join(", ") }),
+      );
+      return;
+    }
+    // Clear at dispatch, not on resolve: the send promise settles only
+    // when the entire turn finishes, so clearing afterwards left the sent
+    // text in the box for the whole turn (and then wiped whatever the
+    // user had typed next). Failure restores the sent text/attachments,
+    // but never over fresh input typed meanwhile.
+    setDraft(sentRoot, "");
+    setAttachments([]);
+    setAttachmentNotice("");
+    setMention(null);
+    setConfigOpen(false);
+    const sent = await onSend(request, images.length ? images : undefined, mode);
+    if (!sent) {
+      const currentDraft = draftForProject(useJin.getState().drafts, sentRoot);
+      if (shouldRestoreSentDraft(currentDraft)) {
+        setDraft(sentRoot, request);
+        setAttachments((current) => (current.length ? current : sentAttachments));
+      }
+      setAttachmentNotice(t("chat.sendFailedKept"));
     }
   };
 

@@ -2687,7 +2687,7 @@ export class ProjectSession {
       }
       // Deliberately not lastUserImages: a question's attachments must not
       // leak into a later implementation run.
-      this.agentStatus = { phase: "planning", message: this.t("session.readonlyAnswering") };
+      this.agentStatus = { phase: "answering", message: this.t("session.readonlyAnswering") };
       this.setAgentWait("readonly", this.t("wait.readonly"), { fresh: true });
       this.emitEvent({ type: "agent", status: this.agentStatus, state: this.getState() });
       // History by token budget, summary first — but no compaction: a
@@ -2742,13 +2742,14 @@ export class ProjectSession {
       const language = this.deps.settings.get().language;
       const rules = this.agentRules();
       const system = [
-        "You are Jin answering a read-only question about this project. You cannot change anything: no file writes, no shell, no proposal, no WAL entry. Your tools are read-only (architecture facts, LSP symbols/diagnostics, code search, file reads, grep/glob).",
+        "You are Jin, an architecture-oriented coding agent. This conversation is currently in read-only Q&A mode: for this turn you only answer questions about the project — no file writes, no shell, no proposal, no WAL entry. That is a mode the user selected for this conversation, not what Jin is: never describe yourself as a read-only Q&A agent or imply Jin cannot modify code. Your tools this turn are read-only (architecture facts, LSP symbols/diagnostics, code search, file reads, grep/glob).",
         "Rules:",
+        "- Greetings and small talk get a short, natural reply. Do not recite the mode restrictions or your capabilities unless the user asks what you can do or asks for a change.",
         "- Answer the question directly, grounded in the architecture facts and code you inspect. Cite concrete file paths (and symbols/lines where useful).",
         TOOL_HIERARCHY_RULES,
         "- If the injected architecture summary already answers the question, answer directly with no tool call. If you need any lookup, your first tool call MUST be architecture with a query (or lsp_symbols for a known file) — lower-tier lookups are rejected by the tool layer until then.",
         "- If the facts do not answer it, say what you could not verify instead of guessing.",
-        "- If the user asks you to make a change, explain briefly that read-only mode cannot change anything and they should switch the composer to Change request mode; still answer any informational part.",
+        "- If the user asks you to make a change, explain briefly that the current read-only mode does not make changes and they can switch the composer to Change request mode; still answer any informational part.",
         `- Reply in ${language === "zh" ? "Chinese" : "the user's language"}. Use Markdown where it helps.`,
         ...(rules ? [`\nRULES FROM AGENTS.md (respect while answering):\n${rules}`] : []),
       ].join("\n");
@@ -2788,7 +2789,7 @@ export class ProjectSession {
           onRetryWait: (wait) => {
             if (signal.aborted) return;
             this.agentStatus = {
-              phase: "planning",
+              phase: "answering",
               message: this.retryWaitMessage(wait.waitMs),
             };
             this.setAgentWait("retry-wait", this.retryWaitMessage(wait.waitMs));
@@ -2819,7 +2820,7 @@ export class ProjectSession {
           },
           onProgress: (message) => {
             if (signal.aborted) return;
-            this.agentStatus = { phase: "planning", message };
+            this.agentStatus = { phase: "answering", message };
             this.updateStream(streamed, { reasoning, label: message, phase: "thinking" });
             this.emitProgressState(`readonly-progress:${message}`);
           },

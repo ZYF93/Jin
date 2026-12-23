@@ -225,7 +225,7 @@ A pre-commit hook (`.vite-hooks/pre-commit`, installed by `vp install` via the `
 
 LSP-based symbol discovery depends on language servers installed on the user's machine. The architecture scan still works without an LSP server, but symbol-level navigation and diagnostics will be limited for that language.
 
-By the numbers: ~50,000 lines of TypeScript across the Electron main process, React renderer, and shared IPC layer; 87 test files, 817 tests; three-platform desktop builds (Windows / macOS / Linux).
+By the numbers: ~50,000 lines of TypeScript across the Electron main process, React renderer, and shared IPC layer; 87 test files, 822 tests; three-platform desktop builds (Windows / macOS / Linux).
 
 ## Releases
 

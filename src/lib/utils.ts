@@ -240,7 +240,12 @@ export function shouldSubmitOnEnter(event: EnterKeyEvent): boolean {
 
 /** Phases during which the agent owns the conversation and new turns queue. */
 export function isAgentWorkingPhase(phase: AgentPhase | undefined): boolean {
-  return phase === "planning" || phase === "implementing" || phase === "verifying";
+  return (
+    phase === "planning" ||
+    phase === "answering" ||
+    phase === "implementing" ||
+    phase === "verifying"
+  );
 }
 
 /**
@@ -314,6 +319,17 @@ export function shouldAcceptJinEvent(
 
 /** Composer drafts keyed by project root, so text never leaks across projects. */
 export type ProjectDrafts = Readonly<Record<string, string>>;
+
+/**
+ * The composer clears optimistically at dispatch (the send IPC only
+ * resolves when the whole turn finishes, so clearing on resolve leaves the
+ * sent text sitting in the box for the entire turn). If the send then
+ * fails, the sent text comes back only when the user has not typed
+ * anything new meanwhile — restoring over fresh input would eat it.
+ */
+export function shouldRestoreSentDraft(currentDraft: string): boolean {
+  return currentDraft.trim() === "";
+}
 
 export function draftForProject(drafts: ProjectDrafts, root: string | null): string {
   if (!root) return "";

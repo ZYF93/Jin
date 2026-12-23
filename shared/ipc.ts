@@ -666,7 +666,7 @@ export interface ProjectMetrics {
   delivery: DeliveryMetrics;
 }
 
-export type AgentPhase = "idle" | "planning" | "implementing" | "verifying" | "error";
+export type AgentPhase = "idle" | "planning" | "answering" | "implementing" | "verifying" | "error";
 
 export interface AgentStatus {
   phase: AgentPhase;
