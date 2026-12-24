@@ -318,9 +318,11 @@ const L1_KINDS: ReadonlySet<string> = new Set<string>([
   "table",
   "schema",
   "config",
+  "document",
   "method",
   "field",
   "property",
+  "section",
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -351,6 +353,33 @@ function relPath(value: unknown): string | null {
   return clean;
 }
 
+/**
+ * Path correction fallback: models often answer with a file path where a
+ * directory is required, a path with its extension, or a unique suffix.
+ * Correct only when the target is unambiguous — never invent structure.
+ */
+function correctDirPath(value: string, dirSet: Set<string>): string | null {
+  if (dirSet.has(value)) return value;
+  const noExt = value.replace(/\.[^/.]+$/, "");
+  const candidates = [
+    value.includes("/") ? value.slice(0, value.lastIndexOf("/")) : ".",
+    noExt,
+    noExt.includes("/") ? noExt.slice(0, noExt.lastIndexOf("/")) : ".",
+  ];
+  for (const candidate of candidates) if (dirSet.has(candidate)) return candidate;
+  const suffix = [...dirSet].filter((dir) => dir === value || dir.endsWith(`/${value}`));
+  return suffix.length === 1 ? suffix[0] : null;
+}
+
+function correctFilePath(value: string, fileSet: Set<string>): string | null {
+  if (fileSet.has(value)) return value;
+  const suffix = [...fileSet].filter((file) => file.endsWith(`/${value}`));
+  if (suffix.length === 1) return suffix[0];
+  const base = value.split("/").pop() ?? value;
+  const byBase = [...fileSet].filter((file) => (file.split("/").pop() ?? file) === base);
+  return byBase.length === 1 ? byBase[0] : null;
+}
+
 /** Does an L0 directory prefix cover a file? "." is the project root. */
 function coversPrefix(prefix: string, filePath: string): boolean {
   if (prefix === ".") return !filePath.includes("/");
@@ -365,7 +394,10 @@ function validKindFor(level: unknown, rawKind: unknown, structuralKind?: L1Kind)
       : "module";
   }
   if (level === "facet") {
-    return candidate === "method" || candidate === "field" || candidate === "property"
+    return candidate === "method" ||
+      candidate === "field" ||
+      candidate === "property" ||
+      candidate === "section"
       ? candidate
       : "method";
   }
@@ -472,7 +504,8 @@ function parseL0Nodes(
       ...new Set(
         rawPaths
           .map((value) => relPath(value))
-          .filter((value): value is string => value !== null && dirSet.has(value)),
+          .map((value) => (value === null ? null : correctDirPath(value, dirSet)))
+          .filter((value): value is string => value !== null),
       ),
     ];
     if (paths.length === 0) {
@@ -572,7 +605,8 @@ function parseDesignNodes(
         ...new Set(
           candidates
             .map((value) => relPath(value))
-            .filter((value): value is string => value !== null && fileSet.has(value)),
+            .map((value) => (value === null ? null : correctFilePath(value, fileSet)))
+            .filter((value): value is string => value !== null),
         ),
       ];
       if (files.length === 0) continue;
@@ -630,7 +664,7 @@ function parseDesignNodes(
     if (seen.has(key)) continue;
     seen.add(key);
     const parsedFile = relPath(raw.file) ?? "";
-    const file = parsedFile && fileSet.has(parsedFile) ? parsedFile : "";
+    const file = parsedFile ? (correctFilePath(parsedFile, fileSet) ?? "") : "";
     const symbol = typeof raw.symbol === "string" ? raw.symbol : "";
     const kind = validKindFor("facet", raw.kind);
     nodes.push({
@@ -1016,14 +1050,16 @@ function formatFileFacts(
         ];
         return `${file.path} | names: ${names.slice(0, 8).join(", ") || "none"}`;
       }
+      const doc = file.language === "markdown" || file.language === "text";
       const parts = [
         `${file.path} [${file.language}]`,
-        `exports: ${file.exports.slice(0, 6).join(", ") || "none"}`,
+        `${doc ? "headings" : "exports"}: ${file.exports.slice(0, 6).join(", ") || "none"}`,
       ];
-      if (file.imports.length > 0) parts.push(`imports: ${file.imports.slice(0, 4).join(", ")}`);
+      if (file.imports.length > 0)
+        parts.push(`${doc ? "links" : "imports"}: ${file.imports.slice(0, 4).join(", ")}`);
       if (level === 0 && file.members.length > 0)
         parts.push(
-          `members: ${file.members
+          `${doc ? "sections" : "members"}: ${file.members
             .slice(0, MAX_MEMBERS_PER_FILE)
             .map((member) => member.name)
             .join(", ")}`,
@@ -1283,6 +1319,37 @@ export function estimateLspFeedTokens(slices: string[], systemChars: number): nu
 export async function runArchitectureDesignAgent(
   input: ArchitectureDesignInput,
 ): Promise<ArchitectureDesignResult> {
+  // Empty scan early stop: with no scannable code or document files there is
+  // nothing to ground L0 on — say so with zero model calls instead of
+  // burning attempts on invented paths.
+  if (input.scan.files.length === 0) {
+    const found = Object.entries(input.scan.discoveredExtensions ?? {})
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 8)
+      .map(([ext, count]) => `${ext}×${count}`)
+      .join(", ");
+    return {
+      scan: input.scan,
+      designed: [],
+      warnings: [
+        `没有可扫描文件：项目里没有代码或文档（.md/.txt）文件${found ? `，发现的文件类型：${found}` : ""}。未调用模型，请确认项目目录或 scan.roots 配置。/ No scannable code or document files${found ? ` (found: ${found})` : ""}; zero model calls made.`,
+      ],
+      applied: false,
+      complete: false,
+      failedRounds: [],
+      truncated: false,
+      pending: { l1Files: [], facetEntities: [] },
+      attempted: {
+        l1Files: { ...input.attempted?.l1Files },
+        facetEntities: { ...input.attempted?.facetEntities },
+      },
+      budgetExhausted: false,
+      modelCalls: 0,
+      tokensUsed: 0,
+      tokenBudget: input.tokenBudget ?? DEFAULT_SCAN_TOKEN_BUDGET,
+      summary: "No scannable files; architecture design skipped with zero model calls.",
+    };
+  }
   const warnings: string[] = [];
   const failedRounds: string[] = [];
   const pending: ArchDesignPending = { l1Files: [], facetEntities: [] };
@@ -1522,7 +1589,7 @@ export async function runArchitectureDesignAgent(
     const compactLayout = buildCompactLayoutContext(input.scan, onlyPaths, input.lspFacts);
     const l0System = (extra: string): string =>
       systemPrompt(
-        `You design the L0 module layer of a project's architecture. Using the directory layout, exports, imports, and LSP symbols, group the code into logical L0 modules, layers, or domains. A logical L0 module or layer does NOT need to be a single directory — it may span multiple related directories (list all of them in "paths"). Output strict JSON: {"modules":[{"name":"billing","kind":"module|layer|domain","paths":["src/billing","electron/billing"],"responsibility":"one concrete sentence on what this module or layer does for the system","domain":"optional"}]}. Every path in "paths" must be a real directory from the layout, copied exactly (no trailing slash). "modules" must be a non-empty array and every module needs a non-empty "responsibility". Do not restate the name.${
+        `You design the L0 module layer of a project's architecture — its knowledge structure, whatever the project is made of. Using the directory layout and per-file facts (code: exports/imports/LSP symbols; documents: headings/links/sections), group the project into logical L0 modules, layers, or domains that fit its actual composition: code modules for software, volumes/parts/setting collections for a novel, clause systems for a standard, sections for a proposal. Mixed projects get one structure, not separate ones. A logical L0 module or layer does NOT need to be a single directory — it may span multiple related directories (list all of them in "paths"). Output strict JSON: {"modules":[{"name":"billing","kind":"module|layer|domain","paths":["src/billing","electron/billing"],"responsibility":"one concrete sentence on what this module or layer does for the system","domain":"optional"}]}. Every path in "paths" must be a real directory from the layout, copied exactly (no trailing slash). "modules" must be a non-empty array and every module needs a non-empty "responsibility". Do not restate the name.${
           l0Resume
             ? ` Existing modules already cover the rest of the project: ${existingL0.map((node) => node.name).join(", ")}. The layout below contains ONLY directories no existing module covers — author modules for those only, do not repeat existing modules.`
             : ""
@@ -1954,7 +2021,7 @@ export async function runArchitectureDesignAgent(
   }
 
   const l1Prompt = systemPrompt(
-    `You design the L1 entity layer for the provided L0 modules. Using the files, exports, imports, LSP symbols, and any read-only file snippets, identify the semantic L1 units (classes, services, components, hooks, repositories, routes, stores, types, tables) under each L0 module. Each entity is one logical unit (which may map to one or multiple files), NOT a raw 1:1 file mirror. For each, choose its kind (component/hook/entity/service/repository/route/store/type/module/function/table/schema/config), write one concrete sentence on what it does, list its real file(s), and set "module" to the owning L0 module's "name". Output strict JSON: {"entities":[{"name":"…","kind":"service","responsibility":"…","module":"…","files":["…"]}]}. Use only file paths present in the input. If the full file facts contradict an L0 module (it should split or merge, its responsibility is wrong, a directory belongs elsewhere, or a module is missing), you may revise L0 directly — no user approval is needed during scan. Add "l0Revisions":[{"replaces":["<existing L0 module name>"],"modules":[{"name":"…","kind":"module|layer|domain","paths":["<real directory>"],"responsibility":"…"}],"reason":"what L0 got wrong","evidence":"which files/facts show it"}]. A split replaces one module with several, a merge replaces several with one, an addition uses "replaces":[]. Only revise when the evidence in THIS batch is concrete; omit l0Revisions otherwise. Revisions change architecture description only, never code.`,
+    `You design the L1 entity layer for the provided L0 modules. Using the files and their facts (code: exports/imports/LSP symbols; documents: headings/links/sections) and any read-only file snippets, identify the semantic L1 units under each L0 module: classes, services, components, hooks, repositories, routes, stores, types, tables for code; documents, chapters, character/setting sheets, clause groups for writing projects. Each entity is one logical unit (which may map to one or multiple files), NOT a raw 1:1 file mirror. For each, choose its kind (component/hook/entity/service/repository/route/store/type/module/function/table/schema/config/document), write one concrete sentence on what it does, list its real file(s), and set "module" to the owning L0 module's "name". Output strict JSON: {"entities":[{"name":"…","kind":"service","responsibility":"…","module":"…","files":["…"]}]}. Use only file paths present in the input. If the full file facts contradict an L0 module (it should split or merge, its responsibility is wrong, a directory belongs elsewhere, or a module is missing), you may revise L0 directly — no user approval is needed during scan. Add "l0Revisions":[{"replaces":["<existing L0 module name>"],"modules":[{"name":"…","kind":"module|layer|domain","paths":["<real directory>"],"responsibility":"…"}],"reason":"what L0 got wrong","evidence":"which files/facts show it"}]. A split replaces one module with several, a merge replaces several with one, an addition uses "replaces":[]. Only revise when the evidence in THIS batch is concrete; omit l0Revisions otherwise. Revisions change architecture description only, never code.`,
   );
   interface L0RevisionProposal {
     replaces: string[];
@@ -2211,7 +2278,7 @@ export async function runArchitectureDesignAgent(
         return null;
       }
       const facetPrompt = systemPrompt(
-        `You design facets: the key exported members (methods/fields/properties) for each L1 entity listed. For each member present in the entity's LSP/AST members, write one concrete sentence on what it does and set "parent" to the exact L1 entity "name". Output strict JSON: {"facets":[{"parent":"…","name":"…","kind":"method|field|property","file":"…","responsibility":"…"}]}. Only use members present in the input.`,
+        `You design facets: the key members (methods/fields/properties for code, sections for documents) for each L1 entity listed. For each member present in the entity's LSP/AST members or document sections, write one concrete sentence on what it does and set "parent" to the exact L1 entity "name". Output strict JSON: {"facets":[{"parent":"…","name":"…","kind":"method|field|property|section","file":"…","responsibility":"…"}]}. Only use members present in the input.`,
       );
       const raw = await runRound(
         `facets/${batch.map((item) => item.name).join(",")}`,

@@ -1489,4 +1489,92 @@ describe("L1 revises L0 automatically; normal scan runs to completion", () => {
     expect(result.budgetExhausted).toBe(false);
     expect(result.failedRounds).toEqual([]);
   });
+
+  it("empty scan stops with zero model calls", async () => {
+    let calls = 0;
+    const complete = async () => {
+      calls += 1;
+      return {};
+    };
+    const scan = scanFixture();
+    scan.files = [];
+    scan.discoveredExtensions = { ".png": 2 };
+    const result = await runArchitectureDesignAgent({ ...baseInput(complete), scan });
+    expect(calls).toBe(0);
+    expect(result.modelCalls).toBe(0);
+    expect(result.applied).toBe(false);
+    expect(result.warnings.join("\n")).toMatch(/没有可扫描文件.*\.png×2/);
+  });
+
+  it("designs a document project and corrects near-miss paths", async () => {
+    const scan = scanFixture();
+    scan.files = [
+      {
+        path: "大纲.md",
+        absolute: "/tmp/p/大纲.md",
+        language: "markdown",
+        lines: 10,
+        symbolLocations: {},
+        bytes: 100,
+        imports: ["./第一卷细纲.md"],
+        exports: ["十卷规划"],
+        members: [{ name: "十卷规划", kind: "section" as const, line: 3 }],
+        kind: "document" as const,
+        title: "大纲",
+        responsibility: "",
+      },
+      {
+        path: "正文/第1章.md",
+        absolute: "/tmp/p/正文/第1章.md",
+        language: "markdown",
+        lines: 20,
+        symbolLocations: {},
+        bytes: 200,
+        imports: [],
+        exports: ["醒来"],
+        members: [{ name: "醒来", kind: "section" as const, line: 3 }],
+        kind: "document" as const,
+        title: "第1章",
+        responsibility: "",
+      },
+    ];
+    const result = await runArchitectureDesignAgent({
+      ...baseInput(
+        completeStub({
+          // Model answers with a file path for the root module and a bare
+          // filename for the entity: both unambiguous, both corrected.
+          modules: [
+            {
+              name: "全书",
+              kind: "domain",
+              paths: ["大纲.md", "正文/第1章.md"],
+              responsibility: "小说整体结构。",
+            },
+          ],
+          entities: [
+            {
+              name: "大纲",
+              kind: "document",
+              responsibility: "十卷规划。",
+              module: "全书",
+              files: ["大纲.md"],
+            },
+          ],
+          facets: [
+            {
+              parent: "大纲",
+              name: "十卷规划",
+              kind: "section",
+              file: "大纲.md",
+              responsibility: "卷目安排。",
+            },
+          ],
+        }),
+      ),
+      scan,
+    });
+    expect(result.applied).toBe(true);
+    expect(result.designed.find((n) => n.level === "L1")?.kind).toBe("document");
+    expect(result.designed.find((n) => n.level === "facet")?.kind).toBe("section");
+  });
 });

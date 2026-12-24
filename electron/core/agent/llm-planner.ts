@@ -39,8 +39,9 @@ const L1_KINDS: ReadonlySet<string> = new Set<L1Kind>([
   "table",
   "schema",
   "config",
+  "document",
 ]);
-const FACET_KINDS: ReadonlySet<string> = new Set(["method", "field", "property"]);
+const FACET_KINDS: ReadonlySet<string> = new Set(["method", "field", "property", "section"]);
 const NODE_LEVELS: ReadonlySet<string> = new Set(["L0", "L1", "facet"]);
 const NODE_STATUSES: ReadonlySet<string> = new Set(["active", "planned", "deprecated"]);
 const EDGE_KINDS = new Set([

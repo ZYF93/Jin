@@ -54,8 +54,9 @@ const L1_KINDS = new Set<string>([
   "table",
   "schema",
   "config",
+  "document",
 ]);
-const FACET_KINDS = new Set<string>(["method", "field", "property"]);
+const FACET_KINDS = new Set<string>(["method", "field", "property", "section"]);
 const STATUSES = new Set<string>(["active", "planned", "deprecated"]);
 
 function nodeKindForLevel(level: string, kind: string): NodeKind | null {

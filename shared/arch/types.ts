@@ -33,8 +33,9 @@ export type L1Kind =
   | "function"
   | "table"
   | "schema"
-  | "config";
-export type FacetKind = "method" | "field" | "property";
+  | "config"
+  | "document";
+export type FacetKind = "method" | "field" | "property" | "section";
 
 export type NodeKind = L0Kind | L1Kind | FacetKind;
 

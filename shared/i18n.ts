@@ -102,9 +102,11 @@ const en = {
   "kind.table": "table",
   "kind.schema": "schema",
   "kind.config": "config",
+  "kind.document": "document",
   "kind.method": "method",
   "kind.field": "field",
   "kind.property": "property",
+  "kind.section": "section",
 
   "role.user": "you",
   "role.assistant": "Jin Agent",
@@ -1855,9 +1857,11 @@ const zh: Record<MessageKey, string> = {
   "kind.table": "表",
   "kind.schema": "Schema",
   "kind.config": "配置",
+  "kind.document": "文档",
   "kind.method": "方法",
   "kind.field": "字段",
   "kind.property": "属性",
+  "kind.section": "小节",
 
   "role.user": "你",
   "role.assistant": "Jin Agent",

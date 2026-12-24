@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import type { JinConfig } from "../project/config";
-import { scanProject } from "./scanner";
+import { listSourceFiles, scanProject } from "./scanner";
 
 const roots: string[] = [];
 
@@ -197,5 +197,54 @@ describe("scanProject", () => {
     const scan = scanProject(root, custom);
     expect(scan.files.some((file) => file.path === "src/ignored.ts")).toBe(false);
     expect(scan.warnings.some((warning) => warning.includes("missing"))).toBe(true);
+  });
+
+  it("scans a document-only novel project in the same structure", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-novel-"));
+    roots.push(root);
+    const files: Record<string, string> = {
+      "大纲.md": "# 回到大唐养豆宝\n\n## 十卷规划\n见[第一卷](第一卷细纲.md)。\n",
+      "第一卷细纲.md": "# 第一卷\n\n## 第1-10章\n治蝗。\n\n```\n# 不是标题\n```\n",
+      "正文/第1章.md": "# 第1章 胡饼\n\n## 醒来\n正文。\n",
+      "notes.txt": "第一章 开头\n内容\n第二章 继续\n",
+      "cover.png": "not really a png",
+    };
+    for (const [path, content] of Object.entries(files)) {
+      const absolute = join(root, path);
+      mkdirSync(join(absolute, ".."), { recursive: true });
+      writeFileSync(absolute, content, "utf8");
+    }
+    const cfg = config();
+    cfg.scan = { roots: ["."], ignore: [] };
+    const scan = scanProject(root, cfg);
+    expect(scan.stats.files).toBe(4);
+    expect(scan.stats.languages).toEqual({ markdown: 3, text: 1 });
+    const outline = scan.files.find((file) => file.path === "大纲.md");
+    expect(outline?.kind).toBe("document");
+    expect(outline?.title).toBe("回到大唐养豆宝");
+    expect(outline?.exports).toContain("十卷规划");
+    const volume = scan.files.find((file) => file.path === "第一卷细纲.md");
+    expect(volume?.members.map((member) => member.name)).toEqual(["第一卷", "第1-10章"]);
+    expect(volume?.members[0]?.kind).toBe("section");
+    const nodes = new Map(scan.nodes.map((node) => [node.id, node]));
+    const edges = scan.edges.map(
+      (edge) => `${nodes.get(edge.from)?.file}:${edge.kind}:${nodes.get(edge.to)?.file}`,
+    );
+    expect(edges).toContain("大纲.md:depends_on:第一卷细纲.md");
+    expect(scan.discoveredExtensions).toEqual({ ".png": 1 });
+    // LSP discovery stays code-only.
+    expect(listSourceFiles(root, cfg).files).toEqual([]);
+  });
+
+  it("reports discovered types when nothing is scannable", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-empty-"));
+    roots.push(root);
+    writeFileSync(join(root, "a.png"), "x", "utf8");
+    writeFileSync(join(root, "b.jpg"), "x", "utf8");
+    const cfg = config();
+    cfg.scan = { roots: ["."], ignore: [] };
+    const scan = scanProject(root, cfg);
+    expect(scan.files).toEqual([]);
+    expect(scan.warnings.join("\n")).toMatch(/没有可扫描文件.*\.png×1/);
   });
 });

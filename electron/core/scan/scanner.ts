@@ -19,6 +19,14 @@ const SOURCE_EXTENSIONS = new Set([
   ".go",
 ]);
 
+/**
+ * Document files are first-class project structure, not a separate mode:
+ * proposals, standards and novels are organized by headings/links the same
+ * way code is organized by exports/imports. Extractors stay isolated per
+ * file type; the architecture pipeline above them is one.
+ */
+const DOCUMENT_EXTENSIONS = new Set([".md", ".markdown", ".txt"]);
+
 const DEFAULT_IGNORES = new Set([
   ".git",
   "node_modules",
@@ -40,7 +48,7 @@ const MAX_BYTES = 512 * 1024;
 
 export interface ScanMember {
   name: string;
-  kind: "method" | "field" | "property";
+  kind: "method" | "field" | "property" | "section";
   line?: number;
   character?: number;
 }
@@ -94,6 +102,8 @@ export interface ScanResult {
   stats: ScanStats;
   scannedAt: string;
   manifest: ScanManifest;
+  /** Extension counts of files seen but not scannable (empty-scan diagnosis). */
+  discoveredExtensions?: Record<string, number>;
 }
 
 export interface ScanOptions {
@@ -113,10 +123,14 @@ export interface ScanOptions {
   >;
 }
 
-const SCANNER_PARSER_VERSION = 3;
+const SCANNER_PARSER_VERSION = 4;
 
 function isSourceFile(path: string): boolean {
   return SOURCE_EXTENSIONS.has(extname(path).toLowerCase());
+}
+
+export function isDocumentFile(path: string): boolean {
+  return DOCUMENT_EXTENSIONS.has(extname(path).toLowerCase());
 }
 
 function toPosix(path: string): string {
@@ -141,9 +155,17 @@ function collectFiles(
   root: string,
   config: JinConfig,
   options: ScanOptions,
-): { files: string[]; warnings: string[] } {
+  includeDocuments = true,
+): { files: string[]; warnings: string[]; discoveredExtensions: Record<string, number> } {
   const files: string[] = [];
   const warnings: string[] = [];
+  const discoveredExtensions: Record<string, number> = {};
+  const scannable = (path: string): boolean =>
+    isSourceFile(path) || (includeDocuments && isDocumentFile(path));
+  const noteDiscovered = (path: string): void => {
+    const ext = extname(path).toLowerCase() || "(no extension)";
+    discoveredExtensions[ext] = (discoveredExtensions[ext] ?? 0) + 1;
+  };
   const seen = new Set<string>();
   const maxFiles = options.maxFiles ?? MAX_FILES;
 
@@ -175,11 +197,11 @@ function collectFiles(
         const child = join(absolute, entry.name);
         if (entry.isDirectory()) {
           walk(child);
-        } else if (
-          entry.isFile() &&
-          isSourceFile(child) &&
-          !ignored(root, child, entry.name, config)
-        ) {
+        } else if (entry.isFile() && !ignored(root, child, entry.name, config)) {
+          if (!scannable(child)) {
+            noteDiscovered(child);
+            continue;
+          }
           if (seen.has(child)) continue;
           seen.add(child);
           files.push(child);
@@ -187,11 +209,11 @@ function collectFiles(
       }
       return;
     }
-    if (
-      stats.isFile() &&
-      isSourceFile(absolute) &&
-      !ignored(root, absolute, basename(absolute), config)
-    ) {
+    if (stats.isFile() && !ignored(root, absolute, basename(absolute), config)) {
+      if (!scannable(absolute)) {
+        noteDiscovered(absolute);
+        return;
+      }
       if (!seen.has(absolute)) {
         seen.add(absolute);
         files.push(absolute);
@@ -207,7 +229,7 @@ function collectFiles(
     }
     walk(absolute);
   }
-  return { files, warnings };
+  return { files, warnings, discoveredExtensions };
 }
 
 function stripComments(text: string): string {
@@ -350,6 +372,7 @@ function topLevelMembers(text: string): ScanMember[] {
 
 function classifyKind(path: string, exports: readonly string[], source: string): L1Kind {
   const lower = path.toLowerCase();
+  if (isDocumentFile(lower)) return "document";
   const code = stripComments(source);
   if (lower.endsWith(".vue") || lower.endsWith(".tsx") || lower.endsWith(".jsx")) {
     return "component";
@@ -535,6 +558,89 @@ function parseGo(text: string): {
   };
 }
 
+/**
+ * Document extractor: headings are the structure (exports = top headings,
+ * members = sections with lines), relative links/references are the edges.
+ * Plain text falls back to chapter/numbered heading lines.
+ */
+function parseDocument(
+  path: string,
+  text: string,
+): {
+  imports: string[];
+  exports: string[];
+  members: ScanMember[];
+  language: string;
+  title?: string;
+} {
+  const markdown = extname(path).toLowerCase() !== ".txt";
+  const lines = text.split("\n");
+  const members: ScanMember[] = [];
+  const exports: string[] = [];
+  let title: string | undefined;
+  let inFence = false;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? "";
+    if (markdown && /^\s*(```|~~~)/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    let heading: string | null = null;
+    let level = 0;
+    const atx = markdown ? /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line) : null;
+    if (atx) {
+      level = (atx[1] ?? "").length;
+      heading = (atx[2] ?? "").replace(/[*_`]/g, "").trim();
+    } else if (
+      markdown &&
+      line.trim() &&
+      index + 1 < lines.length &&
+      /^(=+|-+)\s*$/.test(lines[index + 1] ?? "")
+    ) {
+      level = (lines[index + 1] ?? "").startsWith("=") ? 1 : 2;
+      heading = line.trim();
+    } else if (
+      !markdown &&
+      /^\s*(第[0-9一二三四五六七八九十百千]+[章卷节回部]|chapter\s+\d+|\d+(\.\d+)*[、.\s])\s*\S/i.test(
+        line,
+      )
+    ) {
+      level = 2;
+      heading = line.trim().slice(0, 80);
+    }
+    if (!heading) continue;
+    if (level === 1 && !title) title = heading;
+    if (level <= 2 && exports.length < 24 && !exports.includes(heading)) exports.push(heading);
+    if (members.length < 60) members.push({ name: heading, kind: "section", line: index + 1 });
+  }
+  if (!title && !markdown) {
+    title = lines
+      .find((line) => line.trim())
+      ?.trim()
+      .slice(0, 80);
+  }
+  const imports = markdown
+    ? unique(
+        [...text.matchAll(/!?\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g)]
+          .map((match) => match[1] ?? "")
+          .filter(
+            (value) =>
+              value &&
+              !/^[a-z][a-z0-9+.-]*:/i.test(value) &&
+              !value.startsWith("#") &&
+              !value.startsWith("//"),
+          )
+          .map((value) => {
+            const clean = value.split("#")[0] ?? value;
+            return clean.startsWith(".") || clean.startsWith("/") ? clean : `./${clean}`;
+          })
+          .filter((value) => value.length > 2),
+      )
+    : [];
+  return { imports, exports, members, language: markdown ? "markdown" : "text", title };
+}
+
 function parseFile(
   path: string,
   text: string,
@@ -543,8 +649,10 @@ function parseFile(
   exports: string[];
   members: ScanMember[];
   language: string;
+  title?: string;
 } {
   const extension = extname(path).toLowerCase();
+  if (isDocumentFile(path)) return parseDocument(path, text);
   if (extension === ".vue") {
     return { ...parseVue(path, text), language: "vue" };
   }
@@ -593,7 +701,10 @@ function resolveImport(
   }
   if (!extension) {
     for (const ext of SOURCE_EXTENSIONS) candidates.push(`${base}${ext}`);
+    for (const ext of DOCUMENT_EXTENSIONS) candidates.push(`${base}${ext}`);
     for (const ext of SOURCE_EXTENSIONS) candidates.push(`${base}/index${ext}`);
+    for (const ext of DOCUMENT_EXTENSIONS) candidates.push(`${base}/index${ext}`);
+    candidates.push(`${base}/README.md`);
   }
   for (const candidate of candidates) {
     const normalized = candidate.replace(/^\.\//, "");
@@ -676,6 +787,7 @@ export function scanProject(
       exports: string[];
       members: ScanMember[];
       language: string;
+      title?: string;
     };
     let lines: number;
     let exports: string[];
@@ -706,9 +818,11 @@ export function scanProject(
       lines = text.split("\n").length;
       exports = unique(structural.exports);
       kind = classifyKind(path, exports, text);
-      title = basename(path).startsWith("index.")
-        ? basename(dirname(path)) || basename(path)
-        : basename(path).replace(/\.[^.]+$/, "");
+      title =
+        structural.title ||
+        (basename(path).startsWith("index.")
+          ? basename(dirname(path)) || basename(path)
+          : basename(path).replace(/\.[^.]+$/, ""));
       // Descriptions come only from the LLM semantic pass; the structural
       // scanner records facts (kind, exports, members) and leaves the
       // responsibility empty until the model describes the unit.
@@ -933,6 +1047,16 @@ export function scanProject(
     }
   }
 
+  if (files.length === 0) {
+    const found = Object.entries(collected.discoveredExtensions)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 8)
+      .map(([ext, count]) => `${ext}×${count}`)
+      .join(", ");
+    warnings.push(
+      `没有可扫描文件：项目里没有代码或文档（.md/.txt）文件${found ? `，发现的文件类型：${found}` : ""}。未调用模型。/ No scannable code or document files found${found ? ` (found: ${found})` : ""}; no model call was made.`,
+    );
+  }
   const languageCounts: Record<string, number> = {};
   for (const file of files) {
     languageCounts[file.language] = (languageCounts[file.language] ?? 0) + 1;
@@ -953,6 +1077,7 @@ export function scanProject(
     },
     scannedAt: new Date().toISOString(),
     manifest,
+    discoveredExtensions: collected.discoveredExtensions,
   };
 }
 
@@ -967,7 +1092,7 @@ export function listSourceFiles(
   config: JinConfig,
   options: ScanOptions = {},
 ): { files: string[]; warnings: string[] } {
-  const collected = collectFiles(root, config, options);
+  const collected = collectFiles(root, config, options, false);
   return {
     files: collected.files.map((file) => relativePath(root, file)),
     warnings: collected.warnings,

@@ -689,9 +689,11 @@ const KIND_KEYS: Record<string, MessageKey> = {
   table: "kind.table",
   schema: "kind.schema",
   config: "kind.config",
+  document: "kind.document",
   method: "kind.method",
   field: "kind.field",
   property: "kind.property",
+  section: "kind.section",
 };
 
 export function kindLabel(kind: string): string {

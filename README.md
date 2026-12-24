@@ -76,7 +76,7 @@ A full walkthrough of the differences is in [docs/overview.md](docs/overview.md)
 
 ## What Jin does
 
-- Scans a project into an architecture map with **L0 modules** and **L1 files or components**. LSP servers add symbol facts and source navigation where available.
+- Scans a project into an architecture map with **L0 modules** and **L1 files or components**. Document-first projects (proposals, standards, novels) use the same map: Markdown/text headings and links are structure, sections are facets. LSP servers add symbol facts and source navigation where available.
 - Creates an intent for a request, including the responsibilities of the affected architecture nodes, and shows the proposed architecture change for review. Approval is required before implementation starts.
 - Approval binds task acceptance criteria and writable file paths. Up to three tasks with disjoint file scopes run in isolated workspaces; integration detects concurrent edits to the same file instead of overwriting them.
 - Before changes reach the project, Jin checks the approved file scope and independently reviews each acceptance criterion. Invalid patches or failed reviews leave project source files unchanged.

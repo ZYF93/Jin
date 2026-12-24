@@ -48,6 +48,7 @@ const NODE_KINDS: ReadonlySet<string> = new Set<NodeKind>([
   "method",
   "field",
   "property",
+  "section",
 ]);
 const EDGE_KINDS: ReadonlySet<string> = new Set<EdgeKind>([
   "contains",

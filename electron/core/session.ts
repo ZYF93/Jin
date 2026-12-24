@@ -2208,7 +2208,7 @@ export class ProjectSession {
       string,
       Array<{
         name: string;
-        kind: "method" | "field" | "property";
+        kind: "method" | "field" | "property" | "section";
         line?: number;
         character?: number;
       }>
