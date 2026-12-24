@@ -14,6 +14,10 @@ import type { ProviderConfig } from "./agent/provider";
 
 process.env.JIN_QUIET = "1";
 
+// Restart flows construct 2-4 ProjectSessions (SQLite index + WAL + chat
+// load each); under full-suite parallel load the 5s default flakes.
+const MULTI_SESSION_TEST_TIMEOUT_MS = 30_000;
+
 const plannerMock = vi.hoisted(() => ({ plan: vi.fn() }));
 vi.mock("./agent/llm-planner", () => ({ planWithProvider: plannerMock.plan }));
 
@@ -443,42 +447,46 @@ describe("compaction + proposal persistence (mid-change 15/16)", () => {
     inner.addMessage("assistant", "text", "recent answer");
   }
 
-  it("persists the summary with the chat and deletes compacted turns by id", async () => {
-    plannerMock.plan.mockReset();
-    plannerMock.plan.mockResolvedValue({
-      kind: "chat",
-      title: "ok",
-      goal: "",
-      tasks: [],
-      nodeIntents: [],
-      ops: [],
-      reuseQuery: "",
-      assistantMessage: "ok",
-    });
-    const session = readySession();
-    seedLongHistory(session);
+  it(
+    "persists the summary with the chat and deletes compacted turns by id",
+    async () => {
+      plannerMock.plan.mockReset();
+      plannerMock.plan.mockResolvedValue({
+        kind: "chat",
+        title: "ok",
+        goal: "",
+        tasks: [],
+        nodeIntents: [],
+        ops: [],
+        reuseQuery: "",
+        assistantMessage: "ok",
+      });
+      const session = readySession();
+      seedLongHistory(session);
 
-    await session.sendMessage("next request please");
+      await session.sendMessage("next request please");
 
-    const inner = internals(session);
-    // The recent identical "继续" survives: deletion is by id, not content.
-    expect(inner.messages.filter((message) => message.content === "继续")).toHaveLength(1);
-    expect(inner.conversationSummary).toContain("earliest-decision");
-    expect(inner.compactionCount).toBe(1);
+      const inner = internals(session);
+      // The recent identical "继续" survives: deletion is by id, not content.
+      expect(inner.messages.filter((message) => message.content === "继续")).toHaveLength(1);
+      expect(inner.conversationSummary).toContain("earliest-decision");
+      expect(inner.compactionCount).toBe(1);
 
-    // Restart: history AND summary both come back from chat.json.
-    const raw = JSON.parse(readFileSync(join(tmpDir, ".jin", "cache", "chat.json"), "utf8")) as {
-      version: number;
-      conversationSummary: string;
-    };
-    expect(raw.version).toBe(2);
-    expect(raw.conversationSummary).toContain("earliest-decision");
-    const restarted = readySession();
-    const loaded = internals(restarted).loadChat();
-    expect(loaded.conversationSummary).toContain("earliest-decision");
-    expect(loaded.compactionCount).toBe(1);
-    expect(loaded.messages.some((message) => message.content === "继续")).toBe(true);
-  });
+      // Restart: history AND summary both come back from chat.json.
+      const raw = JSON.parse(readFileSync(join(tmpDir, ".jin", "cache", "chat.json"), "utf8")) as {
+        version: number;
+        conversationSummary: string;
+      };
+      expect(raw.version).toBe(2);
+      expect(raw.conversationSummary).toContain("earliest-decision");
+      const restarted = readySession();
+      const loaded = internals(restarted).loadChat();
+      expect(loaded.conversationSummary).toContain("earliest-decision");
+      expect(loaded.compactionCount).toBe(1);
+      expect(loaded.messages.some((message) => message.content === "继续")).toBe(true);
+    },
+    MULTI_SESSION_TEST_TIMEOUT_MS,
+  );
 
   it("second compaction merges the previous summary instead of overwriting it", async () => {
     plannerMock.plan.mockReset();
@@ -720,34 +728,38 @@ describe("compaction + proposal persistence (mid-change 15/16)", () => {
     return { session, proposalId: state.proposal?.id as string };
   }
 
-  it("persists the pending proposal and restores it after restart, validating baseHash", async () => {
-    const { proposalId } = await sessionWithProposal();
-    const proposalFile = join(tmpDir, ".jin", "cache", "proposal.json");
-    expect(existsSync(proposalFile)).toBe(true);
+  it(
+    "persists the pending proposal and restores it after restart, validating baseHash",
+    async () => {
+      const { proposalId } = await sessionWithProposal();
+      const proposalFile = join(tmpDir, ".jin", "cache", "proposal.json");
+      expect(existsSync(proposalFile)).toBe(true);
 
-    const restarted = readySession({ contextWindow: 128_000 });
-    const restored = internals(restarted).loadPersistedProposal();
-    expect(restored?.id).toBe(proposalId);
-    expect(restored?.status).toBe("in_review");
-    expect(restarted.getState().proposal?.id).toBe(proposalId);
+      const restarted = readySession({ contextWindow: 128_000 });
+      const restored = internals(restarted).loadPersistedProposal();
+      expect(restored?.id).toBe(proposalId);
+      expect(restored?.status).toBe("in_review");
+      expect(restarted.getState().proposal?.id).toBe(proposalId);
 
-    // Architecture moved while away: restore as stale, never silently approvable.
-    const envelope = JSON.parse(readFileSync(proposalFile, "utf8")) as {
-      proposal: { baseHash: string };
-    };
-    envelope.proposal.baseHash = "moved-architecture";
-    writeFileSync(proposalFile, JSON.stringify(envelope), "utf8");
-    const staleSession = readySession({ contextWindow: 128_000 });
-    const stale = internals(staleSession).loadPersistedProposal();
-    expect(stale?.status).toBe("stale");
-    expect(staleSession.getState().proposal?.staleReason).toBe("architecture");
+      // Architecture moved while away: restore as stale, never silently approvable.
+      const envelope = JSON.parse(readFileSync(proposalFile, "utf8")) as {
+        proposal: { baseHash: string };
+      };
+      envelope.proposal.baseHash = "moved-architecture";
+      writeFileSync(proposalFile, JSON.stringify(envelope), "utf8");
+      const staleSession = readySession({ contextWindow: 128_000 });
+      const stale = internals(staleSession).loadPersistedProposal();
+      expect(stale?.status).toBe("stale");
+      expect(staleSession.getState().proposal?.staleReason).toBe("architecture");
 
-    // Already decided in the WAL: the lingering cache file is discarded.
-    const decidedSession = readySession({ contextWindow: 128_000 });
-    internals(decidedSession).snapshot.versions[proposalId] = { status: "rejected" };
-    expect(internals(decidedSession).loadPersistedProposal()).toBeNull();
-    expect(existsSync(proposalFile)).toBe(false);
-  });
+      // Already decided in the WAL: the lingering cache file is discarded.
+      const decidedSession = readySession({ contextWindow: 128_000 });
+      internals(decidedSession).snapshot.versions[proposalId] = { status: "rejected" };
+      expect(internals(decidedSession).loadPersistedProposal()).toBeNull();
+      expect(existsSync(proposalFile)).toBe(false);
+    },
+    MULTI_SESSION_TEST_TIMEOUT_MS,
+  );
 
   it("detects code drift at approval, marks stale, and guards scan/send overwrites", async () => {
     const { session, proposalId } = await sessionWithProposal();

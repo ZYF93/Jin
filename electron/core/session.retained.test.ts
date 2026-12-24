@@ -12,6 +12,14 @@ import { sealRecord } from "./wal/record";
 
 process.env.JIN_QUIET = "1";
 
+// Each ProjectSession construction opens the SQLite index, loads the WAL
+// and chat, and scans skills/MCP. Under full-suite parallel load (87
+// workers) one construction can take seconds, so tier the per-test
+// timeout by construction count instead of raising the global default:
+// one session vs. reopen / project-switch flows (2-3 sessions).
+const SESSION_TEST_TIMEOUT_MS = 15_000;
+const MULTI_SESSION_TEST_TIMEOUT_MS = 30_000;
+
 const ACTOR: Actor = { id: "user:test", kind: "user", name: "tester" };
 let roots: string[] = [];
 let hlcCounter = 0;
@@ -162,177 +170,205 @@ afterEach(() => {
 });
 
 describe("retained staging persistence (session level)", () => {
-  it("restores retained edits + evidence on reopen, with a re-accept entry point", () => {
-    const root = makeRoot();
-    const versionId = seedPendingVersion(root);
-    seedRetained(root, versionId);
+  it(
+    "restores retained edits + evidence on reopen, with a re-accept entry point",
+    () => {
+      const root = makeRoot();
+      const versionId = seedPendingVersion(root);
+      seedRetained(root, versionId);
 
-    const session = makeSession(root);
-    try {
-      const restored = internals(session).retainedImplementations.get(versionId);
-      expect(restored?.edits).toHaveLength(1);
-      expect(restored?.reacceptOnly).toBe(true);
-      const notice = session
-        .getState()
-        .messages.find((message) => message.proposalId === versionId && message.action);
-      expect(notice?.action).toBe("reaccept-implementation");
-      // The user's working tree is never touched by a restore.
-      expect(readFileSync(join(root, "src", "a.ts"), "utf8")).toBe("export const a = 1;\n");
-    } finally {
-      session.close();
-    }
-  });
+      const session = makeSession(root);
+      try {
+        const restored = internals(session).retainedImplementations.get(versionId);
+        expect(restored?.edits).toHaveLength(1);
+        expect(restored?.reacceptOnly).toBe(true);
+        const notice = session
+          .getState()
+          .messages.find((message) => message.proposalId === versionId && message.action);
+        expect(notice?.action).toBe("reaccept-implementation");
+        // The user's working tree is never touched by a restore.
+        expect(readFileSync(join(root, "src", "a.ts"), "utf8")).toBe("export const a = 1;\n");
+      } finally {
+        session.close();
+      }
+    },
+    SESSION_TEST_TIMEOUT_MS,
+  );
 
-  it("cancelVersion clears the persisted staging; reopen does not resurrect it", async () => {
-    const root = makeRoot();
-    const versionId = seedPendingVersion(root);
-    seedRetained(root, versionId);
+  it(
+    "cancelVersion clears the persisted staging; reopen does not resurrect it",
+    async () => {
+      const root = makeRoot();
+      const versionId = seedPendingVersion(root);
+      seedRetained(root, versionId);
 
-    const session = makeSession(root);
-    try {
-      await session.cancelVersion(versionId);
-      expect(internals(session).retainedImplementations.has(versionId)).toBe(false);
-      expect(existsSync(retainedPath(join(root, ".jin", "cache")))).toBe(false);
-      expect(readFileSync(join(root, "src", "a.ts"), "utf8")).toBe("export const a = 1;\n");
-    } finally {
-      session.close();
-    }
+      const session = makeSession(root);
+      try {
+        await session.cancelVersion(versionId);
+        expect(internals(session).retainedImplementations.has(versionId)).toBe(false);
+        expect(existsSync(retainedPath(join(root, ".jin", "cache")))).toBe(false);
+        expect(readFileSync(join(root, "src", "a.ts"), "utf8")).toBe("export const a = 1;\n");
+      } finally {
+        session.close();
+      }
 
-    const reopened = makeSession(root);
-    try {
-      expect(internals(reopened).retainedImplementations.size).toBe(0);
-    } finally {
-      reopened.close();
-    }
-  });
+      const reopened = makeSession(root);
+      try {
+        expect(internals(reopened).retainedImplementations.size).toBe(0);
+      } finally {
+        reopened.close();
+      }
+    },
+    MULTI_SESSION_TEST_TIMEOUT_MS,
+  );
 
-  it("drops staging whose version was cancelled while Jin was closed, and says so", () => {
-    const root = makeRoot();
-    const versionId = seedPendingVersion(root);
-    // Cancel lands in the WAL (e.g. pulled) but the retained file still exists.
-    const emptyHash = hashSnapshot(emptySnapshot());
-    appendRecords(join(root, ".jin", "wal.jsonl"), [
-      sealRecord({
-        t: "decision",
-        id: ulid(),
-        versionId,
-        actor: ACTOR,
-        hlc: nextHlc(),
-        parents: [],
-        payload: {
+  it(
+    "drops staging whose version was cancelled while Jin was closed, and says so",
+    () => {
+      const root = makeRoot();
+      const versionId = seedPendingVersion(root);
+      // Cancel lands in the WAL (e.g. pulled) but the retained file still exists.
+      const emptyHash = hashSnapshot(emptySnapshot());
+      appendRecords(join(root, ".jin", "wal.jsonl"), [
+        sealRecord({
+          t: "decision",
           id: ulid(),
           versionId,
-          decision: "cancelled",
-          by: ACTOR,
-          note: "",
-          baseHash: emptyHash,
-          targetHash: emptyHash,
-          signature: "test",
-          createdAt: new Date().toISOString(),
-        },
-      }),
-    ]);
-    seedRetained(root, versionId);
+          actor: ACTOR,
+          hlc: nextHlc(),
+          parents: [],
+          payload: {
+            id: ulid(),
+            versionId,
+            decision: "cancelled",
+            by: ACTOR,
+            note: "",
+            baseHash: emptyHash,
+            targetHash: emptyHash,
+            signature: "test",
+            createdAt: new Date().toISOString(),
+          },
+        }),
+      ]);
+      seedRetained(root, versionId);
 
-    const session = makeSession(root);
-    try {
-      expect(internals(session).retainedImplementations.size).toBe(0);
-      expect(existsSync(retainedPath(join(root, ".jin", "cache")))).toBe(false);
-      const text = session
-        .getState()
-        .messages.map((m) => m.content)
-        .join("\n");
-      expect(text).toMatch(/retained staging.*discarded|discarded.*retained/i);
-    } finally {
-      session.close();
-    }
-  });
+      const session = makeSession(root);
+      try {
+        expect(internals(session).retainedImplementations.size).toBe(0);
+        expect(existsSync(retainedPath(join(root, ".jin", "cache")))).toBe(false);
+        const text = session
+          .getState()
+          .messages.map((m) => m.content)
+          .join("\n");
+        expect(text).toMatch(/retained staging.*discarded|discarded.*retained/i);
+      } finally {
+        session.close();
+      }
+    },
+    SESSION_TEST_TIMEOUT_MS,
+  );
 
-  it("expires staging older than the retention window on open", () => {
-    const root = makeRoot();
-    const versionId = seedPendingVersion(root);
-    seedRetained(root, versionId, new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString());
+  it(
+    "expires staging older than the retention window on open",
+    () => {
+      const root = makeRoot();
+      const versionId = seedPendingVersion(root);
+      seedRetained(root, versionId, new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString());
 
-    const session = makeSession(root);
-    try {
-      expect(internals(session).retainedImplementations.size).toBe(0);
-      expect(existsSync(retainedPath(join(root, ".jin", "cache")))).toBe(false);
-      const text = session
-        .getState()
-        .messages.map((m) => m.content)
-        .join("\n");
-      expect(text).toMatch(/expired/i);
-    } finally {
-      session.close();
-    }
-  });
+      const session = makeSession(root);
+      try {
+        expect(internals(session).retainedImplementations.size).toBe(0);
+        expect(existsSync(retainedPath(join(root, ".jin", "cache")))).toBe(false);
+        const text = session
+          .getState()
+          .messages.map((m) => m.content)
+          .join("\n");
+        expect(text).toMatch(/expired/i);
+      } finally {
+        session.close();
+      }
+    },
+    SESSION_TEST_TIMEOUT_MS,
+  );
 
-  it("success cleanup (dropRetained) removes the persisted file only", () => {
-    const root = makeRoot();
-    const versionId = seedPendingVersion(root);
-    seedRetained(root, versionId);
-    writeFileSync(join(root, "src", "user-edit.ts"), "export const mine = true;\n", "utf8");
+  it(
+    "success cleanup (dropRetained) removes the persisted file only",
+    () => {
+      const root = makeRoot();
+      const versionId = seedPendingVersion(root);
+      seedRetained(root, versionId);
+      writeFileSync(join(root, "src", "user-edit.ts"), "export const mine = true;\n", "utf8");
 
-    const session = makeSession(root);
-    try {
-      internals(session).dropRetained(versionId);
-      expect(existsSync(retainedPath(join(root, ".jin", "cache")))).toBe(false);
-      expect(readFileSync(join(root, "src", "user-edit.ts"), "utf8")).toContain("mine");
-      expect(readFileSync(join(root, "src", "a.ts"), "utf8")).toBe("export const a = 1;\n");
-    } finally {
-      session.close();
-    }
-  });
+      const session = makeSession(root);
+      try {
+        internals(session).dropRetained(versionId);
+        expect(existsSync(retainedPath(join(root, ".jin", "cache")))).toBe(false);
+        expect(readFileSync(join(root, "src", "user-edit.ts"), "utf8")).toContain("mine");
+        expect(readFileSync(join(root, "src", "a.ts"), "utf8")).toBe("export const a = 1;\n");
+      } finally {
+        session.close();
+      }
+    },
+    SESSION_TEST_TIMEOUT_MS,
+  );
 
-  it("corrupt retained.json: backup + warning + refuses to overwrite it", () => {
-    const root = makeRoot();
-    seedPendingVersion(root);
-    const path = retainedPath(join(root, ".jin", "cache"));
-    writeFileSync(path, "{corrupt evidence", "utf8");
+  it(
+    "corrupt retained.json: backup + warning + refuses to overwrite it",
+    () => {
+      const root = makeRoot();
+      seedPendingVersion(root);
+      const path = retainedPath(join(root, ".jin", "cache"));
+      writeFileSync(path, "{corrupt evidence", "utf8");
 
-    const session = makeSession(root);
-    try {
-      expect(internals(session).retainedImplementations.size).toBe(0);
-      const text = session
-        .getState()
-        .messages.map((m) => m.content)
-        .join("\n");
-      expect(text).toContain("retained.json.corrupt-");
-      const backups = readdirSync(join(root, ".jin", "cache")).filter((name) =>
-        name.includes(".corrupt-"),
-      );
-      expect(backups).toHaveLength(1);
-      // A later persist must not clobber the corrupt original.
-      const result = internals(session).persistRetained();
-      expect(result.ok).toBe(false);
-      expect(readFileSync(path, "utf8")).toBe("{corrupt evidence");
-    } finally {
-      session.close();
-    }
-  });
+      const session = makeSession(root);
+      try {
+        expect(internals(session).retainedImplementations.size).toBe(0);
+        const text = session
+          .getState()
+          .messages.map((m) => m.content)
+          .join("\n");
+        expect(text).toContain("retained.json.corrupt-");
+        const backups = readdirSync(join(root, ".jin", "cache")).filter((name) =>
+          name.includes(".corrupt-"),
+        );
+        expect(backups).toHaveLength(1);
+        // A later persist must not clobber the corrupt original.
+        const result = internals(session).persistRetained();
+        expect(result.ok).toBe(false);
+        expect(readFileSync(path, "utf8")).toBe("{corrupt evidence");
+      } finally {
+        session.close();
+      }
+    },
+    SESSION_TEST_TIMEOUT_MS,
+  );
 
-  it("projects are isolated: switching away and back restores each project's staging", () => {
-    const rootA = makeRoot();
-    const versionA = seedPendingVersion(rootA);
-    seedRetained(rootA, versionA);
-    const rootB = makeRoot();
-    const versionB = seedPendingVersion(rootB);
-    seedRetained(rootB, versionB);
+  it(
+    "projects are isolated: switching away and back restores each project's staging",
+    () => {
+      const rootA = makeRoot();
+      const versionA = seedPendingVersion(rootA);
+      seedRetained(rootA, versionA);
+      const rootB = makeRoot();
+      const versionB = seedPendingVersion(rootB);
+      seedRetained(rootB, versionB);
 
-    const sessionA = makeSession(rootA);
-    expect([...internals(sessionA).retainedImplementations.keys()]).toEqual([versionA]);
-    sessionA.close();
+      const sessionA = makeSession(rootA);
+      expect([...internals(sessionA).retainedImplementations.keys()]).toEqual([versionA]);
+      sessionA.close();
 
-    const sessionB = makeSession(rootB);
-    expect([...internals(sessionB).retainedImplementations.keys()]).toEqual([versionB]);
-    sessionB.close();
+      const sessionB = makeSession(rootB);
+      expect([...internals(sessionB).retainedImplementations.keys()]).toEqual([versionB]);
+      sessionB.close();
 
-    const backToA = makeSession(rootA);
-    try {
-      expect([...internals(backToA).retainedImplementations.keys()]).toEqual([versionA]);
-      expect(loadRetained(join(rootB, ".jin", "cache")).entries[0]?.versionId).toBe(versionB);
-    } finally {
-      backToA.close();
-    }
-  });
+      const backToA = makeSession(rootA);
+      try {
+        expect([...internals(backToA).retainedImplementations.keys()]).toEqual([versionA]);
+        expect(loadRetained(join(rootB, ".jin", "cache")).entries[0]?.versionId).toBe(versionB);
+      } finally {
+        backToA.close();
+      }
+    },
+    MULTI_SESSION_TEST_TIMEOUT_MS,
+  );
 });

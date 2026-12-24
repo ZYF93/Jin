@@ -10,6 +10,10 @@ import type { ArchitectureDesignInput, ArchitectureDesignResult } from "./scan/a
 
 process.env.JIN_QUIET = "1";
 
+// The restart flow constructs two ProjectSessions (SQLite index + WAL +
+// chat load each); under full-suite parallel load the 5s default flakes.
+const MULTI_SESSION_TEST_TIMEOUT_MS = 30_000;
+
 function mockSettings(): unknown {
   return {
     get: () => ({
@@ -211,32 +215,36 @@ describe("first scan via architecture design agent", () => {
     expect(state.scan.semanticRetryPending).toBe(true);
   });
 
-  it("retry entry survives restart via checkpoint pending (accepted partial)", async () => {
-    const session = makeSession(makeDesigner(false));
-    await session.scan();
-    await session.acceptPartialScan();
+  it(
+    "retry entry survives restart via checkpoint pending (accepted partial)",
+    async () => {
+      const session = makeSession(makeDesigner(false));
+      await session.scan();
+      await session.acceptPartialScan();
 
-    // Simulate an app restart / project switch-back: a fresh session has
-    // no in-memory pending set, but the checkpoint pending queue persists.
-    let designerCalls = 0;
-    const counting = makeDesigner(true);
-    const session2 = makeSession(async (input) => {
-      designerCalls += 1;
-      return counting(input);
-    });
-    const state2 = session2 as unknown as {
-      scanStatus: { firstScanComplete: boolean; semanticRetryPending: boolean };
-      pendingSemanticUnrefined: unknown;
-    };
-    state2.scanStatus.firstScanComplete = true;
-    expect(state2.pendingSemanticUnrefined ?? null).toBe(null);
-    await session2.retrySemantic();
-    // The retry revived from the checkpoint and actually ran the designer
-    // instead of no-oping with the pending work stranded.
-    expect(designerCalls).toBe(1);
-    expect(
-      (session2.getState() as { scan: { semanticRetryPending: boolean } }).scan
-        .semanticRetryPending,
-    ).toBe(false);
-  });
+      // Simulate an app restart / project switch-back: a fresh session has
+      // no in-memory pending set, but the checkpoint pending queue persists.
+      let designerCalls = 0;
+      const counting = makeDesigner(true);
+      const session2 = makeSession(async (input) => {
+        designerCalls += 1;
+        return counting(input);
+      });
+      const state2 = session2 as unknown as {
+        scanStatus: { firstScanComplete: boolean; semanticRetryPending: boolean };
+        pendingSemanticUnrefined: unknown;
+      };
+      state2.scanStatus.firstScanComplete = true;
+      expect(state2.pendingSemanticUnrefined ?? null).toBe(null);
+      await session2.retrySemantic();
+      // The retry revived from the checkpoint and actually ran the designer
+      // instead of no-oping with the pending work stranded.
+      expect(designerCalls).toBe(1);
+      expect(
+        (session2.getState() as { scan: { semanticRetryPending: boolean } }).scan
+          .semanticRetryPending,
+      ).toBe(false);
+    },
+    MULTI_SESSION_TEST_TIMEOUT_MS,
+  );
 });
