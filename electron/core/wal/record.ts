@@ -45,6 +45,7 @@ const NODE_KINDS: ReadonlySet<string> = new Set<NodeKind>([
   "table",
   "schema",
   "config",
+  "document",
   "method",
   "field",
   "property",

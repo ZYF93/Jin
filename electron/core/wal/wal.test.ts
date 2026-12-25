@@ -692,6 +692,50 @@ describe("WAL IO", () => {
     }
   });
 
+  it("accepts document and section nodes from document-project scans", () => {
+    const dir = mkdtempSync(join(tmpdir(), "jin-wal-doc-"));
+    const path = join(dir, ".jin", "wal.jsonl");
+    try {
+      const versionId = nextId();
+      const docId = nextId();
+      const intentRec = intentRecord(makeIntent(versionId, "Novel scan"));
+      const docOp = opRecord(
+        versionId,
+        {
+          op: "node.add",
+          node: makeNode(docId, "大纲", {
+            kind: "document",
+            path: "",
+            file: "大纲.md",
+            symbol: "",
+          }),
+        },
+        [intentRec.id],
+      );
+      const sectionOp = opRecord(
+        versionId,
+        {
+          op: "node.add",
+          node: makeNode(nextId(), "豆宝规则", {
+            level: "facet",
+            kind: "section",
+            parentId: docId,
+            path: "",
+            file: "大纲.md",
+            symbol: "豆宝规则",
+          }),
+        },
+        [docOp.id],
+      );
+      appendRecords(path, [intentRec, docOp, sectionOp]);
+      const loaded = loadWal(path);
+      expect(loaded.errors).toEqual([]);
+      expect(loaded.records).toHaveLength(3);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("appending to a WAL without trailing newline does not glue records", () => {
     const dir = mkdtempSync(join(tmpdir(), "jin-wal-nonl-"));
     const path = join(dir, ".jin", "wal.jsonl");
