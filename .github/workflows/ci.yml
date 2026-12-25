@@ -1,0 +1,71 @@
+# Jin main-branch CI — MANUAL SUBMIT REQUIRED.
+#
+# This file is delivered outside the repository on purpose: the snapshot
+# push channel cannot carry workflow files, so this workflow is NOT active
+# until it is committed by hand to:
+#
+#   .github/workflows/ci.yml
+#
+# Until then, pushing to main triggers no CI at all (package-smoke runs on
+# pull requests touching packaging paths, release runs on v* tags), and the
+# local gates (vp check / vp test / pnpm lint / pnpm build:app) are the
+# only evidence.
+#
+# Validated against the repo on 2026-12-25: action versions, pnpm 12.15.0
+# and Node 24 match package-smoke.yml / release.yml and package.json
+# devEngines; typecheck/lint/test/build:app/check:bge scripts all exist.
+# `lfs: true` pulls the BGE weights so the BGE test really runs instead of
+# skipping, and the check:bge step fails loudly if the asset is still an
+# LFS pointer (which would silently degrade retrieval in a packaged build).
+
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (typecheck / lint / test / build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          lfs: true
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.15.0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: BGE model asset is real (not an LFS pointer)
+        run: pnpm check:bge
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Test
+        run: pnpm test --run
+
+      - name: Build app bundles
+        run: pnpm build:app
