@@ -461,6 +461,13 @@ describe("shouldAcceptJinEvent (stale / previous-project events)", () => {
     expect(
       shouldAcceptJinEvent(current, { type: "stream", projectRoot: "/projects/b", seq: 11 }),
     ).toBe(true);
+    // A domain patch only makes sense on its own project's base state.
+    expect(
+      shouldAcceptJinEvent(current, { type: "state-patch", projectRoot: "/projects/a", seq: 11 }),
+    ).toBe(false);
+    expect(
+      shouldAcceptJinEvent(current, { type: "state-patch", projectRoot: "/projects/b", seq: 11 }),
+    ).toBe(true);
   });
 
   it("accepts a fresh-seq state event that switches project, and unstamped app events", () => {

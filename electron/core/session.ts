@@ -54,10 +54,16 @@ import type {
   VersionReplay,
   WalInfo,
   AppSettings,
+  ArchitectureNodeDetail,
   ConstraintPreview,
   ConstraintRuleDraft,
   ToolAuditEntry,
 } from "../../shared/ipc";
+import {
+  diffAppState,
+  fingerprintAppState,
+  type AppStateFingerprints,
+} from "../../shared/state-patch";
 import { commitFileTransaction, type StagedFileEdit } from "./agent/file-transaction";
 import {
   acceptanceCriteria,
@@ -88,7 +94,7 @@ import {
   scanWorkspaceFiles,
 } from "./constraints/evaluate";
 import { draftConstraintRule, heuristicConstraintDraft } from "./constraints/propose";
-import { draftInvariantTest } from "./constraints/invariant";
+import { draftInvariantTest, type InvariantTarget } from "./constraints/invariant";
 import {
   applyIntent,
   applyTouch,
@@ -142,7 +148,7 @@ import {
   makeTouchRecord,
   type RecordBase,
 } from "./wal/record";
-import { HlcClock, formatHlc, parseHlc, type Hlc } from "./time/hlc";
+import { HlcClock, formatHlc } from "./time/hlc";
 import { RagService, RagStore } from "./rag/rag";
 import { evaluateReuse } from "./rag/reuse-guard";
 import { UsageLedger, type UsageSource } from "./metrics/usage";
@@ -187,7 +193,8 @@ import {
 import { SkillManager } from "./skills/manager";
 import { McpManager } from "./mcp/manager";
 import { diffScanToOps, scanNodeIntents } from "./scan/import";
-import { scanProject, listSourceFiles, type ScanResult } from "./scan/scanner";
+import type { ScanResult } from "./scan/scanner";
+import { listSourceFilesInWorker, scanProjectInWorker } from "./worker/scan-worker";
 import { readScanManifest, writeScanManifest } from "./scan/manifest";
 import { estimateArchitectureDesign, runArchitectureDesignAgent } from "./scan/arch-agent";
 import { gitState, runProjectChecks, verifyArchitecture } from "./verify/verify";
@@ -254,7 +261,35 @@ import {
   writeRetained,
   type RetainedDropReason,
 } from "./session/retained-store";
+import {
+  checkpointsPath,
+  loadCheckpoints,
+  pruneCheckpoints,
+  writeCheckpoints,
+  type CheckpointDropReason,
+} from "./session/checkpoint-store";
 import { diffProposalRevision, type ProposalRevisionDiff } from "../../shared/plan-revision-diff";
+
+import {
+  committedCancellationKey,
+  emptyAgentStatus,
+  emptyScanStatus,
+  latestHlc,
+  nowIso,
+  parseChatCache,
+  stoppedMessage,
+  streamingPreview,
+  unique,
+  type ChatCache,
+} from "./session/session-helpers";
+
+export {
+  committedCancellationKey,
+  parseChatCache,
+  stoppedMessage,
+  streamingPreview,
+  type ChatCache,
+} from "./session/session-helpers";
 
 const CHAT_FILE = "chat.json";
 const PROPOSAL_FILE = "proposal.json";
@@ -320,272 +355,6 @@ interface InternalProposal {
    * of forcing a full re-read. Persisted with the proposal.
    */
   revisionDiff?: ProposalRevisionDiff;
-}
-
-function nowIso(): string {
-  return new Date().toISOString();
-}
-
-function unique<T>(items: readonly T[]): T[] {
-  return [...new Set(items)];
-}
-
-/**
- * Pull a human-readable JSON string field out of a partially streamed JSON
- * document. Planner models emit `message` (or `goal`) before the ops array, so
- * the chat can show meaningful prose while the rest of the object is arriving.
- */
-export function streamingPreview(raw: string, fields: readonly string[]): string {
-  for (const field of fields) {
-    const match = new RegExp(`"${field}"\\s*:\\s*"`).exec(raw);
-    if (!match) continue;
-    let index = match.index + match[0].length;
-    let text = "";
-    while (index < raw.length) {
-      const char = raw[index] as string;
-      if (char === '"') break;
-      if (char !== "\\") {
-        text += char;
-        index += 1;
-        continue;
-      }
-      const escape = raw[index + 1];
-      if (escape === undefined) break;
-      const simple: Record<string, string> = {
-        '"': '"',
-        "\\": "\\",
-        "/": "/",
-        b: "\b",
-        f: "\f",
-        n: "\n",
-        r: "\r",
-        t: "\t",
-      };
-      if (escape in simple) {
-        text += simple[escape];
-        index += 2;
-        continue;
-      }
-      if (escape === "u") {
-        const hex = raw.slice(index + 2, index + 6);
-        if (hex.length < 4) break;
-        text += String.fromCharCode(Number.parseInt(hex, 16) || 0);
-        index += 6;
-        continue;
-      }
-      text += escape;
-      index += 2;
-    }
-    if (text.trim()) return text;
-  }
-  return "";
-}
-
-/**
- * Compose the message body for a turn the user stopped. Whatever the model had
- * already streamed is kept verbatim so stopping never throws away readable
- * work; the "stopped" marker is appended below it.
- */
-export function stoppedMessage(partial: string | undefined, marker: string): string {
-  const kept = partial?.trim() ?? "";
-  return kept ? `${kept}\n\n${marker}` : marker;
-}
-
-/**
- * Message key for a cancellation that arrived after the file transaction
- * committed. It must never read as a plain "cancelled": the files already
- * landed, and whether a WAL implementation record exists decides what the
- * user needs to check next.
- */
-export function committedCancellationKey(walRecorded: boolean): MessageKey {
-  return walRecorded
-    ? "session.implementationCommittedWalRecorded"
-    : "session.implementationCommittedCancelled";
-}
-
-function latestHlc(records: readonly WalRecord[]): Hlc | null {
-  let best: Hlc | null = null;
-  for (const record of records) {
-    try {
-      const hlc = parseHlc(record.hlc);
-      if (!best || hlc.wall > best.wall || (hlc.wall === best.wall && hlc.counter > best.counter)) {
-        best = hlc;
-      }
-    } catch {
-      // A malformed record is reported by the WAL parser; ignore its clock here.
-    }
-  }
-  return best;
-}
-
-function emptyScanStatus(message: string): ScanStatus {
-  return {
-    phase: "idle",
-    files: 0,
-    symbols: 0,
-    nodes: 0,
-    edges: 0,
-    message,
-    updatedAt: null,
-    semanticRetryPending: false,
-    firstScanComplete: false,
-  };
-}
-
-function isChatMessage(value: unknown): value is ChatMessage {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    typeof (value as ChatMessage).id === "string" &&
-    typeof (value as ChatMessage).content === "string" &&
-    ["user", "assistant", "system", "tool"].includes((value as ChatMessage).role)
-  );
-}
-
-/**
- * Normalize a persisted message's structured turn data on load: legacy
- * messages have no toolEvents/reasoning and pass through untouched; new
- * fields are validated, re-capped and re-redacted so a hand-edited or
- * oversized chat.json cannot bloat state broadcasts. Invalid fields drop
- * instead of rejecting the whole message.
- */
-function normalizeChatMessage(message: ChatMessage): ChatMessage {
-  const normalized: ChatMessage = { ...message };
-  const toolEvents = sanitizeToolEvents(message.toolEvents);
-  if (toolEvents) normalized.toolEvents = toolEvents;
-  else delete normalized.toolEvents;
-  if (typeof message.reasoning === "string" && message.reasoning) {
-    normalized.reasoning = capReasoning(message.reasoning);
-  } else {
-    delete normalized.reasoning;
-  }
-  if (
-    typeof message.reasoningMs === "number" &&
-    Number.isFinite(message.reasoningMs) &&
-    message.reasoningMs >= 0
-  ) {
-    normalized.reasoningMs = Math.floor(message.reasoningMs);
-  } else {
-    delete normalized.reasoningMs;
-  }
-  // Legacy messages carry no mode (they are change turns); a hand-edited or
-  // future mode value drops instead of rendering as a mode Jin does not know.
-  if (message.mode !== "change" && message.mode !== "readonly") {
-    delete normalized.mode;
-  }
-  // Structured acceptance report: malformed sub-entries drop inside the
-  // sanitizer; a fundamentally malformed field drops whole and the message
-  // degrades to its details text instead of being lost.
-  const acceptanceReport = sanitizeAcceptanceReport(message.acceptanceReport);
-  if (acceptanceReport) normalized.acceptanceReport = acceptanceReport;
-  else delete normalized.acceptanceReport;
-  return normalized;
-}
-
-export interface ChatCache {
-  messages: ChatMessage[];
-  /** Handoff summary of compacted older turns; persisted with the messages
-   * so a restart keeps both (previously the summary was memory-only while
-   * the compacted messages were already deleted on disk — both were lost). */
-  conversationSummary: string;
-  compactionCount: number;
-  /**
-   * Rejected-plan structure + rejection reason awaiting the next planning
-   * turn (mid-change 13). Persisted with the chat so reject → restart →
-   * re-describe still cannot regenerate the rejected plan verbatim;
-   * cleared once a fresh proposal is produced.
-   */
-  pendingPlanFeedback: string;
-  /** Cumulative older messages trimmed by the history cap. */
-  chatTruncatedCount: number;
-  /** True when chat.json existed but could not be parsed as a chat cache. */
-  corrupt?: boolean;
-  /** Backup file name when a corrupt chat.json was preserved. */
-  corruptBackup?: string;
-  /** True when preserving the corrupt original failed: never overwrite it. */
-  corruptBackupFailed?: boolean;
-  /** Damaged entries/fields dropped while parsing a readable chat.json. */
-  shapeWarnings?: string[];
-  /** Legacy data-URL images migrated to files during load. */
-  migratedImages?: number;
-}
-
-/** Parse chat.json: current object format, or the legacy bare message array. */
-export function parseChatCache(text: string): ChatCache {
-  const empty: ChatCache = {
-    messages: [],
-    conversationSummary: "",
-    compactionCount: 0,
-    pendingPlanFeedback: "",
-    chatTruncatedCount: 0,
-  };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    // Corrupt is reported, never silently treated as an empty history:
-    // loadChat backs the file up and tells the user.
-    return { ...empty, corrupt: true };
-  }
-  const shapeWarnings: string[] = [];
-  const collect = (rawMessages: unknown[]): ChatMessage[] => {
-    const valid = rawMessages.filter(isChatMessage);
-    const dropped = rawMessages.length - valid.length;
-    if (dropped > 0) {
-      shapeWarnings.push(
-        `${dropped} invalid chat entr${dropped === 1 ? "y was" : "ies were"} dropped`,
-      );
-    }
-    return valid.map(normalizeChatMessage);
-  };
-  if (Array.isArray(parsed)) {
-    const trimmed = trimChatMessages(collect(parsed));
-    return {
-      ...empty,
-      messages: trimmed.messages,
-      chatTruncatedCount: trimmed.dropped,
-      ...(shapeWarnings.length > 0 ? { shapeWarnings } : {}),
-    };
-  }
-  if (typeof parsed !== "object" || parsed === null) return { ...empty, corrupt: true };
-  const record = parsed as Record<string, unknown>;
-  // An object without a messages array is not an empty history — it is a
-  // damaged/foreign file, and treating it as empty would let the next
-  // persist overwrite whatever it actually held.
-  if (!Array.isArray(record.messages)) return { ...empty, corrupt: true };
-  const trimmed = trimChatMessages(collect(record.messages));
-  const stringField = (name: string): string => {
-    const value = record[name];
-    if (value === undefined) return "";
-    if (typeof value === "string") return value;
-    shapeWarnings.push(`${name} was not a string and was dropped`);
-    return "";
-  };
-  const countField = (name: string): number => {
-    const value = record[name];
-    if (value === undefined) return 0;
-    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
-      return Math.floor(value);
-    }
-    if (value !== 0) shapeWarnings.push(`${name} was not a non-negative number and was dropped`);
-    return 0;
-  };
-  const conversationSummary = stringField("conversationSummary");
-  const pendingPlanFeedback = stringField("pendingPlanFeedback");
-  const compactionCount = countField("compactionCount");
-  const chatTruncatedCount = countField("chatTruncatedCount") + trimmed.dropped;
-  return {
-    messages: trimmed.messages,
-    chatTruncatedCount,
-    conversationSummary,
-    compactionCount,
-    pendingPlanFeedback,
-    ...(shapeWarnings.length > 0 ? { shapeWarnings } : {}),
-  };
-}
-
-function emptyAgentStatus(message: string): AgentStatus {
-  return { phase: "idle", message };
 }
 
 export class ProjectSession {
@@ -671,9 +440,16 @@ export class ProjectSession {
    * through this coalescer instead of emitting per tick. Structural
    * emitState() calls flush immediately and supersede pending progress.
    */
-  private readonly statePush = new StatePushCoalescer(100, () =>
-    this.emitEvent({ type: "state", state: this.getState() }),
-  );
+  private readonly statePush = new StatePushCoalescer(100, () => this.emitStateNow());
+  /**
+   * Domain-patch base (C batch 8): fingerprints of the last emitted state
+   * and its version. Only emitted states advance the base — getState() /
+   * invoke results do not, because the renderer may or may not have applied
+   * those; the patch event carries baseVersion so a renderer holding a
+   * different base resyncs instead of applying a patch meant for another.
+   */
+  private lastEmittedFingerprints: AppStateFingerprints | null = null;
+  private emittedStateVersion = 0;
   private stream: ChatStream | null = null;
   private streamTimer: NodeJS.Timeout | null = null;
   /** Reasoning wall-clock span for the live stream (first→last change). */
@@ -689,8 +465,20 @@ export class ProjectSession {
   private pendingPlanFeedback = "";
   /** Cumulative chat messages trimmed by the history cap (UI notice). */
   private chatTruncatedCount = 0;
-  /** Pre-implementation Git checkpoints by version id (best-effort; may be empty). */
+  /**
+   * Pre-implementation Git checkpoints by version id (best-effort; may be
+   * empty). Persisted to `.jin/cache/checkpoints.json` (see
+   * checkpoint-store) so undo/rollback still work after a restart or
+   * project switch — re-validated against WAL version state, never
+   * resurrecting a cancelled/rolled-back version.
+   */
   private readonly checkpoints = new Map<string, { hash: string; createdAt: string }>();
+  /**
+   * checkpoints.json was corrupt/unsupported at open: preserved +
+   * announced, and persistCheckpoints must not overwrite or delete it
+   * until the user fixes or removes it (same treatment as retained.json).
+   */
+  private checkpointsPersistBlocked = false;
   /** Most recent checkpoint version, used by the default undo. */
   private lastCheckpointVersionId: string | null = null;
   /**
@@ -807,6 +595,9 @@ export class ProjectSession {
     // aligned with WAL version state (dead versions are discarded, not
     // resurrected) so retry / re-accept work after a restart.
     this.loadRetainedImplementations();
+    // Restore pre-implementation checkpoints from a previous session,
+    // aligned with WAL version state, so undo/rollback survive a restart.
+    this.loadCheckpointsFromDisk();
     this.lsp = detectLanguageServers([], this.marketplace.specs());
     this.startWatcher();
   }
@@ -897,7 +688,7 @@ export class ProjectSession {
     state.lsp = [];
     state.lastLspFacts = null;
     state.scanResult = null;
-    state.rag = {};
+    state.rag = new RagService(null);
     state.usage = new UsageLedger(root);
     state.taskMetrics = new TaskMetricsLedger(root);
     state.tools = { builtin: [], skills: [], mcpServers: [], updatedAt: nowIso() };
@@ -917,9 +708,9 @@ export class ProjectSession {
     state.factsRefresh = null;
     state.operations = new OperationRegistry();
     state.eventSeq = 0;
-    state.statePush = new StatePushCoalescer(100, () =>
-      session.emitEvent({ type: "state", state: session.getState() }),
-    );
+    state.lastEmittedFingerprints = null;
+    state.emittedStateVersion = 0;
+    state.statePush = new StatePushCoalescer(100, () => session.emitStateNow());
     state.stream = null;
     state.streamTimer = null;
     state.streamId = ulid();
@@ -929,6 +720,7 @@ export class ProjectSession {
     state.chatTruncatedCount = 0;
     state.codeDriftCache = null;
     state.checkpoints = new Map();
+    state.checkpointsPersistBlocked = false;
     state.retainedImplementations = new Map();
     state.retainedPersistBlocked = false;
     state.lastCheckpointVersionId = null;
@@ -1289,6 +1081,7 @@ export class ProjectSession {
       this.markProposalStale("architecture");
     }
     this.pruneRetainedAgainstWal();
+    this.pruneCheckpointsAgainstWal();
     if (announce && previous.length > 0 && !this.closed) {
       const incoming = loaded.records.filter(
         (record) => !previousIds.has(record.id) && !this.localWrites.has(record.id),
@@ -1741,6 +1534,133 @@ export class ProjectSession {
     this.announceRetainedDropped(dropped);
   }
 
+  private checkpointDropLabel(reason: CheckpointDropReason): string {
+    if (reason === "expired") return this.t("session.checkpointDropExpired");
+    if (reason === "over-count") return this.t("session.checkpointDropOverCount");
+    if (reason === "missing") return this.t("session.checkpointDropMissing");
+    return this.t(`status.${reason}` as MessageKey);
+  }
+
+  /** Announce discarded checkpoints; discards are never silent. */
+  private announceCheckpointsDropped(
+    dropped: { versionId: string; reason: CheckpointDropReason }[],
+  ): void {
+    if (dropped.length === 0) return;
+    const details = dropped
+      .map((drop) => {
+        const ordinal = this.snapshot.versions[drop.versionId]?.ordinal;
+        const label = ordinal ? `v${ordinal}` : drop.versionId.slice(0, 8);
+        return `${label} (${this.checkpointDropLabel(drop.reason)})`;
+      })
+      .join(", ");
+    this.addMessage("system", "text", this.t("session.checkpointsDropped", { details }));
+  }
+
+  /**
+   * Restore checkpoints persisted by a previous session. Entries are
+   * aligned with WAL version state first: cancelled / rolled-back /
+   * rejected / missing versions, expired entries and over-count entries
+   * are discarded (and announced), never resurrected. A corrupt file is
+   * backed up, announced, and never overwritten. In WAL repair mode the
+   * snapshot cannot be trusted, so entries load unpruned and the file is
+   * left untouched until the ledger is repaired. The default undo target
+   * becomes the newest surviving checkpoint.
+   */
+  private loadCheckpointsFromDisk(): void {
+    const loaded = loadCheckpoints(cachePath(this.root));
+    if (loaded.corrupt) {
+      this.checkpointsPersistBlocked = true;
+      this.addMessage(
+        "system",
+        "text",
+        `${this.t("checkpoint.cacheCorrupt", {
+          backup: loaded.corrupt.backup ?? ".jin/cache/checkpoints.json",
+        })} (${loaded.corrupt.error})`,
+      );
+      return;
+    }
+    if (loaded.entries.length === 0) return;
+    if (this.walRepair) {
+      for (const entry of loaded.entries) {
+        this.checkpoints.set(entry.versionId, { hash: entry.hash, createdAt: entry.createdAt });
+      }
+    } else {
+      const { kept, dropped } = pruneCheckpoints(loaded.entries, {
+        now: Date.now(),
+        versionStatus: (versionId) => this.snapshot.versions[versionId]?.status,
+      });
+      for (const entry of kept) {
+        this.checkpoints.set(entry.versionId, { hash: entry.hash, createdAt: entry.createdAt });
+      }
+      if (dropped.length > 0) {
+        // Persist the pruned set so dead checkpoints do not reappear (and
+        // get re-announced) on every open.
+        this.persistCheckpoints();
+        this.announceCheckpointsDropped(dropped);
+      }
+    }
+    const newest = [...this.checkpoints.entries()].sort(
+      (a, b) => Date.parse(b[1].createdAt) - Date.parse(a[1].createdAt),
+    )[0];
+    this.lastCheckpointVersionId = newest ? newest[0] : null;
+  }
+
+  /**
+   * Persist the checkpoint map to `.jin/cache/checkpoints.json`
+   * atomically. Returns whether the write landed; callers surface a
+   * failure instead of pretending undo will survive a restart.
+   */
+  private persistCheckpoints(): boolean {
+    if (this.checkpointsPersistBlocked) {
+      // Corrupt checkpoints.json preserved at open: never overwrite or
+      // delete it. The user fixing/removing the file unblocks persistence.
+      if (existsSync(checkpointsPath(cachePath(this.root)))) return false;
+      this.checkpointsPersistBlocked = false;
+    }
+    try {
+      writeCheckpoints(
+        cachePath(this.root),
+        [...this.checkpoints.entries()].map(([versionId, entry]) => ({
+          versionId,
+          hash: entry.hash,
+          createdAt: entry.createdAt,
+        })),
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Re-align checkpoints after a WAL refresh (e.g. a cancel/rollback
+   * pulled from a teammate): dead versions lose their checkpoint
+   * immediately instead of lingering until the next restart. Skipped in
+   * WAL repair mode, where the snapshot cannot be trusted to judge
+   * versions.
+   */
+  private pruneCheckpointsAgainstWal(): void {
+    if (this.walRepair || this.checkpoints.size === 0) return;
+    const { dropped } = pruneCheckpoints(
+      [...this.checkpoints.entries()].map(([versionId, entry]) => ({
+        versionId,
+        hash: entry.hash,
+        createdAt: entry.createdAt,
+      })),
+      {
+        now: Date.now(),
+        versionStatus: (versionId) => this.snapshot.versions[versionId]?.status,
+      },
+    );
+    if (dropped.length === 0) return;
+    for (const drop of dropped) {
+      this.checkpoints.delete(drop.versionId);
+      if (this.lastCheckpointVersionId === drop.versionId) this.lastCheckpointVersionId = null;
+    }
+    this.persistCheckpoints();
+    this.announceCheckpointsDropped(dropped);
+  }
+
   /** True while a proposal awaits a decision (in review or stale). */
   private hasPendingProposal(): boolean {
     return this.proposal?.status === "in_review" || this.proposal?.status === "stale";
@@ -1848,6 +1768,74 @@ export class ProjectSession {
 
   private emitState(): void {
     this.statePush.flushNow();
+  }
+
+  /** Agent phase transitions stay full-state events (old-renderer compat). */
+  private emitAgentState(): void {
+    const state = this.buildState();
+    this.emittedStateVersion += 1;
+    this.lastEmittedFingerprints = fingerprintAppState(state);
+    state.stateVersion = this.emittedStateVersion;
+    this.emitEvent({
+      type: "agent",
+      status: this.agentStatus,
+      state,
+      stateVersion: this.emittedStateVersion,
+    });
+  }
+
+  /**
+   * Emit the current state as a domain patch when only light domains moved
+   * (progress labels, agent/scan status, metrics…); a snapshot/proposal/
+   * messages change — or the first emit of the session — sends the full
+   * state event exactly as before, so older renderers still receive every
+   * structural change and only miss progress labels.
+   */
+  private emitStateNow(): void {
+    const state = this.buildState();
+    const diff = diffAppState(this.lastEmittedFingerprints, state);
+    const baseVersion = this.emittedStateVersion;
+    this.emittedStateVersion += 1;
+    this.lastEmittedFingerprints = diff.fingerprints;
+    state.stateVersion = this.emittedStateVersion;
+    if (diff.heavy) {
+      this.emitEvent({ type: "state", state, stateVersion: this.emittedStateVersion });
+      return;
+    }
+    this.emitEvent({
+      type: "state-patch",
+      patch: diff.patch,
+      domains: diff.domains,
+      baseVersion,
+      stateVersion: this.emittedStateVersion,
+    });
+  }
+
+  /** Full state broadcast for the IPC layer (settings save, project open). */
+  emitFullState(): void {
+    const state = this.buildState();
+    this.emittedStateVersion += 1;
+    this.lastEmittedFingerprints = fingerprintAppState(state);
+    state.stateVersion = this.emittedStateVersion;
+    this.emitEvent({ type: "state", state, stateVersion: this.emittedStateVersion });
+  }
+
+  /** On-demand architecture detail for one node; null when unknown. */
+  architectureNodeDetail(nodeId: string): ArchitectureNodeDetail | null {
+    const node = this.snapshot.nodes[nodeId];
+    if (!node) return null;
+    const edges = Object.values(this.snapshot.edges);
+    return {
+      node,
+      parent: node.parentId ? (this.snapshot.nodes[node.parentId] ?? null) : null,
+      children: Object.values(this.snapshot.nodes).filter(
+        (candidate) => candidate.parentId === nodeId,
+      ),
+      incoming: edges.filter((edge) => edge.to === nodeId),
+      outgoing: edges.filter((edge) => edge.from === nodeId),
+      intent: node.intentId ? (this.snapshot.intents[node.intentId] ?? null) : null,
+      snapshotRecordId: this.snapshot.lastRecordId,
+    };
   }
 
   /**
@@ -2170,7 +2158,8 @@ export class ProjectSession {
   private async refreshFacts(signal?: AbortSignal): Promise<ScanResult> {
     this.setScanWait("scan-files", this.t("wait.scanFiles"), { fresh: !this.scanStatus.progress });
     this.emitState();
-    const listing = listSourceFiles(this.root, this.config, { signal });
+    const listingOutcome = await listSourceFilesInWorker(this.root, this.config, { signal });
+    const listing = listingOutcome.result;
     this.setScanWait("scan-files", this.t("wait.scanFiles"), {
       current: listing.files.length,
       total: listing.files.length,
@@ -2229,11 +2218,18 @@ export class ProjectSession {
       total: listing.files.length,
     });
     this.emitState();
-    const scan = scanProject(this.root, this.config, {
+    const scanOutcome = await scanProjectInWorker(this.root, this.config, {
       signal,
       lspFacts: lspByPath,
       manifest: readScanManifest(cachePath(this.root)),
     });
+    const scan = scanOutcome.result;
+    // Worker failure falls back to a main-thread scan; say so in the scan
+    // warnings instead of silently blocking the UI thread (C batch 9).
+    const fallbackReason = scanOutcome.fallbackReason ?? listingOutcome.fallbackReason;
+    if (fallbackReason) {
+      scan.warnings.push(this.t("scan.workerFallback", { message: fallbackReason }));
+    }
     this.scanResult = scan;
     void this.rag.update(this.root, scan, this.snapshot).catch((error: unknown) => {
       // The RAG index is a cache; a BGE model load failure must never block
@@ -2689,7 +2685,7 @@ export class ProjectSession {
       // leak into a later implementation run.
       this.agentStatus = { phase: "answering", message: this.t("session.readonlyAnswering") };
       this.setAgentWait("readonly", this.t("wait.readonly"), { fresh: true });
-      this.emitEvent({ type: "agent", status: this.agentStatus, state: this.getState() });
+      this.emitAgentState();
       // History by token budget, summary first — but no compaction: a
       // read-only turn must not delete or rewrite earlier history. The
       // budget selection caps the prompt; a later change turn compacts.
@@ -2969,7 +2965,7 @@ export class ProjectSession {
       this.lastUserImages = prepared.dataUrls;
       this.agentStatus = { phase: "planning", message: this.t("session.planning") };
       this.setAgentWait("planning", this.t("wait.planning"), { fresh: true });
-      this.emitEvent({ type: "agent", status: this.agentStatus, state: this.getState() });
+      this.emitAgentState();
       // Codex-style context management: estimate the conversation size and
       // compact older turns into a handoff summary before they overflow the
       // model's window. The summary persists with the chat cache.
@@ -4948,7 +4944,7 @@ export class ProjectSession {
       total: 32,
       fresh: true,
     });
-    this.emitEvent({ type: "agent", status: this.agentStatus, state: this.getState() });
+    this.emitAgentState();
     // Retention tracking: whatever stage fails, the catch block keeps the
     // staged edits and evidence instead of discarding the whole attempt.
     let failureStage: ImplementationFailureStage = "worker";
@@ -5034,6 +5030,11 @@ export class ProjectSession {
       if (checkpoint) {
         this.checkpoints.set(proposal.id, { hash: checkpoint, createdAt: nowIso() });
         this.lastCheckpointVersionId = proposal.id;
+        // Land it on disk before any edit reaches the project, so a crash
+        // or restart mid-implementation still leaves an undo path.
+        if (!this.persistCheckpoints()) {
+          this.addMessage("system", "text", this.t("session.checkpointPersistFailed"));
+        }
         logLlm({
           event: "checkpoint",
           phase: "checkpoint",
@@ -5209,7 +5210,7 @@ ${TOOL_HIERARCHY_RULES}
         ...this.agentStatus,
         message: this.t("session.ekoImplementing"),
       };
-      this.emitEvent({ type: "agent", status: this.agentStatus, state: this.getState() });
+      this.emitAgentState();
       this.startStream(this.t("chat.streamImplementing"), proposal.id);
       const settled = reacceptOnly
         ? []
@@ -5581,7 +5582,7 @@ ${TOOL_HIERARCHY_RULES}
         versionId: proposal.id,
       };
       this.setAgentWait("verifying", this.t("wait.verifying"));
-      this.emitEvent({ type: "agent", status: this.agentStatus, state: this.getState() });
+      this.emitAgentState();
       // Verification pipeline, in order: materialize the staged edits into
       // the isolated workspace, run project checks against the NEW code,
       // merge bounded repair edits back into staging and re-check, run the
@@ -5893,7 +5894,7 @@ ${TOOL_HIERARCHY_RULES}
         versionId: proposal.id,
       };
       this.setAgentWait("verifying", this.t("wait.verifying"));
-      this.emitEvent({ type: "agent", status: this.agentStatus, state: this.getState() });
+      this.emitAgentState();
       const scan = await this.refreshFacts(signal);
       if (signal.aborted) throw abortError(this.t("error.implementationCancelled"));
       const reuseCheck = evaluateReuse({
@@ -6222,8 +6223,8 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       const checkpoint = targetVersion ? this.checkpoints.get(targetVersion) : undefined;
       if (!checkpoint) {
         if (versionId) {
-          // Explicit version but no checkpoint (e.g. after a restart, when
-          // in-memory checkpoints are gone): history was withdrawn but the
+          // Explicit version but no checkpoint (non-Git project, expired,
+          // or pruned): history was withdrawn but the
           // code was NOT rolled back — say so instead of silently no-oping.
           this.addMessage("system", "text", this.t("chat.checkpointMissingNoRollback"));
         }
@@ -6242,6 +6243,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       }
       this.checkpoints.delete(targetVersion as string);
       if (this.lastCheckpointVersionId === targetVersion) this.lastCheckpointVersionId = null;
+      this.persistCheckpoints();
       this.recordTaskMetric({
         kind: "undo",
         ...(targetVersion ? { versionId: targetVersion } : {}),
@@ -6297,7 +6299,12 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
         restoredFiles = result.restored;
         this.checkpoints.delete(versionId);
         if (this.lastCheckpointVersionId === versionId) this.lastCheckpointVersionId = null;
+      } else if (this.checkpoints.delete(versionId)) {
+        // Cancelling a pending version retires its checkpoint too; the
+        // WAL decision below is the backstop if this write ever fails.
+        if (this.lastCheckpointVersionId === versionId) this.lastCheckpointVersionId = null;
       }
+      this.persistCheckpoints();
       const createdAt = nowIso();
       const diffHash = version.diffHash ?? hashSnapshot(this.snapshot);
       const payload: Decision = {
@@ -6625,10 +6632,10 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
    * project until the user approves the proposal in the Constraints panel;
    * approval writes the template and enables the rule that runs it.
    */
-  async proposeInvariantTest(invariantText: string): Promise<AppState> {
+  async proposeInvariantTest(invariantText: string, target?: InvariantTarget): Promise<AppState> {
     const text = invariantText.trim();
     if (!text) throw new Error(this.t("error.invariantTextRequired"));
-    const draft = draftInvariantTest(this.root, text);
+    const draft = draftInvariantTest(this.root, text, target ? { target } : {});
     const stored = this.storeConstraintProposal(draft.rule, text, "invariant", draft.fileDraft);
     if (!stored) {
       this.addMessage(
@@ -7062,7 +7069,21 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
     };
   }
 
+  /**
+   * Full state for invoke results / getState(). Advances the domain-patch
+   * base: the returned stateVersion is the base the next patch diffs
+   * against, so a renderer that applied this result can apply that patch,
+   * and one that did not (project-switch guard) resyncs on base mismatch.
+   */
   getState(): AppState {
+    const state = this.buildState();
+    this.emittedStateVersion += 1;
+    this.lastEmittedFingerprints = fingerprintAppState(state);
+    state.stateVersion = this.emittedStateVersion;
+    return state;
+  }
+
+  private buildState(): AppState {
     const project: ProjectInfo = {
       root: this.root,
       name: this.config.project.name,
@@ -7109,6 +7130,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       fold: { conflicts: this.openConflicts(), warnings: this.warnings },
       chatTruncatedCount: this.chatTruncatedCount,
       constraints: constraintState(this.root),
+      rag: this.rag.vectorizerStatus(),
     };
   }
 

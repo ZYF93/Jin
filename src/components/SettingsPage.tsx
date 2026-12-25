@@ -24,7 +24,7 @@ import { useT } from "../lib/i18n";
 import { copyText, errorMessage, formatCount, isImeComposing } from "../lib/utils";
 import { useJin } from "../state/useJin";
 import { ConstraintLibrarySection } from "./ConstraintLibrary";
-import { RulesSection, TeamTab, ToolsTab, updateStatusText } from "./SettingsDialog";
+import { RulesSection, TeamTab, ToolsTab, updateStatusText } from "./SettingsSections";
 import { SectionLabel, Spinner, ToggleSwitch } from "./ui";
 
 /**
@@ -852,8 +852,8 @@ function SafetySection({ settings, lang, save }: SectionProps) {
           title={L(lang, "沙箱（受限执行）", "Sandbox (restricted execution)")}
           desc={L(
             lang,
-            "开：命令只带白名单环境变量（密钥类剥离）、HOME/TMP 指进隔离区、Linux/macOS 尽力禁网、跑完检测越界写入。关：继承完整环境。注意：不是完整 OS 沙箱，文件系统不强制阻止，Windows 无禁网。默认关（剥环境会弄坏需要私有源/令牌的项目）。",
-            "On: env whitelist (secrets stripped), HOME/TMP redirected, best-effort network isolation on Linux/macOS, write-scope detection. Not a full OS sandbox; no network isolation on Windows. Default off.",
+            "开：命令只带白名单环境变量（密钥类剥离）、HOME/TMP 指进隔离区、Linux（unshare mount/bwrap）/macOS（sandbox-exec）尽力禁网并阻止 workspace 外写入、跑完检测区内越界写入。关：继承完整环境。注意：不是完整 OS 沙箱（读不限制、node_modules 链接可写），Windows 无禁网与写入阻止、只能检测。默认关（剥环境会弄坏需要私有源/令牌的项目）。",
+            "On: env whitelist (secrets stripped), HOME/TMP redirected, best-effort network isolation and outside-workspace write prevention on Linux (unshare mount/bwrap) and macOS (sandbox-exec), in-workspace write-scope detection. Not a full OS sandbox (reads unrestricted, symlinked node_modules writable); Windows has neither network isolation nor write prevention, detection only. Default off.",
           )}
         >
           <ToggleSwitch
@@ -867,8 +867,8 @@ function SafetySection({ settings, lang, save }: SectionProps) {
           title={L(lang, "启动冒烟检查", "Startup smoke check")}
           desc={L(
             lang,
-            "验收时在隔离区短时启动 start/dev 脚本探活，固定 8 秒（不受命令超时设置影响），只判存活。默认关（可能占端口、写文件、要真实凭证）。",
-            "Briefly launch start/dev in isolation during acceptance; fixed 8s probe (not governed by the command timeout), liveness only. Default off.",
+            "验收时在隔离区短时启动 start/dev 脚本探活，固定 8 秒（不受命令超时设置影响），并轮询 HTTP GET /（<500 提前通过、只有 5xx 失败、无应答按存活通过）。默认关（可能占端口、写文件、要真实凭证）。",
+            "Briefly launch start/dev in isolation during acceptance; fixed 8s probe (not governed by the command timeout), plus HTTP GET / polling (sub-500 passes early, only-5xx fails, no answer passes on liveness). Default off.",
           )}
         >
           <Segmented
@@ -1623,6 +1623,26 @@ function DataSection({ settings, lang, save, saveAsync }: SectionProps) {
                 `${metrics.reuse.passed}/${metrics.reuse.applicable}`,
               ],
               [
+                L(lang, "验收通过率", "Acceptance pass"),
+                rate(delivery.acceptanceRate),
+                `${delivery.acceptancePassed}/${delivery.acceptancePassed + delivery.acceptanceFailed} ${L(lang, "有结论的尝试", "verdicts")}`,
+              ],
+              [
+                L(lang, "批准率", "Approval rate"),
+                rate(metrics.approval.approvalRate),
+                `${metrics.approval.approved}/${metrics.approval.approved + metrics.approval.rejected} ${L(lang, "WAL 决策（含被修订取代）", "WAL decisions (incl. superseded)")}`,
+              ],
+              [
+                L(lang, "回滚率", "Rollback rate"),
+                rate(metrics.approval.rollbackRate),
+                `${metrics.approval.rolledBack}/${metrics.approval.approved} ${L(lang, "已批准版本", "approved versions")}`,
+              ],
+              [
+                L(lang, "任务通过率", "Task pass rate"),
+                rate(delivery.completed > 0 ? delivery.passed / delivery.completed : null),
+                `${delivery.passed}/${delivery.completed} ${L(lang, "已完成任务", "completed tasks")}`,
+              ],
+              [
                 L(lang, "累计 token", "Total tokens"),
                 formatCount(metrics.usage.totalTokens),
                 metrics.usage.pricedCalls > 0
@@ -1713,6 +1733,50 @@ function DataSection({ settings, lang, save, saveAsync }: SectionProps) {
       </Group>
 
       <Group title={L(lang, "数据管理", "Data management")}>
+        <Row
+          lang={lang}
+          tag="new"
+          title={L(lang, "检索向量", "Retrieval vectors")}
+          desc={
+            app?.rag.degraded
+              ? L(
+                  lang,
+                  `已降级为 feature-hash 向量，语义检索质量下降。原因：${
+                    app.rag.reason === "lfs-pointer"
+                      ? "BGE 模型文件是未拉取的 Git LFS 指针（打包时未 git lfs pull）"
+                      : app.rag.reason === "missing"
+                        ? "BGE 模型文件缺失"
+                        : app.rag.reason === "too-small"
+                          ? "BGE 模型文件不完整（体积异常）"
+                          : "BGE 模型加载失败（ONNX 运行时错误）"
+                  }。修复模型文件后重启 Jin 恢复。`,
+                  `Degraded to feature-hash vectors; semantic retrieval quality is reduced. Reason: ${
+                    app.rag.reason === "lfs-pointer"
+                      ? "the BGE model file is an unpulled Git LFS pointer (packaged without git lfs pull)"
+                      : app.rag.reason === "missing"
+                        ? "the BGE model file is missing"
+                        : app.rag.reason === "too-small"
+                          ? "the BGE model file is truncated (implausible size)"
+                          : "the BGE model failed to load (ONNX runtime error)"
+                  }. Fix the model file and restart Jin to recover.`,
+                )
+              : L(
+                  lang,
+                  "BGE-small 语义向量（384 维）正常工作，复用检索走语义匹配。",
+                  "BGE-small semantic vectors (384-d) are live; reuse retrieval uses semantic matching.",
+                )
+          }
+        >
+          <span
+            className={`text-[11.5px] font-semibold ${
+              app?.rag.degraded ? "text-[var(--danger)]" : "text-[var(--muted)]"
+            }`}
+          >
+            {app?.rag.degraded
+              ? L(lang, "feature-hash（已降级）", "feature-hash (degraded)")
+              : "BGE"}
+          </span>
+        </Row>
         <Row
           lang={lang}
           tag="new"
@@ -1807,8 +1871,8 @@ function DataSection({ settings, lang, save, saveAsync }: SectionProps) {
           title={L(lang, "清理缓存", "Clear cache")}
           desc={L(
             lang,
-            "删全部可重建缓存：索引库 index.db、扫描 checkpoint/清单与度量/用量缓存，度量与用量清零，索引随即从 WAL 重建。WAL 里的语义节点保留，下次扫描在此基础上续跑补齐，不是从零重扫。WAL、约束、聊天记录不受影响。",
-            "Delete all rebuildable cache: the index database (index.db), scan checkpoint/manifest and metrics/usage cache; metrics and usage reset to zero and the index is rebuilt from the WAL immediately. Semantic nodes in the WAL are kept, so the next scan resumes from them instead of starting over. WAL, constraints and chat are untouched.",
+            "删全部可重建缓存：索引库 index.db、扫描 checkpoint/清单与度量/用量缓存，度量与用量清零，索引随即从 WAL 重建。WAL 里的语义节点保留，下次扫描在此基础上续跑补齐，不是从零重扫。WAL、约束、聊天记录、保留暂存与撤销 checkpoint 不受影响。",
+            "Delete all rebuildable cache: the index database (index.db), scan checkpoint/manifest and metrics/usage cache; metrics and usage reset to zero and the index is rebuilt from the WAL immediately. Semantic nodes in the WAL are kept, so the next scan resumes from them instead of starting over. WAL, constraints, chat, retained staging and undo checkpoints are untouched.",
           )}
         >
           {confirmClear ? (

@@ -17,29 +17,94 @@ export interface Actor {
   email?: string;
 }
 
-export type NodeLevel = "L0" | "L1" | "facet";
+/**
+ * Single source for the architecture enums: the const arrays below are the
+ * only place level/kind/status/edge values are listed. Types are derived
+ * from them, and every runtime validator/parser (scan, planner, normalize,
+ * WAL record, checkpoint) must consume these arrays/guards instead of
+ * re-listing literals — re-listed copies drifted before (e.g. facet kinds
+ * leaking into the L1 set).
+ */
+export const NODE_LEVELS = ["L0", "L1", "facet"] as const;
+export type NodeLevel = (typeof NODE_LEVELS)[number];
 
-export type L0Kind = "system" | "domain" | "module" | "layer" | "external";
-export type L1Kind =
-  | "component"
-  | "hook"
-  | "entity"
-  | "service"
-  | "repository"
-  | "route"
-  | "store"
-  | "type"
-  | "module"
-  | "function"
-  | "table"
-  | "schema"
-  | "config"
-  | "document";
-export type FacetKind = "method" | "field" | "property" | "section";
+export const L0_KINDS = ["system", "domain", "module", "layer", "external"] as const;
+export type L0Kind = (typeof L0_KINDS)[number];
 
+export const L1_KINDS = [
+  "component",
+  "hook",
+  "entity",
+  "service",
+  "repository",
+  "route",
+  "store",
+  "type",
+  "module",
+  "function",
+  "table",
+  "schema",
+  "config",
+  "document",
+] as const;
+export type L1Kind = (typeof L1_KINDS)[number];
+
+export const FACET_KINDS = ["method", "field", "property", "section"] as const;
+export type FacetKind = (typeof FACET_KINDS)[number];
+
+/** Every node kind across levels ("module" is both an L0 and an L1 kind). */
+export const NODE_KINDS = [...new Set([...L0_KINDS, ...L1_KINDS, ...FACET_KINDS])] as const;
 export type NodeKind = L0Kind | L1Kind | FacetKind;
 
-export type NodeStatus = "active" | "planned" | "deprecated";
+export const NODE_STATUSES = ["active", "planned", "deprecated"] as const;
+export type NodeStatus = (typeof NODE_STATUSES)[number];
+
+export const EDGE_KINDS = [
+  "contains",
+  "depends_on",
+  "uses",
+  "implements",
+  "extends",
+  "references",
+  "renders",
+  "reads",
+  "writes",
+  "constrains",
+] as const;
+export type EdgeKind = (typeof EDGE_KINDS)[number];
+
+const NODE_LEVEL_SET: ReadonlySet<string> = new Set(NODE_LEVELS);
+const L0_KIND_SET: ReadonlySet<string> = new Set(L0_KINDS);
+const L1_KIND_SET: ReadonlySet<string> = new Set(L1_KINDS);
+const FACET_KIND_SET: ReadonlySet<string> = new Set(FACET_KINDS);
+const NODE_KIND_SET: ReadonlySet<string> = new Set(NODE_KINDS);
+const NODE_STATUS_SET: ReadonlySet<string> = new Set(NODE_STATUSES);
+const EDGE_KIND_SET: ReadonlySet<string> = new Set(EDGE_KINDS);
+
+export function isNodeLevel(value: unknown): value is NodeLevel {
+  return typeof value === "string" && NODE_LEVEL_SET.has(value);
+}
+
+export function isNodeKind(value: unknown): value is NodeKind {
+  return typeof value === "string" && NODE_KIND_SET.has(value);
+}
+
+/** Kind valid *for that level* (an L1 node may not be a facet kind, etc.). */
+export function isKindForLevel(level: unknown, kind: unknown): kind is NodeKind {
+  if (typeof kind !== "string") return false;
+  if (level === "L0") return L0_KIND_SET.has(kind);
+  if (level === "L1") return L1_KIND_SET.has(kind);
+  if (level === "facet") return FACET_KIND_SET.has(kind);
+  return false;
+}
+
+export function isNodeStatus(value: unknown): value is NodeStatus {
+  return typeof value === "string" && NODE_STATUS_SET.has(value);
+}
+
+export function isEdgeKind(value: unknown): value is EdgeKind {
+  return typeof value === "string" && EDGE_KIND_SET.has(value);
+}
 
 export interface ArchNode {
   /** Stable identity. Never derive this from a file path. */
@@ -69,18 +134,6 @@ export interface ArchNode {
 
 /** A node before it is materialized into a snapshot. */
 export type ArchNodeDraft = Omit<ArchNode, "introducedIn" | "updatedIn" | "lastTouchedIn">;
-
-export type EdgeKind =
-  | "contains"
-  | "depends_on"
-  | "uses"
-  | "implements"
-  | "extends"
-  | "references"
-  | "renders"
-  | "reads"
-  | "writes"
-  | "constrains";
 
 export interface ArchEdge {
   id: string;

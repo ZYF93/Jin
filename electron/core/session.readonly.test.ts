@@ -91,6 +91,7 @@ function readySession(): ProjectSession {
   inner.rag = {
     plan: () => ({ summary: "", candidates: [], query: "", createdAt: "" }),
     search: () => [],
+    vectorizerStatus: () => ({ vectorizer: "feature-hash", degraded: true, reason: "missing" }),
   };
   inner.skills = { promptFor: () => "" };
   return session;

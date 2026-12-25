@@ -98,3 +98,64 @@ describe("runSmokeCheck", () => {
     );
   });
 });
+
+describe("runSmokeCheck HTTP probe", () => {
+  const serverScript = (status: number): string =>
+    `node -e "require('http').createServer((req,res)=>{res.writeHead(${status});res.end('ok')}).listen(process.env.PORT,'127.0.0.1',()=>console.log('listening'))"`;
+
+  it("passes early when the server answers HTTP below 500", async () => {
+    const root = fixture({ start: serverScript(200) });
+    const started = Date.now();
+    const check = await runSmokeCheck(root, { probeMs: 10_000 });
+    expect(check.status).toBe("pass");
+    expect(check.detail).toContain("HTTP GET /");
+    expect(check.detail).toContain("answered 200");
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it("fails when the server only answers 5xx", async () => {
+    const root = fixture({ start: serverScript(500) });
+    const check = await runSmokeCheck(root, { probeMs: 2_500 });
+    expect(check.status).toBe("fail");
+    expect(check.detail).toContain("answered 500");
+  });
+
+  it("passes on liveness without HTTP in auto mode, saying so", async () => {
+    const root = fixture({ start: 'node -e "setTimeout(() => {}, 30000)"' });
+    const check = await runSmokeCheck(root, { probeMs: 900 });
+    expect(check.status).toBe("pass");
+    expect(check.detail).toContain("No HTTP answer");
+  });
+
+  it("fails without HTTP when http is required", async () => {
+    const root = fixture({ start: 'node -e "setTimeout(() => {}, 30000)"' });
+    const check = await runSmokeCheck(root, { probeMs: 900, http: "require" });
+    expect(check.status).toBe("fail");
+    expect(check.detail).toContain("requires an HTTP response");
+  });
+
+  it("probes a port discovered from ready output", async () => {
+    const root = fixture({
+      start:
+        "node -e \"const s=require('http').createServer((req,res)=>{res.writeHead(204);res.end()});s.listen(0,'127.0.0.1',()=>console.log('ready at http://localhost:'+s.address().port))\"",
+    });
+    const check = await runSmokeCheck(root, { probeMs: 10_000 });
+    expect(check.status).toBe("pass");
+    expect(check.detail).toContain("answered 204");
+  });
+
+  it("skips the HTTP probe under sandbox network isolation and says so", async () => {
+    if (process.platform !== "linux") return;
+    const root = fixture({ start: serverScript(200) });
+    const check = await runSmokeCheck(root, {
+      probeMs: 1_200,
+      sandbox: true,
+      networkIsolation: "unshare",
+    });
+    // Either unshare works (pass, HTTP skipped) or it is unavailable on
+    // this machine (launch failure) — never a false no-HTTP verdict.
+    if (check.status === "pass") {
+      expect(check.detail).toContain("HTTP probe skipped");
+    }
+  });
+});

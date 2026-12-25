@@ -10,7 +10,9 @@ import {
   consumeToolsUnsupportedHint,
   extractReasoningDelta,
   extractUsage,
+  isOutputTruncatedError,
   isToolCallRejection,
+  isTruncationFinishReason,
   requestHasTools,
   resilientProviderFetch,
   parseJsonObject,
@@ -393,7 +395,7 @@ describe("empty provider streams", () => {
     expect(deltas).toEqual(["hello"]);
   });
 
-  it("fails with stream diagnostics after the retry also returns no text", async () => {
+  it("fails truncated (no empty-stream retry) when reasoning eats the output budget", async () => {
     let calls = 0;
     globalThis.fetch = (async () => {
       calls += 1;
@@ -407,9 +409,10 @@ describe("empty provider streams", () => {
       failure = error as ProviderErrorLike;
     }
 
-    expect(calls).toBe(2);
+    expect(calls).toBe(1);
     expect(failure).toBeInstanceOf(Error);
-    expect(failure?.message).toBe("Provider stream returned no text");
+    expect(failure?.code).toBe("output-truncated");
+    expect(failure?.message).toContain("output truncated (finish_reason: length)");
     expect(failure?.details).toContain("reasoning text: 11 chars (field: reasoning_content)");
     expect(failure?.details).toContain("finish_reason: length");
     expect(failure?.details).toContain("model: reasoner-1");
@@ -440,6 +443,7 @@ describe("empty provider streams", () => {
 
 interface ProviderErrorLike extends Error {
   details?: string;
+  code?: string;
 }
 
 describe("tool call rejection detection", () => {
@@ -1183,5 +1187,78 @@ describe("parseJsonObject shape drift", () => {
 
   it("still parses a normal object", () => {
     expect(parseJsonObject('{"modules":[]}')).toEqual({ modules: [] });
+  });
+});
+
+describe("finishReason truncation", () => {
+  it("classifies truncation finish reasons across providers", () => {
+    for (const reason of [
+      "length",
+      "max_tokens",
+      "MAX_TOKENS",
+      "max_output_tokens",
+      "incomplete",
+    ]) {
+      expect(isTruncationFinishReason(reason)).toBe(true);
+    }
+    for (const reason of ["stop", "STOP", "end_turn", "completed", "", undefined, null]) {
+      expect(isTruncationFinishReason(reason)).toBe(false);
+    }
+  });
+
+  it("completeJson throws output-truncated on finish_reason=length, no JSON repair", async () => {
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: '{"entities":[{"name":"A"' }, finish_reason: "length" }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+    let failure: unknown;
+    try {
+      await completeJson(config(), "system", "user");
+    } catch (error) {
+      failure = error;
+    }
+    expect(calls).toBe(1);
+    expect(isOutputTruncatedError(failure)).toBe(true);
+  });
+
+  it("completeJson throws output-truncated on Gemini MAX_TOKENS", async () => {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [
+            { content: { parts: [{ text: '{"ok":true}' }] }, finishReason: "MAX_TOKENS" },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as typeof fetch;
+    await expect(
+      completeJson(
+        config({ kind: "gemini", baseUrl: "https://generativelanguage.googleapis.com" }),
+        "s",
+        "u",
+      ),
+    ).rejects.toMatchObject({ code: "output-truncated" });
+  });
+
+  it("completeText reports finishReason and returns the partial text", async () => {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: "partial answer" }, finish_reason: "length" }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as typeof fetch;
+    const reasons: string[] = [];
+    const text = await completeText(config(), "system", "user", {
+      onFinishReason: (reason) => reasons.push(reason),
+    });
+    expect(text).toBe("partial answer");
+    expect(reasons).toEqual(["length"]);
   });
 });

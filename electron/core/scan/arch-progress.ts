@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ArchNodeDraft } from "../../../shared/arch/types";
+import { validateArchNodeDraft } from "../wal/record";
 
 const FILE_NAME = "arch-progress.json";
 
@@ -80,6 +81,20 @@ export function writeArchProgress(
   nodes: ArchNodeDraft[],
   extra: { pending?: ArchProgressPending; attempted?: ArchProgressAttempted } = {},
 ): void {
+  // WAL validation BEFORE persisting: a checkpoint node that would fail
+  // node.add validation (bad level/kind/status/id) must not reach disk —
+  // resume would otherwise re-offer it and poison every later scan. Throw
+  // before touching the file so the previous checkpoint stays intact; the
+  // session surfaces this as a warning instead of killing the design.
+  const issues: string[] = [];
+  nodes.forEach((node, index) => {
+    issues.push(...validateArchNodeDraft(node, `checkpoint node[${index}]`));
+  });
+  if (issues.length > 0) {
+    throw new Error(
+      `Refusing to persist invalid architecture checkpoint (${issues.length} issue(s)): ${issues.slice(0, 8).join("; ")}`,
+    );
+  }
   const l0 = new Set<string>();
   const l1: Record<string, string[]> = {};
   for (const node of nodes) {
@@ -132,6 +147,19 @@ export function readArchProgressWithStatus(cacheDir: string, root: string): Arch
         discarded: {
           reason: "root-mismatch",
           detail: `checkpoint belongs to ${String(raw.root)}, not ${root} (project moved/copied or opened via another path)`,
+        },
+      };
+    }
+    const nodeIssues: string[] = [];
+    raw.nodes.forEach((node, index) => {
+      nodeIssues.push(...validateArchNodeDraft(node, `checkpoint node[${index}]`));
+    });
+    if (nodeIssues.length > 0) {
+      return {
+        state: structuredClone(EMPTY_STATE),
+        discarded: {
+          reason: "invalid-shape",
+          detail: `checkpoint nodes fail WAL validation: ${nodeIssues.slice(0, 8).join("; ")}`,
         },
       };
     }

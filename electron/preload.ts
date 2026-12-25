@@ -4,8 +4,10 @@ import {
   type AppSettings,
   type ConstraintPreview,
   type ConstraintRuleDraft,
+  type InvariantTargetDraft,
   type ToolAuditEntry,
   type AppState,
+  type ArchitectureNodeDetail,
   type ChatMode,
   type FileContent,
   type FileNode,
@@ -60,8 +62,12 @@ const bridge: JinBridge = {
     ipcRenderer.invoke(IPC_CHANNELS.requestProposalChanges, id, feedback) as Promise<AppState>,
   proposeConstraint: (correctionText: string, source?: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.proposeConstraint, correctionText, source) as Promise<AppState>,
-  proposeInvariantTest: (invariantText: string) =>
-    ipcRenderer.invoke(IPC_CHANNELS.proposeInvariantTest, invariantText) as Promise<AppState>,
+  proposeInvariantTest: (invariantText: string, target?: InvariantTargetDraft) =>
+    ipcRenderer.invoke(
+      IPC_CHANNELS.proposeInvariantTest,
+      invariantText,
+      target,
+    ) as Promise<AppState>,
   approveConstraintProposal: (id: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.approveConstraintProposal, id) as Promise<AppState>,
   rejectConstraintProposal: (id: string) =>
@@ -88,6 +94,11 @@ const bridge: JinBridge = {
     ipcRenderer.invoke(IPC_CHANNELS.replayVersion, versionId) as Promise<VersionReplay>,
   cancelAgent: () => ipcRenderer.invoke(IPC_CHANNELS.cancelAgent) as Promise<void>,
   getFileTree: () => ipcRenderer.invoke(IPC_CHANNELS.getFileTree) as Promise<FileNode>,
+  getArchitectureNode: (nodeId: string) =>
+    ipcRenderer.invoke(
+      IPC_CHANNELS.getArchitectureNode,
+      nodeId,
+    ) as Promise<ArchitectureNodeDetail | null>,
   readFile: (path: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.readFile, path) as Promise<FileContent>,
   openInExternalEditor: (path: string) =>

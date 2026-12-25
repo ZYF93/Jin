@@ -1,4 +1,4 @@
-import type { ArchEdgeDraft, ArchNodeDraft, L1Kind, NodeKind } from "../../../shared/arch/types";
+import type { ArchNodeDraft } from "../../../shared/arch/types";
 import type { LspFacts } from "../lsp/client";
 import type {
   CompletionOptions,
@@ -18,7 +18,50 @@ import { readFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import type { ScanResult } from "./scanner";
 import { stableIds } from "../ids/stable";
-import { presetFor } from "../../../shared/model-presets";
+import {
+  buildArchitectureScan,
+  buildCompactLayoutContext,
+  coversPrefix,
+  entityFiles,
+  facetDedupKey,
+  fileSetKey,
+  indexLspSymbols,
+  asArray,
+  cleanText,
+  extractL0Records,
+  isTruncationError,
+  modulePaths,
+  ownerModuleForFile,
+  parseDesignNodes,
+  parseL0Nodes,
+  repairParents,
+  type L0ParseDiagnostics,
+} from "./arch-parse";
+import {
+  estimateLspFeedTokens,
+  formatFileFacts,
+  l0StrategyMinLevel,
+  MAX_MEMBERS_PER_FILE,
+  planL0Input,
+  readProjectIntent,
+  L0_LEVEL_LABELS,
+  type L0InputLevel,
+} from "./l0-input";
+
+export {
+  buildL0InputText,
+  buildLspFactSlices,
+  estimateLspFeedTokens,
+  estimateTextTokens,
+  isTestFilePath,
+  planL0Input,
+  readProjectIntent,
+  sliceL0Text,
+  L0_LEVEL_LABELS,
+  type L0InputLevel,
+  type L0InputPlan,
+} from "./l0-input";
+export { isTruncationError, ownerModuleForFile, type L0ParseDiagnostics } from "./arch-parse";
 
 /**
  * The architecture scan is an LLM-authored design, produced in three focused
@@ -29,8 +72,10 @@ import { presetFor } from "../../../shared/model-presets";
  * Each round is a single structured call (small output → high success rate,
  * low token cost, no tool-loop re-sending history). The structural scan is
  * used only for facts (which files/imports/members exist) to ground the design
- * and rebuild edges. The authored nodes ARE the architecture: a file may map
- * to several nodes and several files may form one node — the model decides.
+ * and rebuild edges. The authored nodes ARE the architecture: several files
+ * may form one node, but a file belongs to exactly one L0 module (longest
+ * directory-prefix match) and one L1 entity — overlapping claims are
+ * de-duplicated deterministically instead of double-authoring the file.
  */
 
 /**
@@ -40,15 +85,52 @@ import { presetFor } from "../../../shared/model-presets";
  * are bounded by the token budget + pending queue, never by discarding
  * already-generated nodes.
  */
-const MAX_NODES_PER_ROUND = 1000;
-const MAX_RESPONSIBILITY = 280;
-const MAX_DOMAIN = 48;
-const MAX_SYMBOLS_PER_FILE = 24;
-const MAX_MEMBERS_PER_FILE = 12;
 /** Max files bundled into a single L1 authoring call (keeps prompts bounded). */
 const L1_BATCH_FILES = 40;
-/** Max L1 entities bundled into a single facets authoring call. */
-const FACET_BATCH_ENTITIES = 12;
+/** Hard entity cap per facets call (input guard; output budget splits first). */
+const FACET_BATCH_ENTITIES = 24;
+/**
+ * Facet batches are split by estimated OUTPUT budget, not entity count:
+ * 12 entities × 12 members cannot fit a 4k max_tokens answer and truncated
+ * every time. One facet JSON object (parent/name/kind/file + a sentence of
+ * responsibility) runs ~80 output tokens; an entity adds fixed overhead.
+ */
+export function estimateFacetOutputTokens(memberCount: number): number {
+  return 50 + Math.max(0, memberCount) * 80;
+}
+/** Output-token budget one facet batch may plan against (85% of maxTokens). */
+export function facetOutputBudget(maxTokens?: number): number {
+  const cap = Math.min(16_000, Math.max(800, maxTokens ?? 4_000));
+  return Math.floor(cap * 0.85);
+}
+/**
+ * Greedy facet batching by estimated output tokens. A single entity whose
+ * estimate alone exceeds the budget still goes alone (entities are atomic;
+ * truncation splitting cannot split one entity either — it lands pending).
+ */
+export function planFacetBatches<T extends { memberCount: number }>(
+  specs: readonly T[],
+  outputBudget: number,
+): T[][] {
+  const batches: T[][] = [];
+  let current: T[] = [];
+  let currentTokens = 0;
+  for (const spec of specs) {
+    const cost = estimateFacetOutputTokens(spec.memberCount);
+    if (
+      current.length > 0 &&
+      (currentTokens + cost > outputBudget || current.length >= FACET_BATCH_ENTITIES)
+    ) {
+      batches.push(current);
+      current = [];
+      currentTokens = 0;
+    }
+    current.push(spec);
+    currentTokens += cost;
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
 /**
  * There is deliberately no fixed round cap: round count scales with project
  * size (files / batch size). Cost is bounded by the token budget instead —
@@ -62,25 +144,6 @@ const MAX_SNIPPET_FILES_PER_BATCH = 8;
 const MAX_SNIPPET_BYTES = 2_000;
 /** A round is retried this many times before its layer is left partial. */
 const ROUND_ATTEMPTS = 3;
-/**
- * L0 input strategy (user decision): full LSP facts first, single message
- * first. Only when the full facts would exceed the input threshold do we
- * degrade — gradually, one detail layer at a time — and only when even the
- * coarsest level exceeds the threshold do we slice into multiple messages
- * (slice size derived from the threshold, not a fixed char count).
- *
- * Threshold = 60% of the model context window for the L0 input (system
- * prompt included). The remaining 40% is headroom for reasoning, the L0
- * JSON output and estimation error (chars/3 is rough); filling the window
- * to the brim is exactly how answers get truncated.
- */
-const L0_INPUT_CONTEXT_RATIO = 0.6;
-/** Conservative context assumption when neither settings nor presets know. */
-const L0_FALLBACK_CONTEXT_WINDOW = 32_768;
-/** Rough token estimate for code+Chinese text (conservative vs chars/3.5). */
-export function estimateTextTokens(text: string): number {
-  return Math.ceil(text.length / 3);
-}
 
 export interface ArchitectureDesignInput {
   root: string;
@@ -232,7 +295,13 @@ export function estimateArchitectureDesign(
 ): ArchDesignEstimate {
   const files = scan.files.length;
   const l1Rounds = Math.max(1, Math.ceil(files / L1_BATCH_FILES));
-  const facetRounds = Math.ceil(files / 2 / FACET_BATCH_ENTITIES);
+  // Facet rounds follow the output-budget batching: assume ~6 members per
+  // entity (entities approximated as files/2) against the default budget.
+  const facetEntitiesPerBatch = Math.max(
+    1,
+    Math.min(FACET_BATCH_ENTITIES, Math.floor(facetOutputBudget() / estimateFacetOutputTokens(6))),
+  );
+  const facetRounds = Math.ceil(files / 2 / facetEntitiesPerBatch);
   const plan = planL0Input(scan, options.lspFacts, {
     contextWindow: options.contextWindow,
     model: options.model,
@@ -243,7 +312,7 @@ export function estimateArchitectureDesign(
   const estimatedTokens =
     estimateLspFeedTokens(plan.slices, 2_000) +
     l1Rounds * (L1_BATCH_FILES * 160 + 4_000) +
-    facetRounds * (FACET_BATCH_ENTITIES * 220 + 3_000);
+    facetRounds * (facetEntitiesPerBatch * 220 + 3_000);
   return {
     files,
     l0Slices: plan.slices.length,
@@ -302,1018 +371,6 @@ export interface ArchitectureDesignResult {
   tokensUsed: number;
   tokenBudget: number;
   summary: string;
-}
-
-const L1_KINDS: ReadonlySet<string> = new Set<string>([
-  "component",
-  "hook",
-  "entity",
-  "service",
-  "repository",
-  "route",
-  "store",
-  "type",
-  "module",
-  "function",
-  "table",
-  "schema",
-  "config",
-  "document",
-  "method",
-  "field",
-  "property",
-  "section",
-]);
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function cleanText(value: unknown, max: number): string {
-  if (typeof value !== "string") return "";
-  return value.replace(/\s+/g, " ").trim().slice(0, max);
-}
-
-/** Normalize a project-relative path; reject absolute/escaping paths. */
-function relPath(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  // Tolerate common model drift: backticks/quotes around the path, Windows
-  // separators, a leading "./", duplicate slashes and a trailing slash
-  // ("src/" is how models most often write a directory).
-  let clean = value
-    .trim()
-    .replace(/^[`'"]+|[`'"]+$/g, "")
-    .trim();
-  clean = clean.replace(/\\/g, "/").replace(/\/{2,}/g, "/");
-  while (clean.startsWith("./")) clean = clean.slice(2);
-  clean = clean.replace(/\/+$/, "");
-  if (clean === ".") return ".";
-  if (!clean || clean.startsWith("/") || /^[A-Za-z]:\//.test(clean)) return null;
-  if (clean.split("/").some((part) => part === "" || part === "." || part === "..")) return null;
-  return clean;
-}
-
-/**
- * Path correction fallback: models often answer with a file path where a
- * directory is required, a path with its extension, or a unique suffix.
- * Correct only when the target is unambiguous — never invent structure.
- */
-function correctDirPath(value: string, dirSet: Set<string>): string | null {
-  if (dirSet.has(value)) return value;
-  const noExt = value.replace(/\.[^/.]+$/, "");
-  const candidates = [
-    value.includes("/") ? value.slice(0, value.lastIndexOf("/")) : ".",
-    noExt,
-    noExt.includes("/") ? noExt.slice(0, noExt.lastIndexOf("/")) : ".",
-  ];
-  for (const candidate of candidates) if (dirSet.has(candidate)) return candidate;
-  const suffix = [...dirSet].filter((dir) => dir === value || dir.endsWith(`/${value}`));
-  return suffix.length === 1 ? suffix[0] : null;
-}
-
-function correctFilePath(value: string, fileSet: Set<string>): string | null {
-  if (fileSet.has(value)) return value;
-  const suffix = [...fileSet].filter((file) => file.endsWith(`/${value}`));
-  if (suffix.length === 1) return suffix[0];
-  const base = value.split("/").pop() ?? value;
-  const byBase = [...fileSet].filter((file) => (file.split("/").pop() ?? file) === base);
-  return byBase.length === 1 ? byBase[0] : null;
-}
-
-/** Does an L0 directory prefix cover a file? "." is the project root. */
-function coversPrefix(prefix: string, filePath: string): boolean {
-  if (prefix === ".") return !filePath.includes("/");
-  return filePath === prefix || filePath.startsWith(`${prefix}/`);
-}
-
-function validKindFor(level: unknown, rawKind: unknown, structuralKind?: L1Kind): NodeKind {
-  const candidate = typeof rawKind === "string" ? rawKind : "";
-  if (level === "L0") {
-    return candidate === "layer" || candidate === "domain" || candidate === "module"
-      ? candidate
-      : "module";
-  }
-  if (level === "facet") {
-    return candidate === "method" ||
-      candidate === "field" ||
-      candidate === "property" ||
-      candidate === "section"
-      ? candidate
-      : "method";
-  }
-  if (L1_KINDS.has(candidate)) return candidate as NodeKind;
-  return structuralKind ?? "module";
-}
-
-function asArray(value: unknown): Array<Record<string, unknown>> {
-  return Array.isArray(value) ? value.filter(isRecord) : [];
-}
-
-function modulePaths(node: ArchNodeDraft): string[] {
-  const paths = new Set<string>();
-  const metaPaths = node.metadata?.paths;
-  if (Array.isArray(metaPaths)) {
-    for (const value of metaPaths) {
-      if (typeof value === "string" && value) paths.add(value);
-    }
-  }
-  if (node.path) paths.add(node.path);
-  return [...paths];
-}
-
-export interface L0ParseDiagnostics {
-  rawCount: number;
-  droppedNoRealPath: number;
-  droppedDuplicate: number;
-  missingResponsibility: number;
-  shape: string;
-}
-
-/**
- * Extract the module list from an L0 round answer, tolerating shape drift:
- * {"modules":[...]}, aliases (layers/domains/l0/items), a map keyed by module
- * name, nested {architecture:{modules:[...]}}, or a single module object.
- */
-function extractL0Records(raw: Record<string, unknown> | null): {
-  records: Array<Record<string, unknown>>;
-  shape: string;
-} {
-  if (!raw) return { records: [], shape: "no-response" };
-  const keys = ["modules", "layers", "domains", "l0", "items", "architecture", "result", "data"];
-  for (const key of keys) {
-    const value = raw[key];
-    if (Array.isArray(value)) return { records: value.filter(isRecord), shape: key };
-    if (isRecord(value)) {
-      const nested = extractL0Records(value);
-      if (nested.records.length > 0)
-        return { records: nested.records, shape: `${key}.${nested.shape}` };
-      const entries = Object.entries(value).filter(([, v]) => isRecord(v));
-      if (entries.length > 0) {
-        return {
-          records: entries.map(([name, v]) => ({ name, ...(v as Record<string, unknown>) })),
-          shape: `${key}-map`,
-        };
-      }
-    }
-  }
-  if (raw.paths !== undefined || raw.path !== undefined || raw.directories !== undefined) {
-    return { records: [raw], shape: "single-module" };
-  }
-  return { records: [], shape: `keys:${Object.keys(raw).slice(0, 8).join(",") || "empty"}` };
-}
-
-function firstText(raw: Record<string, unknown>, keys: string[], max: number): string {
-  for (const key of keys) {
-    const text = cleanText(raw[key], max);
-    if (text) return text;
-  }
-  return "";
-}
-
-/**
- * Parse L0 module records with drop diagnostics, so an empty result can say
- * WHY (no real directory path vs duplicates) instead of one opaque warning.
- * Field aliases (directories/description/...) are accepted; a module with a
- * real path but no responsibility is kept with an explicit placeholder and
- * counted as degraded — it must not nuke the whole layer.
- */
-function parseL0Nodes(
-  rawNodes: Array<Record<string, unknown>>,
-  dirSet: Set<string>,
-): { nodes: ArchNodeDraft[]; diagnostics: Omit<L0ParseDiagnostics, "shape"> } {
-  const nodes: ArchNodeDraft[] = [];
-  const seen = new Set<string>();
-  let droppedNoRealPath = 0;
-  let droppedDuplicate = 0;
-  let missingResponsibility = 0;
-  for (const raw of rawNodes) {
-    const rawPathValue =
-      raw.paths ??
-      raw.directories ??
-      raw.dirs ??
-      raw.folders ??
-      raw.path ??
-      raw.directory ??
-      raw.dir;
-    const rawPaths = Array.isArray(rawPathValue)
-      ? rawPathValue
-      : typeof rawPathValue === "string"
-        ? rawPathValue.split(",")
-        : [rawPathValue];
-    const paths = [
-      ...new Set(
-        rawPaths
-          .map((value) => relPath(value))
-          .map((value) => (value === null ? null : correctDirPath(value, dirSet)))
-          .filter((value): value is string => value !== null),
-      ),
-    ];
-    if (paths.length === 0) {
-      droppedNoRealPath += 1;
-      continue;
-    }
-    const name =
-      firstText(raw, ["name", "title", "label"], 64) ||
-      (paths[0] === "." ? "(root)" : (paths[0].split("/").filter(Boolean).pop() ?? paths[0]));
-    const dedupKey = name.toLowerCase();
-    if (seen.has(dedupKey)) {
-      droppedDuplicate += 1;
-      continue;
-    }
-    seen.add(dedupKey);
-    let responsibility = firstText(
-      raw,
-      ["responsibility", "description", "summary", "purpose", "role"],
-      MAX_RESPONSIBILITY,
-    );
-    const degraded = !responsibility;
-    if (degraded) {
-      missingResponsibility += 1;
-      responsibility = `目录模块 ${paths.join(", ")}（模型未给出职责说明，待重试补全 / model gave no responsibility; pending retry).`;
-    }
-    nodes.push({
-      id: stableIds.node("module", paths.length > 1 ? `group:${dedupKey}` : paths[0]),
-      level: "L0",
-      kind: validKindFor("L0", raw.kind),
-      parentId: null,
-      name,
-      path: paths[0],
-      file: "",
-      symbol: "",
-      responsibility,
-      intentId: null,
-      status: "active",
-      metadata: {
-        origin: "scan",
-        scanned: true,
-        // Degraded placeholders are not committed semantics: the next retry
-        // must re-author L0 instead of treating the placeholder as done.
-        semantic: !degraded,
-        paths,
-        ...(degraded ? { responsibilityMissing: true } : {}),
-        ...(typeof raw.domain === "string" && raw.domain.trim()
-          ? { domain: cleanText(raw.domain, MAX_DOMAIN).toLowerCase() }
-          : {}),
-      },
-    });
-    if (nodes.length >= MAX_NODES_PER_ROUND) break;
-  }
-  return {
-    nodes,
-    diagnostics: {
-      rawCount: rawNodes.length,
-      droppedNoRealPath,
-      droppedDuplicate,
-      missingResponsibility,
-    },
-  };
-}
-
-/**
- * Parse one round's raw JSON list into validated ArchNodeDrafts. L0 is a
- * directory module/domain/layer; L1 is a *semantic* entity that maps to one
- * or more source files; facets are exported members of an L1 entity.
- */
-function parseDesignNodes(
-  rawNodes: Array<Record<string, unknown>>,
-  level: "L0" | "L1" | "facet",
-  fileSet: Set<string>,
-  dirSet: Set<string>,
-  structuralByPath: Map<string, { kind: L1Kind }>,
-  knownParents?: Set<string>,
-): ArchNodeDraft[] {
-  const nodes: ArchNodeDraft[] = [];
-  if (level === "L0") {
-    return parseL0Nodes(rawNodes, dirSet).nodes;
-  }
-
-  if (level === "L1") {
-    const seen = new Set<string>();
-    for (const raw of rawNodes) {
-      const responsibility = cleanText(raw.responsibility, MAX_RESPONSIBILITY);
-      if (!responsibility) continue;
-      const name = cleanText(raw.name, 64);
-      if (!name || seen.has(name)) continue;
-      // An L1 entity maps to one or more real source files. Prefer the explicit
-      // `files` list; fall back to a single `path`/`parentPath` when the model
-      // omits `files` (older habits / weaker models). Keep the entity if at
-      // least one real file is named, so a single malformed list cannot nuke
-      // the whole L1 layer.
-      const rawFiles = Array.isArray(raw.files) ? raw.files : null;
-      const candidates: unknown[] = rawFiles ? [...rawFiles] : [raw.path, raw.file, raw.parentPath];
-      const files = [
-        ...new Set(
-          candidates
-            .map((value) => relPath(value))
-            .map((value) => (value === null ? null : correctFilePath(value, fileSet)))
-            .filter((value): value is string => value !== null),
-        ),
-      ];
-      if (files.length === 0) continue;
-      // The owning L0 module path (so L1s hang under the right L0). Validated
-      // against the authored L0 set; fall back to the containing directory.
-      const module = cleanText(raw.module, 128);
-      seen.add(name);
-      const kind = validKindFor("L1", raw.kind, structuralByPath.get(files[0])?.kind);
-      nodes.push({
-        id: stableIds.node("entity", name),
-        level: "L1",
-        kind,
-        parentId: null,
-        name,
-        path: files[0],
-        file: files[0],
-        symbol: "",
-        responsibility,
-        intentId: null,
-        status: "active",
-        metadata: {
-          origin: "scan",
-          scanned: true,
-          semantic: true,
-          files,
-          ...(module ? { module } : {}),
-          ...(typeof raw.domain === "string" && raw.domain.trim()
-            ? { domain: cleanText(raw.domain, MAX_DOMAIN).toLowerCase() }
-            : {}),
-        },
-      });
-      if (nodes.length >= MAX_NODES_PER_ROUND) break;
-    }
-    return nodes;
-  }
-
-  // facet
-  const knownParentsLower = knownParents
-    ? new Set([...knownParents].map((item) => item.toLowerCase()))
-    : null;
-  const seen = new Set<string>();
-  for (const raw of rawNodes) {
-    const responsibility = cleanText(raw.responsibility, MAX_RESPONSIBILITY);
-    if (!responsibility) continue;
-    const name = cleanText(raw.name, 64) || cleanText(raw.symbol, 64);
-    if (!name) continue;
-    // Facets are keyed by the L1 entity they belong to (raw.parent) plus the
-    // member name; the file is optional ground truth.
-    const parent = cleanText(raw.parent, 64);
-    if (!parent) continue;
-    // A facet must hang off a real L1 entity from the previous round; drop
-    // facets that name an unknown parent so the tree stays coherent.
-    if (knownParentsLower && !knownParentsLower.has(parent.toLowerCase())) continue;
-    const key = `${parent.toLowerCase()}|${name.toLowerCase()}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const parsedFile = relPath(raw.file) ?? "";
-    const file = parsedFile ? (correctFilePath(parsedFile, fileSet) ?? "") : "";
-    const symbol = typeof raw.symbol === "string" ? raw.symbol : "";
-    const kind = validKindFor("facet", raw.kind);
-    nodes.push({
-      id: stableIds.facet(stableIds.node("entity", parent), name),
-      level: "facet",
-      kind,
-      parentId: null,
-      name,
-      path: file,
-      file,
-      symbol,
-      responsibility,
-      intentId: null,
-      status: "active",
-      metadata: {
-        origin: "scan",
-        scanned: true,
-        semantic: true,
-        parent,
-      },
-    });
-    if (nodes.length >= MAX_NODES_PER_ROUND) break;
-  }
-  return nodes;
-}
-
-/**
- * Parent wiring: facet → its L1 entity (by name); L1 → the L0 directory that
- * contains its files; L0 → the containing L0 directory, else the system root.
- *
- * Facets are matched to L1 entities by the `metadata.parent` string the model
- * emitted. When that string does not hit the L1 name map exactly (case/whitespace
- * drift in the authored names), fall back to a case-insensitive lookup, then to
- * matching the facet's own `file` against the L1's file set. This keeps facets
- * attached to the right L1 instead of orphaning them at the system root.
- */
-function repairParents(nodes: ArchNodeDraft[], systemId: string): ArchNodeDraft[] {
-  const l0ByPath = new Map<string, ArchNodeDraft>();
-  const l0ByNameLower = new Map<string, ArchNodeDraft>();
-  const l1ByName = new Map<string, ArchNodeDraft>();
-  const l1ByFiles = new Map<string, ArchNodeDraft>();
-  const l1ByNameLower = new Map<string, ArchNodeDraft>();
-  for (const node of nodes) {
-    if (node.level === "L0") {
-      l0ByNameLower.set(node.name.toLowerCase(), node);
-      for (const path of modulePaths(node)) {
-        if (!l0ByPath.has(path)) l0ByPath.set(path, node);
-      }
-    } else if (node.level === "L1") {
-      l1ByName.set(node.name, node);
-      l1ByNameLower.set(node.name.toLowerCase(), node);
-      const files = node.metadata?.files;
-      if (Array.isArray(files)) {
-        for (const f of files) {
-          if (typeof f === "string" && !l1ByFiles.has(f)) l1ByFiles.set(f, node);
-        }
-      }
-      if (node.path) l1ByFiles.set(node.path, node);
-    }
-  }
-  const dirL0 = (path: string): ArchNodeDraft | null => {
-    if (!path.includes("/")) return l0ByPath.get(".") ?? null;
-    let dir = path.slice(0, path.lastIndexOf("/"));
-    while (dir) {
-      const match = l0ByPath.get(dir);
-      if (match) return match;
-      const next = dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : "";
-      if (!next) break;
-      dir = next;
-    }
-    return null;
-  };
-  const nodeFiles = (node: ArchNodeDraft): string[] => {
-    const meta = node.metadata;
-    if (Array.isArray(meta?.files) && meta.files.length > 0) {
-      return meta.files.filter((value): value is string => typeof value === "string");
-    }
-    return node.path ? [node.path] : [];
-  };
-  return nodes.map((node) => {
-    if (node.level === "facet") {
-      const parentName = typeof node.metadata?.parent === "string" ? node.metadata.parent : "";
-      const exact = l1ByName.get(parentName);
-      if (exact) return { ...node, parentId: exact.id };
-      const fuzzy = l1ByNameLower.get(parentName.toLowerCase());
-      if (fuzzy) return { ...node, parentId: fuzzy.id };
-      // Fall back to the facet's own file → the L1 entity that owns it.
-      const facetFile = node.file || node.path;
-      const byFile = facetFile ? l1ByFiles.get(facetFile) : undefined;
-      return { ...node, parentId: byFile ? byFile.id : systemId };
-    }
-    if (node.level === "L1") {
-      // Prefer the L0 module the entity explicitly named (by name or any of its
-      // directory paths); fall back to the L0 that contains the majority of its
-      // files.
-      const moduleName = node.metadata?.module;
-      if (typeof moduleName === "string" && moduleName) {
-        const byPath = l0ByPath.get(moduleName);
-        if (byPath) return { ...node, parentId: byPath.id };
-        const byName = l0ByNameLower.get(moduleName.toLowerCase());
-        if (byName) return { ...node, parentId: byName.id };
-      }
-      const files = nodeFiles(node);
-      let best: ArchNodeDraft | null = null;
-      const counts = new Map<string, number>();
-      for (const file of files) {
-        const match = dirL0(file);
-        if (!match) continue;
-        counts.set(match.id, (counts.get(match.id) ?? 0) + 1);
-      }
-      for (const [id, count] of counts) {
-        if (!best || count > (counts.get(best.id) ?? 0)) {
-          const found = nodes.find((candidate) => candidate.id === id);
-          if (found) best = found;
-        }
-      }
-      return { ...node, parentId: best ? best.id : systemId };
-    }
-    const parent = dirL0(node.path);
-    return { ...node, parentId: parent && parent.id !== node.id ? parent.id : systemId };
-  });
-}
-
-/**
- * Build the architecture scan from the LLM-authored design. The design nodes
- * ARE the architecture; the structural scan supplies facts and edges.
- */
-function buildArchitectureScan(structural: ScanResult, designed: ArchNodeDraft[]): ScanResult {
-  const systemNode =
-    structural.nodes.find((node) => node.kind === "system") ??
-    ({
-      id: stableIds.system("project"),
-      level: "L0",
-      kind: "system",
-      parentId: null,
-      name: "project",
-      path: "",
-      file: "",
-      symbol: "",
-      responsibility: "",
-      intentId: null,
-      status: "active",
-      metadata: { origin: "scan", scanned: true },
-    } as ArchNodeDraft);
-
-  const seen = new Set<string>();
-  const nodes: ArchNodeDraft[] = [systemNode];
-  for (const node of designed) {
-    if (seen.has(node.id)) continue;
-    seen.add(node.id);
-    nodes.push(node);
-  }
-  // External dependency packages are structural facts, not LLM semantics: the
-  // design never authors them, so preserve every structural external node and
-  // let it hang off the system root.
-  for (const node of structural.nodes) {
-    if (node.kind === "external" && !seen.has(node.id)) {
-      seen.add(node.id);
-      nodes.push(node);
-    }
-  }
-
-  // Map each source file to the L1 entity that owns it. An entity may span
-  // several files and a file may be shared, so build a file -> [L1] index and
-  // pick the first owner for display/edge purposes. L0 only covers files when
-  // no L1 owns them (a module acting as the owner of its contents).
-  const l1ByPath = new Map<string, ArchNodeDraft>();
-  const l0ByPath = new Map<string, ArchNodeDraft>();
-  const fileOwners = new Map<string, ArchNodeDraft[]>();
-  const authoredFacetKeys = new Set<string>();
-  for (const node of designed) {
-    if (node.level === "L0") {
-      for (const path of modulePaths(node)) {
-        if (!l0ByPath.has(path)) l0ByPath.set(path, node);
-      }
-    } else if (node.level === "L1") {
-      l1ByPath.set(node.path, node);
-      const files = node.metadata.files;
-      const list = Array.isArray(files)
-        ? (files.filter((value): value is string => typeof value === "string") as string[])
-        : [];
-      for (const file of list) {
-        const owners = fileOwners.get(file) ?? [];
-        owners.push(node);
-        fileOwners.set(file, owners);
-      }
-    } else if (node.level === "facet" && node.parentId) {
-      authoredFacetKeys.add(`${node.parentId}|${node.name.toLowerCase()}`);
-    }
-  }
-  // Preserve structural AST/LSP facets for authored L1 entities when the LLM
-  // facet pass skipped or omitted them, so the L1 inspector never drops to 0.
-  for (const node of structural.nodes) {
-    if (node.level !== "facet") continue;
-    const facetFile = node.file || node.path;
-    if (!facetFile) continue;
-    const owners = fileOwners.get(facetFile);
-    if (!owners || owners.length === 0) continue;
-    const owner = owners[0];
-    const key = `${owner.id}|${node.name.toLowerCase()}`;
-    if (authoredFacetKeys.has(key)) continue;
-    authoredFacetKeys.add(key);
-    const id = stableIds.facet(owner.id, `${node.kind}:${node.name}`);
-    if (seen.has(id)) continue;
-    seen.add(id);
-    nodes.push({ ...node, id, parentId: owner.id });
-  }
-  const nodeForFile = (path: string): ArchNodeDraft | null => {
-    const owners = fileOwners.get(path);
-    if (owners && owners.length > 0) return owners[0];
-    if (l1ByPath.has(path)) return l1ByPath.get(path)!;
-    if (!path.includes("/")) return l0ByPath.get(".") ?? null;
-    let dir = path.slice(0, path.lastIndexOf("/"));
-    while (dir) {
-      const match = l0ByPath.get(dir);
-      if (match) return match;
-      const next = dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : "";
-      if (!next) break;
-      dir = next;
-    }
-    return null;
-  };
-
-  const files = structural.files.map((file) => {
-    const cover = nodeForFile(file.path);
-    if (!cover || cover.level === "L0") return file;
-    const kind =
-      cover.kind === "method" || cover.kind === "field" || cover.kind === "property"
-        ? file.kind
-        : (cover.kind as L1Kind);
-    return { ...file, kind, responsibility: cover.responsibility || file.responsibility };
-  });
-
-  const nodeIds = new Set(nodes.map((node) => node.id));
-  const edgeKeys = new Set<string>();
-  const edges: ArchEdgeDraft[] = [];
-  const addEdge = (from: string, kind: ArchEdgeDraft["kind"], to: string): void => {
-    if (from === to || !nodeIds.has(from) || !nodeIds.has(to)) return;
-    const key = `${from}|${kind}|${to}`;
-    if (edgeKeys.has(key)) return;
-    edgeKeys.add(key);
-    edges.push({
-      id: stableIds.edge(from, kind, to),
-      from,
-      to,
-      kind,
-      metadata: { origin: "scan" },
-    });
-  };
-  for (const node of nodes) if (node.parentId) addEdge(node.parentId, "contains", node.id);
-  // depends_on edges: map each endpoint to an authored node when it is a file
-  // (via its L1/L0 owner); external packages keep their own structural node id.
-  const nodeForEndpoint = (id: string): string | null => {
-    const node = structural.nodes.find((candidate) => candidate.id === id);
-    if (!node) return null;
-    if (node.kind === "external") return node.id;
-    const owner = nodeForFile(node.path);
-    return owner ? owner.id : null;
-  };
-  for (const edge of structural.edges) {
-    if (edge.kind !== "depends_on") continue;
-    const fromNode = nodeForEndpoint(edge.from);
-    const toNode = nodeForEndpoint(edge.to);
-    if (fromNode && toNode) addEdge(fromNode, "depends_on", toNode);
-  }
-
-  return {
-    ...structural,
-    files,
-    nodes,
-    edges,
-    stats: { ...structural.stats, nodes: nodes.length, edges: edges.length },
-  };
-}
-
-function indexLspSymbols(lspFacts: LspFacts | undefined): Map<string, string[]> {
-  const symbolsByPath = new Map<string, string[]>();
-  for (const symbol of lspFacts?.symbols ?? []) {
-    const list = symbolsByPath.get(symbol.path) ?? [];
-    const entry = symbol.detail ? `${symbol.name} (${symbol.detail})` : symbol.name;
-    if (!list.includes(entry) && list.length < MAX_SYMBOLS_PER_FILE) list.push(entry);
-    symbolsByPath.set(symbol.path, list);
-  }
-  return symbolsByPath;
-}
-
-/**
- * Compact layout for L0 retries / very large projects: directory paths with
- * file counts only (depth <= 3), no per-file facts. A full layout prompt on a
- * big repo can crowd out the answer or truncate it; this keeps L0 answerable.
- */
-function buildCompactLayoutContext(
-  scan: ScanResult,
-  onlyPaths?: ReadonlySet<string>,
-  lspFacts?: LspFacts,
-): string {
-  const symbolsByPath = indexLspSymbols(lspFacts);
-  const byDir = new Map<string, { count: number; lsp: Set<string>; exports: Set<string> }>();
-  for (const file of scan.files) {
-    if (onlyPaths && !onlyPaths.has(file.path)) continue;
-    const parts = file.path.split("/");
-    const dir = parts.length === 1 ? "." : parts.slice(0, Math.min(3, parts.length - 1)).join("/");
-    const entry = byDir.get(dir) ?? {
-      count: 0,
-      lsp: new Set<string>(),
-      exports: new Set<string>(),
-    };
-    entry.count += 1;
-    // LSP facts must survive compaction: they are what the model summarizes
-    // L0 from. Sample per directory so a huge repo cannot crowd them out.
-    for (const sym of (symbolsByPath.get(file.path) ?? []).slice(0, 4)) entry.lsp.add(sym);
-    for (const exp of file.exports.slice(0, 3)) entry.exports.add(exp);
-    byDir.set(dir, entry);
-  }
-  return [...byDir.entries()]
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([dir, info]) => {
-      const parts = [`${dir}/ (${info.count} files)`];
-      if (info.lsp.size > 0) parts.push(`lsp: ${[...info.lsp].slice(0, 10).join(", ")}`);
-      else if (info.exports.size > 0)
-        parts.push(`exports: ${[...info.exports].slice(0, 8).join(", ")}`);
-      return parts.join(" | ");
-    })
-    .join("\n");
-}
-
-/** Test files are noise for L0 module design; excluded from L0 facts. */
-export function isTestFilePath(path: string): boolean {
-  return /(^|\/)(__tests__|tests?|specs?|fixtures?)(\/|$)|\.(test|spec)\.[^.]+$/i.test(path);
-}
-
-function dirOf(path: string): string {
-  return path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ".";
-}
-
-/**
- * Project intent (README head + package name/description). The L0 experiment
- * showed intent text is what lets the model see the trust/main line, so it
- * is kept at every degradation level. Bounded, read-only, best-effort.
- */
-export function readProjectIntent(root: string): string {
-  const parts: string[] = [];
-  for (const name of ["README.md", "README.zh-CN.md", "README.txt", "README"]) {
-    try {
-      const text = readFileSync(join(root, name), "utf8").trim();
-      if (text) {
-        parts.push(`README (${name}):\n${text.slice(0, 4_000)}`);
-        break;
-      }
-    } catch {
-      // absent is fine
-    }
-  }
-  try {
-    const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
-      name?: unknown;
-      description?: unknown;
-    };
-    const name = typeof pkg.name === "string" ? pkg.name : "";
-    const desc = typeof pkg.description === "string" ? pkg.description : "";
-    if (name || desc) parts.push(`package.json: ${name}${desc ? ` — ${desc}` : ""}`);
-  } catch {
-    // absent is fine
-  }
-  return parts.join("\n\n");
-}
-
-function formatFileFacts(
-  files: ScanResult["files"],
-  symbolsByPath: Map<string, string[]>,
-  level: 0 | 1 | 2 = 0,
-): string {
-  return files
-    .map((file) => {
-      if (level === 2) {
-        // Export/symbol names only — no imports, no members, no details.
-        const names = [
-          ...new Set(
-            [...file.exports, ...(symbolsByPath.get(file.path) ?? [])].map((n) =>
-              n.replace(/\s*\(.*\)$/, ""),
-            ),
-          ),
-        ];
-        return `${file.path} | names: ${names.slice(0, 8).join(", ") || "none"}`;
-      }
-      const doc = file.language === "markdown" || file.language === "text";
-      const parts = [
-        `${file.path} [${file.language}]`,
-        `${doc ? "headings" : "exports"}: ${file.exports.slice(0, 6).join(", ") || "none"}`,
-      ];
-      if (file.imports.length > 0)
-        parts.push(`${doc ? "links" : "imports"}: ${file.imports.slice(0, 4).join(", ")}`);
-      if (level === 0 && file.members.length > 0)
-        parts.push(
-          `${doc ? "sections" : "members"}: ${file.members
-            .slice(0, MAX_MEMBERS_PER_FILE)
-            .map((member) => member.name)
-            .join(", ")}`,
-        );
-      const lsp = symbolsByPath.get(file.path) ?? [];
-      if (lsp.length > 0) parts.push(`lsp: ${lsp.join(", ")}`);
-      return parts.join(" | ");
-    })
-    .join("\n");
-}
-
-/** Resolve a relative import specifier to a target directory (approx). */
-function importTargetDir(fromPath: string, specifier: string): string | null {
-  if (!specifier.startsWith(".")) return null;
-  const parts = dirOf(fromPath) === "." ? [] : dirOf(fromPath).split("/");
-  for (const seg of specifier.split("/")) {
-    if (seg === "." || seg === "") continue;
-    if (seg === "..") parts.pop();
-    else parts.push(seg.replace(/\.(ts|tsx|js|jsx|mts|cts|mjs|cjs|json)$/, ""));
-  }
-  parts.pop(); // file basename -> its directory
-  return parts.length > 0 ? parts.join("/") : ".";
-}
-
-/**
- * L0 input degradation levels. Full facts first; each level filters one
- * more detail layer instead of jumping straight to the coarsest sketch:
- *   0 full        per-file exports/imports/members/LSP symbols
- *   1 no-members  per-file exports/imports/LSP symbols
- *   2 names-only  per-file export+symbol names
- *   3 dir-agg     per-directory aggregated names + dependency counts +
- *                 representative files
- *   4 dir-tree    directory tree + file counts (+ intent)
- * Project intent (README/package) is kept at every level; test files are
- * excluded from facts at every level (counted in headers only).
- */
-export type L0InputLevel = 0 | 1 | 2 | 3 | 4;
-export const L0_LEVEL_LABELS: Record<L0InputLevel, string> = {
-  0: "全量（每文件 exports/imports/members/LSP 符号）",
-  1: "去 members（每文件 exports/imports/LSP 符号）",
-  2: "仅名字（每文件导出/符号名）",
-  3: "目录聚合（导出名+依赖计数+代表文件）",
-  4: "目录树（目录+文件计数）",
-};
-
-export function buildL0InputText(
-  scan: ScanResult,
-  lspFacts: LspFacts | undefined,
-  level: L0InputLevel,
-  onlyPaths?: ReadonlySet<string>,
-  intent?: string,
-): string {
-  const symbolsByPath = indexLspSymbols(lspFacts);
-  const byDir = new Map<string, ScanResult["files"]>();
-  const testCountByDir = new Map<string, number>();
-  for (const file of scan.files) {
-    if (onlyPaths && !onlyPaths.has(file.path)) continue;
-    const dir = dirOf(file.path);
-    if (isTestFilePath(file.path)) {
-      testCountByDir.set(dir, (testCountByDir.get(dir) ?? 0) + 1);
-      if (!byDir.has(dir)) byDir.set(dir, []);
-      continue;
-    }
-    const list = byDir.get(dir) ?? [];
-    list.push(file);
-    byDir.set(dir, list);
-  }
-  const dirs = [...byDir.entries()].sort((a, b) => a[0].localeCompare(b[0]));
-  const blocks: string[] = [];
-  if (intent?.trim()) blocks.push(`## Project intent\n${intent.trim()}`);
-  for (const [dir, files] of dirs) {
-    const tests = testCountByDir.get(dir) ?? 0;
-    const header = `## ${dir}/ (${files.length} files${tests ? `, ${tests} test files omitted` : ""})`;
-    if (level <= 2) {
-      blocks.push(
-        files.length
-          ? `${header}\n${formatFileFacts(files, symbolsByPath, level as 0 | 1 | 2)}`
-          : header,
-      );
-    } else if (level === 3) {
-      const names = new Set<string>();
-      const deps = new Map<string, number>();
-      for (const file of files) {
-        for (const n of file.exports) names.add(n);
-        for (const sym of symbolsByPath.get(file.path) ?? [])
-          names.add(sym.replace(/\s*\(.*\)$/, ""));
-        for (const imp of file.imports) {
-          const target = importTargetDir(file.path, imp);
-          if (target && target !== dir) deps.set(target, (deps.get(target) ?? 0) + 1);
-        }
-      }
-      const reps = [...files]
-        .sort((a, b) => {
-          const entry = (f: ScanResult["files"][number]) =>
-            /(^|\/)(index|main|app)\.[^.]+$/.test(f.path) ? 0 : 1;
-          return entry(a) - entry(b) || b.bytes - a.bytes;
-        })
-        .slice(0, 3)
-        .map((f) => f.path);
-      const parts = [header];
-      if (reps.length) parts.push(`representative: ${reps.join(", ")}`);
-      if (names.size) parts.push(`names: ${[...names].slice(0, 24).join(", ")}`);
-      if (deps.size)
-        parts.push(
-          `depends-on: ${[...deps.entries()]
-            .sort((a, b) => b[1] - a[1])
-            .slice(0, 8)
-            .map(([d, n]) => `${d}×${n}`)
-            .join(", ")}`,
-        );
-      blocks.push(parts.join("\n"));
-    } else {
-      blocks.push(header);
-    }
-  }
-  return blocks.join("\n\n");
-}
-
-/** Split text into slices of at most maxChars, by block then by line. */
-export function sliceL0Text(text: string, maxChars: number): string[] {
-  if (text.length <= maxChars) return [text];
-  const slices: string[] = [];
-  let current = "";
-  const pushLine = (line: string): void => {
-    if (line.length > maxChars) {
-      if (current) slices.push(current);
-      current = "";
-      for (let i = 0; i < line.length; i += maxChars) slices.push(line.slice(i, i + maxChars));
-      return;
-    }
-    if (current && current.length + line.length + 1 > maxChars) {
-      slices.push(current);
-      current = line;
-    } else {
-      current = current ? `${current}\n${line}` : line;
-    }
-  };
-  for (const block of text.split("\n\n")) {
-    if (block.length <= maxChars) {
-      if (current && current.length + block.length + 2 > maxChars) {
-        slices.push(current);
-        current = block;
-      } else {
-        current = current ? `${current}\n\n${block}` : block;
-      }
-    } else {
-      for (const line of block.split("\n")) pushLine(line);
-    }
-  }
-  if (current) slices.push(current);
-  return slices.length > 0 ? slices : [""];
-}
-
-/**
- * Full LSP fact slices (level 0), kept for callers/tests that slice by an
- * explicit char bound. The L0 round itself goes through planL0Input.
- */
-export function buildLspFactSlices(
-  scan: ScanResult,
-  lspFacts: LspFacts | undefined,
-  onlyPaths?: ReadonlySet<string>,
-  maxChars: number = Number.MAX_SAFE_INTEGER,
-): string[] {
-  return sliceL0Text(buildL0InputText(scan, lspFacts, 0, onlyPaths), maxChars);
-}
-
-export interface L0InputPlan {
-  level: L0InputLevel;
-  levelLabel: string;
-  text: string;
-  /** 1 entry = single message; >1 only when even level 4 overflows. */
-  slices: string[];
-  /** Estimated input tokens (system prompt included). */
-  estimatedTokens: number;
-  contextWindow: number;
-  contextWindowAssumed: boolean;
-  /** Input token threshold (60% of context window). */
-  thresholdTokens: number;
-}
-
-/**
- * Choose the L0 input level: full facts first, degrade one level at a time
- * only while the estimate exceeds 60% of the context window. Context comes
- * from provider settings, else the model preset table, else a conservative
- * 32k assumption (flagged, never silently presented as known). Slicing into
- * multiple messages happens only when the coarsest level still overflows;
- * slice size is derived from the threshold.
- */
-/** Starting degradation level for each L0 input strategy setting. */
-export function l0StrategyMinLevel(
-  strategy: "full" | "balanced" | "frugal" | undefined,
-): L0InputLevel {
-  return strategy === "frugal" ? 3 : strategy === "balanced" ? 2 : 0;
-}
-
-export function planL0Input(
-  scan: ScanResult,
-  lspFacts: LspFacts | undefined,
-  options: {
-    onlyPaths?: ReadonlySet<string>;
-    contextWindow?: number;
-    model?: string;
-    intent?: string;
-    systemChars?: number;
-    /** Start degradation at this level (retry after truncation/oversize). */
-    minLevel?: L0InputLevel;
-  } = {},
-): L0InputPlan {
-  const preset = options.model ? presetFor(options.model) : null;
-  const known =
-    typeof options.contextWindow === "number" && options.contextWindow > 0
-      ? options.contextWindow
-      : preset?.contextWindow;
-  const contextWindow = known ?? L0_FALLBACK_CONTEXT_WINDOW;
-  const thresholdTokens = Math.floor(contextWindow * L0_INPUT_CONTEXT_RATIO);
-  const systemChars = options.systemChars ?? 2_000;
-  let text = "";
-  let level: L0InputLevel = 4;
-  for (let l = options.minLevel ?? 0; l <= 4; l += 1) {
-    level = l as L0InputLevel;
-    text = buildL0InputText(scan, lspFacts, level, options.onlyPaths, options.intent);
-    if (estimateTextTokens(text) + Math.ceil(systemChars / 3) <= thresholdTokens) break;
-  }
-  const estimatedTokens = estimateTextTokens(text) + Math.ceil(systemChars / 3);
-  const slices =
-    estimatedTokens <= thresholdTokens
-      ? [text]
-      : sliceL0Text(text, Math.max(1_000, thresholdTokens * 3 - systemChars - 1_000));
-  return {
-    level,
-    levelLabel: L0_LEVEL_LABELS[level],
-    text,
-    slices,
-    estimatedTokens,
-    contextWindow,
-    contextWindowAssumed: !known,
-    thresholdTokens,
-  };
-}
-
-/**
- * Estimated token cost of feeding `slices` over multiple turns. Chat APIs
- * are stateless, so turn k re-sends slices 1..k plus acks: prompt cost is
- * the sum of history prefixes, not just the fact total. Chars/3 is a rough
- * code+Chinese average; the hard stop remains the real usage budget.
- */
-export function estimateLspFeedTokens(slices: string[], systemChars: number): number {
-  let history = systemChars;
-  let total = 0;
-  for (const slice of slices) {
-    history += slice.length + 200; // slice + instruction/ack overhead
-    total += Math.ceil(history / 3) + 120; // prompt prefix + short ack/final share
-  }
-  return total + 2_000; // final L0 JSON output allowance
 }
 
 export async function runArchitectureDesignAgent(
@@ -1445,6 +502,12 @@ export async function runArchitectureDesignAgent(
       maxTokens?: number;
       onCall?: () => void;
       onError?: (message: string, callsUsed: number) => void;
+      /**
+       * Fired when the round's answer was truncated by the output limit.
+       * runRound stops immediately (no same-size retry, no failure record);
+       * the caller splits the batch and continues, or records the leaf.
+       */
+      onTruncated?: (message: string) => void;
     } = {},
   ): Promise<Record<string, unknown> | null> => {
     let lastError = "";
@@ -1480,6 +543,10 @@ export async function runArchitectureDesignAgent(
         if (input.signal.aborted) return null;
         lastError = error instanceof Error ? error.message : String(error);
         options.onError?.(lastError, callsUsed);
+        if (isTruncationError(error)) {
+          options.onTruncated?.(lastError);
+          return null;
+        }
         if (callsUsed >= attemptCap) {
           if (options.recordFailure !== false) {
             failedRounds.push(label);
@@ -1927,12 +994,22 @@ export async function runArchitectureDesignAgent(
   // behind lands in the pending queue for resume.
   emitProgress({ stage: "l1", current: 0, total: 0 });
   const symbolsByPath = indexLspSymbols(input.lspFacts);
-  const filesForModule = (module: ArchNodeDraft): string[] => {
-    const prefixes = modulePaths(module);
-    return input.scan.files
-      .filter((file) => prefixes.some((prefix) => coversPrefix(prefix, file.path)))
+  // A file belongs to exactly one module: the longest-prefix owner.
+  // Overlapping modules (src + src/billing) no longer both batch the
+  // nested files and double-author them.
+  const filesForModule = (module: ArchNodeDraft): string[] =>
+    input.scan.files
+      .filter((file) => ownerModuleForFile(l0Nodes, file.path) === module)
       .map((file) => file.path);
-  };
+  // Cross-batch entity file-set de-dup, seeded with committed L1 entities:
+  // first claim wins, later entities keep only their unclaimed files.
+  const claimedL1Files = new Set<string>();
+  const seenL1FileSets = new Set<string>();
+  for (const node of l1Nodes) {
+    const files = entityFiles(node);
+    for (const file of files) claimedL1Files.add(file);
+    if (files.length > 0) seenL1FileSets.add(fileSetKey(files));
+  }
   const ingestL1 = (
     raw: Record<string, unknown> | null,
     fallbackModule: ArchNodeDraft | null,
@@ -1947,6 +1024,13 @@ export async function runArchitectureDesignAgent(
     let added = 0;
     for (const node of parsed) {
       if (l1Names.has(node.name)) continue;
+      const unclaimed = entityFiles(node).filter((file) => !claimedL1Files.has(file));
+      if (unclaimed.length === 0 || seenL1FileSets.has(fileSetKey(unclaimed))) continue;
+      seenL1FileSets.add(fileSetKey(unclaimed));
+      for (const file of unclaimed) claimedL1Files.add(file);
+      node.metadata.files = unclaimed;
+      node.path = unclaimed[0];
+      node.file = unclaimed[0];
       if (!node.metadata.module && fallbackModule) node.metadata.module = fallbackModule.name;
       l1Nodes.push(node);
       l1Names.add(node.name);
@@ -1983,16 +1067,13 @@ export async function runArchitectureDesignAgent(
       });
     }
   }
-  // Ungrouped files: real files not under any authored L0, chunked the same way.
-  const coveredPrefixes = new Set<string>();
-  for (const module of l0Nodes)
-    for (const prefix of modulePaths(module)) coveredPrefixes.add(prefix);
+  // Ungrouped files: real files with no longest-prefix L0 owner.
   const ungroupedFiles = (l0GateBlocked ? [] : input.scan.files)
     .filter(
       (file) =>
         !committedL1Files.has(file.path) &&
         !l1Attempted(file.path) &&
-        ![...coveredPrefixes].some((prefix) => coversPrefix(prefix, file.path)),
+        ownerModuleForFile(l0Nodes, file.path) === null,
     )
     .map((file) => file.path);
   for (let i = 0; i < ungroupedFiles.length; i += L1_BATCH_FILES) {
@@ -2047,6 +1128,7 @@ export async function runArchitectureDesignAgent(
       const snippet = readSnippet(file.path);
       if (snippet) snippets[file.path] = snippet;
     }
+    let truncatedMessage = "";
     const raw = await runRound(
       `L1/${batch.label}`,
       l1Prompt,
@@ -2071,7 +1153,12 @@ export async function runArchitectureDesignAgent(
         null,
         2,
       ),
-      { recordFailure: batch.files.length <= 10 },
+      {
+        recordFailure: batch.files.length <= 10,
+        onTruncated: (message) => {
+          truncatedMessage = message;
+        },
+      },
     );
     if (raw) {
       ingestL1(raw, batch.modules.length === 1 ? batch.modules[0] : null);
@@ -2092,6 +1179,24 @@ export async function runArchitectureDesignAgent(
       return;
     }
     if (input.signal.aborted || budgetExhausted) {
+      pending.l1Files.push(...batch.files);
+      return;
+    }
+    if (truncatedMessage) {
+      // Output truncation: split and continue smaller right away, down to
+      // a single file. A single-file truncation cannot split further —
+      // record it and queue the file pending instead of retrying forever.
+      if (batch.files.length > 1) {
+        warnings.push(
+          `L1/${batch.label} 输出被截断（finishReason），${batch.files.length} 个文件拆批续跑。/ L1 batch truncated; splitting ${batch.files.length} file(s) and continuing.`,
+        );
+        const mid = Math.ceil(batch.files.length / 2);
+        await runL1Batch({ ...batch, files: batch.files.slice(0, mid) });
+        await runL1Batch({ ...batch, files: batch.files.slice(mid) });
+        return;
+      }
+      failedRounds.push(`L1/${batch.label}`);
+      warnings.push(`L1/${batch.label} 单文件输出仍被截断，已进 pending：${truncatedMessage}`);
       pending.l1Files.push(...batch.files);
       return;
     }
@@ -2227,6 +1332,8 @@ export async function runArchitectureDesignAgent(
     kind: string;
     files: string[];
     members: string;
+    /** Unique (file, member) count — drives output-budget batching. */
+    memberCount: number;
   }
   const facetSpecs: FacetEntitySpec[] = [];
   const entitiesWithFacets = new Set(
@@ -2252,76 +1359,134 @@ export async function runArchitectureDesignAgent(
     const files = [...new Set([...metaFiles, ...(entity.file ? [entity.file] : [])])];
     if (files.length === 0) continue;
     const present = new Set(files);
+    const memberKeys = new Set<string>();
     const members = input.scan.files
       .filter((file) => present.has(file.path))
       .map((file) => {
-        const ast = file.members.slice(0, MAX_MEMBERS_PER_FILE).map((m) => `${m.name}:${m.kind}`);
+        const astMembers = file.members.slice(0, MAX_MEMBERS_PER_FILE);
+        const ast = astMembers.map((m) => `${m.name}:${m.kind}`);
         const lsp = symbolsByPath.get(file.path) ?? [];
+        for (const m of astMembers) memberKeys.add(`${file.path}|${m.name.toLowerCase()}`);
+        for (const sym of lsp)
+          memberKeys.add(`${file.path}|${sym.replace(/\s*\(.*\)$/, "").toLowerCase()}`);
         if (ast.length === 0 && lsp.length === 0) return "";
         return `${file.path} -> members: ${ast.join(", ") || "none"}${lsp.length ? ` | lsp: ${lsp.join(", ")}` : ""}`;
       })
       .filter(Boolean)
       .join("\n");
     if (!members) continue;
-    facetSpecs.push({ name: entity.name, kind: entity.kind, files, members });
+    facetSpecs.push({
+      name: entity.name,
+      kind: entity.kind,
+      files,
+      members,
+      memberCount: memberKeys.size,
+    });
   }
-  const facetBatches: FacetEntitySpec[][] = [];
-  for (let i = 0; i < facetSpecs.length; i += FACET_BATCH_ENTITIES) {
-    facetBatches.push(facetSpecs.slice(i, i + FACET_BATCH_ENTITIES));
-  }
+  // Split by estimated output budget (maxTokens), not a fixed entity
+  // count: member-heavy entities get smaller batches, member-light ones
+  // pack denser, and no batch plans an answer that cannot fit.
+  const facetBatches = planFacetBatches(facetSpecs, facetOutputBudget(input.maxTokens));
   let facetBatchesDone = 0;
-  emitProgress({ stage: "facets", current: 0, total: facetBatches.length });
-  const facetJobs = facetBatches.map(
-    (batch) => async (): Promise<Record<string, unknown> | null> => {
+  let facetBatchesTotal = facetBatches.length;
+  emitProgress({ stage: "facets", current: 0, total: facetBatchesTotal });
+  // (file, member) identity across all batches, seeded with existing facets.
+  const knownFacetKeys = new Set(
+    facetNodes.map((node) =>
+      facetDedupKey(
+        node.file || node.path,
+        node.name,
+        typeof node.metadata?.parent === "string" ? node.metadata.parent : "",
+      ),
+    ),
+  );
+  const runFacetBatch = async (batch: FacetEntitySpec[]): Promise<void> => {
+    if (input.signal.aborted || budgetExhausted) {
+      pending.facetEntities.push(...batch.map((item) => item.name));
+      return;
+    }
+    const label = `facets/${batch.map((item) => item.name).join(",")}`;
+    const facetPrompt = systemPrompt(
+      `You design facets: the key members (methods/fields/properties for code, sections for documents) for each L1 entity listed. For each member present in the entity's LSP/AST members or document sections, write one concrete sentence on what it does and set "parent" to the exact L1 entity "name". Output strict JSON: {"facets":[{"parent":"…","name":"…","kind":"method|field|property|section","file":"…","responsibility":"…"}]}. Only use members present in the input.`,
+    );
+    let truncatedMessage = "";
+    let lastError = "";
+    const raw = await runRound(
+      label,
+      facetPrompt,
+      JSON.stringify(
+        { entities: batch.map(({ memberCount: _memberCount, ...spec }) => spec) },
+        null,
+        2,
+      ),
+      {
+        recordFailure: false,
+        onTruncated: (message) => {
+          truncatedMessage = message;
+        },
+        onError: (message) => {
+          lastError = message;
+        },
+      },
+    );
+    if (!raw) {
       if (input.signal.aborted || budgetExhausted) {
         pending.facetEntities.push(...batch.map((item) => item.name));
-        return null;
+        return;
       }
-      const facetPrompt = systemPrompt(
-        `You design facets: the key members (methods/fields/properties for code, sections for documents) for each L1 entity listed. For each member present in the entity's LSP/AST members or document sections, write one concrete sentence on what it does and set "parent" to the exact L1 entity "name". Output strict JSON: {"facets":[{"parent":"…","name":"…","kind":"method|field|property|section","file":"…","responsibility":"…"}]}. Only use members present in the input.`,
-      );
-      const raw = await runRound(
-        `facets/${batch.map((item) => item.name).join(",")}`,
-        facetPrompt,
-        JSON.stringify({ entities: batch }, null, 2),
-      );
-      if (!raw) {
-        pending.facetEntities.push(...batch.map((item) => item.name));
-        return null;
+      if (truncatedMessage && batch.length > 1) {
+        // Output truncation: split the entity batch and continue smaller.
+        warnings.push(
+          `${label} 输出被截断（finishReason），${batch.length} 个实体拆批续跑。/ Facet batch truncated; splitting ${batch.length} entit(ies) and continuing.`,
+        );
+        facetBatchesTotal += 1;
+        const mid = Math.ceil(batch.length / 2);
+        await runFacetBatch(batch.slice(0, mid));
+        await runFacetBatch(batch.slice(mid));
+        return;
       }
-      const known = new Set(
-        facetNodes.map(
-          (node) =>
-            `${typeof node.metadata?.parent === "string" ? node.metadata.parent.toLowerCase() : ""}|${node.name.toLowerCase()}`,
-        ),
+      failedRounds.push(label);
+      warnings.push(
+        truncatedMessage
+          ? `${label} 单实体输出仍被截断，已进 pending：${truncatedMessage}`
+          : `${label} round failed: ${lastError}`,
       );
-      for (const node of parseDesignNodes(
-        asArray(raw.facets),
-        "facet",
-        fileSet,
-        dirSet,
-        structuralByPath,
-        l1Names,
-      )) {
-        const key = `${typeof node.metadata?.parent === "string" ? node.metadata.parent.toLowerCase() : ""}|${node.name.toLowerCase()}`;
-        if (known.has(key)) continue;
-        known.add(key);
-        facetNodes.push(node);
-      }
-      for (const item of batch) attempted.facetEntities[item.name] = facetSignature(item.files);
-      facetBatchesDone += 1;
-      // Checkpoint after each facet batch: a crash/close mid-facets must
-      // not lose the facet progress already paid for.
-      await commitProgress([...l0Nodes, ...l1Nodes, ...facetNodes], false);
-      emitProgress({
-        stage: "facets",
-        current: facetBatchesDone,
-        total: facetBatches.length,
-        detail: batch.map((item) => item.name).join(", "),
-      });
-      return raw;
-    },
-  );
+      pending.facetEntities.push(...batch.map((item) => item.name));
+      return;
+    }
+    for (const node of parseDesignNodes(
+      asArray(raw.facets),
+      "facet",
+      fileSet,
+      dirSet,
+      structuralByPath,
+      l1Names,
+    )) {
+      const key = facetDedupKey(
+        node.file || node.path,
+        node.name,
+        typeof node.metadata?.parent === "string" ? node.metadata.parent : "",
+      );
+      if (knownFacetKeys.has(key)) continue;
+      knownFacetKeys.add(key);
+      facetNodes.push(node);
+    }
+    for (const item of batch) attempted.facetEntities[item.name] = facetSignature(item.files);
+    facetBatchesDone += 1;
+    // Checkpoint after each facet batch: a crash/close mid-facets must
+    // not lose the facet progress already paid for.
+    await commitProgress([...l0Nodes, ...l1Nodes, ...facetNodes], false);
+    emitProgress({
+      stage: "facets",
+      current: facetBatchesDone,
+      total: facetBatchesTotal,
+      detail: batch.map((item) => item.name).join(", "),
+    });
+  };
+  const facetJobs = facetBatches.map((batch) => async (): Promise<null> => {
+    await runFacetBatch(batch);
+    return null;
+  });
   await runParallel(facetJobs);
 
   // Complete means: not cancelled, an L0 layer exists, every round that ran

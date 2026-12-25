@@ -5,16 +5,16 @@ import { normalizeProjectPath } from "./path-safety";
 import { rewriteWithRtk, rtkPathEnv, type RtkRewrite } from "./rtk";
 import {
   buildSandboxEnv,
-  detectNetworkIsolation,
   diffWorkspaceWrites,
   snapshotWorkspaceWrites,
-  wrapWithNetworkIsolation,
+  wrapSandboxedCommand,
+  type FilesystemIsolation,
   type NetworkIsolation,
   type SandboxOptions,
   type WorkspaceWriteSnapshot,
 } from "./sandbox";
 
-export type { NetworkIsolation, SandboxOptions } from "./sandbox";
+export type { FilesystemIsolation, NetworkIsolation, SandboxOptions } from "./sandbox";
 
 export const DEFAULT_SHELL_TIMEOUT_MS = 15_000;
 export const MAX_SHELL_TIMEOUT_MS = 600_000;
@@ -39,7 +39,9 @@ export interface ShellRunInput {
    * workspace, best-effort network isolation, and post-run write-scope
    * detection. `true` = escape detection only; pass `allowedPaths` to also
    * flag writes outside the approved scope. See sandbox.ts for the honest
-   * limits (detection, not prevention; Windows has no network isolation).
+   * limits (writes outside the workspace are prevented where the platform
+   * allows — Linux mount namespace/bwrap, macOS sandbox-exec — and only
+   * detected on Windows; inside-workspace scope is always detection).
    */
   sandbox?: boolean | SandboxOptions;
 }
@@ -47,6 +49,8 @@ export interface ShellRunInput {
 export interface ShellSandboxReport {
   /** Isolation level actually achieved, never assumed. */
   networkIsolation: NetworkIsolation;
+  /** Write-prevention level actually achieved ("none" = detection only). */
+  filesystemIsolation: FilesystemIsolation;
   /** Paths the command created/modified/deleted (bounded, sorted). */
   changedPaths: string[];
   /**
@@ -87,6 +91,8 @@ export interface ShellAuditEntry {
   sandbox?: boolean;
   /** Isolation level actually achieved under sandbox mode. */
   networkIsolation?: NetworkIsolation;
+  /** Write-prevention level actually achieved under sandbox mode. */
+  filesystemIsolation?: FilesystemIsolation;
   /** Write-scope violations detected after the command (sandbox mode). */
   writeViolations?: string[];
 }
@@ -295,10 +301,14 @@ export async function runShell(input: ShellRunInput): Promise<ShellRunResult> {
   const baseArgs = isWindows ? ["/d", "/s", "/c", command] : ["-c", command];
   const sandboxOptions: SandboxOptions | null =
     input.sandbox === true ? {} : input.sandbox ? input.sandbox : null;
-  const networkIsolation: NetworkIsolation = sandboxOptions ? detectNetworkIsolation() : "none";
   const wrapped = sandboxOptions
-    ? wrapWithNetworkIsolation(baseExecutable, baseArgs, networkIsolation)
-    : { executable: baseExecutable, args: baseArgs };
+    ? wrapSandboxedCommand(baseExecutable, baseArgs, input.root)
+    : {
+        executable: baseExecutable,
+        args: baseArgs,
+        networkIsolation: "none" as NetworkIsolation,
+        filesystemIsolation: "none" as FilesystemIsolation,
+      };
   // Snapshot before spawn so the post-run diff sees exactly this command's
   // writes (build-output dirs and .jin are excluded inside the snapshot).
   const writesBefore: WorkspaceWriteSnapshot | null = sandboxOptions
@@ -332,7 +342,8 @@ export async function runShell(input: ShellRunInput): Promise<ShellRunResult> {
           sandboxOptions.allowedPaths,
         );
         sandboxReport = {
-          networkIsolation,
+          networkIsolation: wrapped.networkIsolation,
+          filesystemIsolation: wrapped.filesystemIsolation,
           changedPaths: diff.changedPaths,
           writeViolations: diff.violations,
           writeScanTruncated: diff.truncated,
@@ -350,6 +361,7 @@ export async function runShell(input: ShellRunInput): Promise<ShellRunResult> {
           ? {
               sandbox: true,
               networkIsolation: sandboxReport.networkIsolation,
+              filesystemIsolation: sandboxReport.filesystemIsolation,
               ...(sandboxReport.writeViolations.length > 0
                 ? { writeViolations: sandboxReport.writeViolations }
                 : {}),
@@ -405,7 +417,11 @@ export function shellResultText(result: ShellRunResult): string {
   const sandboxLines: string[] = [];
   if (result.sandbox) {
     sandboxLines.push(
-      `sandbox: network isolation ${result.sandbox.networkIsolation}` +
+      `sandbox: network isolation ${result.sandbox.networkIsolation} · ` +
+        `filesystem isolation ${result.sandbox.filesystemIsolation}` +
+        (result.sandbox.filesystemIsolation === "none"
+          ? " (writes outside the workspace are detected, not prevented on this platform)"
+          : " (writes outside the workspace are blocked read-only)") +
         (result.sandbox.writeScanTruncated ? " · write scan truncated (partial detection)" : ""),
     );
     if (result.sandbox.writeViolations.length > 0) {

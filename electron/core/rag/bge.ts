@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -7,8 +7,9 @@ import { fileURLToPath } from "node:url";
  *
  * The ONNX weights and vocabulary live in `electron/core/rag/assets/` and are
  * unpacked alongside the app at build time. They are loaded lazily on first
- * use; when the model file is missing the caller silently falls back to the
- * feature-hash vector in `tokens.ts`.
+ * use; when the model file is missing or is an unpulled LFS pointer the
+ * caller falls back to the feature-hash vector in `tokens.ts` and reports
+ * the degradation (see `bgeModelStatus` and the settings data page).
  *
  * The tokenizer is a minimal BERT (WordPiece) implementation built from
  * `vocab.txt`. It is byte-identical to the HuggingFace tokenizer for the
@@ -150,8 +151,13 @@ export function bgePipeline(): Promise<BgePipeline> {
 
 async function loadBgeModel(): Promise<BgePipeline> {
   const modelPath = modelAssetPath();
-  if (!existsSync(modelPath)) {
-    throw new Error(`BGE model asset missing at ${modelPath}; reinstall Jin.`);
+  const status = bgeModelStatus(modelPath);
+  if (status !== "available") {
+    throw new Error(
+      status === "lfs-pointer"
+        ? `BGE model asset at ${modelPath} is an unpulled Git LFS pointer; run \`git lfs pull\` before packaging.`
+        : `BGE model asset ${status} at ${modelPath}; reinstall Jin.`,
+    );
   }
   // `onnxruntime-node` is a transitive dependency of `@huggingface/transformers`
   // (which ships it in its `dependencies` field), so it is always present in
@@ -211,20 +217,53 @@ async function loadBgeModel(): Promise<BgePipeline> {
   return { embed, dims: BGE_DIMS };
 }
 
+/** First line of a Git LFS pointer file (an unpulled model asset). */
+export const LFS_POINTER_PREFIX = "version https://git-lfs.github.com/spec/v1";
+
+/**
+ * Smallest plausible BGE-small ONNX file. The real weights are ~130 MB;
+ * anything under 1 MB is a pointer, a truncated download or a placeholder,
+ * and ONNX would only fail on it later, silently degrading retrieval.
+ */
+export const BGE_MIN_MODEL_BYTES = 1024 * 1024;
+
+export type BgeModelStatus = "available" | "missing" | "lfs-pointer" | "too-small";
+
+/**
+ * Classify the model asset at `path` (default: the bundled asset) by
+ * reading only its first bytes. The previous check read the whole ~130 MB
+ * file as UTF-8 just to inspect a 64-character prefix, on every RagService
+ * construction (project open, cache clear). Header-only reads keep the
+ * check O(1) and let callers tell the user *why* BGE is degraded
+ * (missing vs unpulled LFS pointer vs truncated) instead of silently
+ * falling back to feature-hash vectors.
+ */
+export function bgeModelStatus(path: string = modelAssetPath()): BgeModelStatus {
+  let fd: number;
+  try {
+    fd = openSync(path, "r");
+  } catch {
+    return "missing";
+  }
+  try {
+    const head = Buffer.alloc(64);
+    const read = readSync(fd, head, 0, head.length, 0);
+    if (head.subarray(0, read).toString("utf8").startsWith(LFS_POINTER_PREFIX)) {
+      return "lfs-pointer";
+    }
+    return statSync(path).size < BGE_MIN_MODEL_BYTES ? "too-small" : "available";
+  } catch {
+    return "missing";
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * Returns true when the BGE model file is present AND is a real ONNX model,
  * not an unpulled Git LFS pointer. Used by the RAG service to decide between
  * BGE and feature-hash vectors without paying the ONNX load cost at import.
  */
 export function bgeAvailable(): boolean {
-  try {
-    const path = modelAssetPath();
-    if (!existsSync(path)) return false;
-    // A checked-out LFS pointer is a small text file starting with this line;
-    // treating it as "available" would make ONNX parsing throw at load time.
-    const head = readFileSync(path, "utf8").slice(0, 64);
-    return !head.startsWith("version https://git-lfs.github.com/spec/v1");
-  } catch {
-    return false;
-  }
+  return bgeModelStatus() === "available";
 }

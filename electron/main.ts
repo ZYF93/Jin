@@ -70,6 +70,7 @@ import {
 import { preflightProjectPaths } from "./core/project/preflight";
 import { resolveChatImagePath } from "./core/session/chat-input";
 import { ProjectSession } from "./core/session";
+import { bgeModelStatus } from "./core/rag/bge";
 import {
   LicenseGatedServerError,
   LspMarketplace,
@@ -253,7 +254,16 @@ function emptyState(): AppState {
       lastRecordId: null,
     },
     metrics: {
-      approval: { count: 0, averageMs: null, medianMs: null },
+      approval: {
+        count: 0,
+        averageMs: null,
+        medianMs: null,
+        approved: 0,
+        rejected: 0,
+        approvalRate: null,
+        rolledBack: 0,
+        rollbackRate: null,
+      },
       drift: { implemented: 0, drifted: 0, rate: null },
       reuse: { applicable: 0, passed: 0, skipped: 0, failed: 0, rate: null },
       usage: {
@@ -283,6 +293,12 @@ function emptyState(): AppState {
     fold: null,
     chatTruncatedCount: 0,
     constraints: { rules: [], proposals: [], error: null },
+    rag: (() => {
+      const status = bgeModelStatus();
+      return status === "available"
+        ? { vectorizer: "bge" as const, degraded: false, reason: null }
+        : { vectorizer: "feature-hash" as const, degraded: true, reason: status };
+    })(),
   };
 }
 
@@ -297,6 +313,7 @@ function sendEvent(event: JinEvent): void {
   // previous-project events after a switch.
   if (
     event.type === "state" ||
+    event.type === "state-patch" ||
     event.type === "agent" ||
     event.type === "stream" ||
     event.type === "chat-delete"
@@ -314,7 +331,10 @@ function sendEvent(event: JinEvent): void {
 }
 
 function broadcastState(): void {
-  sendEvent({ type: "state", state: sessionState() });
+  // Through the session when one is open so the emitted-state version and
+  // domain-patch base stay in sync; the empty state has no session base.
+  if (activeSession) activeSession.emitFullState();
+  else sendEvent({ type: "state", state: sessionState() });
 }
 
 function requireSession(): ProjectSession {
@@ -842,10 +862,33 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(IPC_CHANNELS.proposeInvariantTest, async (_event, invariantText: unknown) => {
-    if (typeof invariantText !== "string") throw new Error(t("error.invariantTextRequired"));
-    return requireSession().proposeInvariantTest(invariantText);
-  });
+  ipcMain.handle(
+    IPC_CHANNELS.proposeInvariantTest,
+    async (_event, invariantText: unknown, target: unknown) => {
+      if (typeof invariantText !== "string") throw new Error(t("error.invariantTextRequired"));
+      // Shape-check only; path/identifier validation lives in
+      // draftInvariantTest so every entry point gets the same rules.
+      const draft =
+        target &&
+        typeof target === "object" &&
+        typeof (target as { modulePath?: unknown }).modulePath === "string"
+          ? {
+              modulePath: (target as { modulePath: string }).modulePath,
+              ...(typeof (target as { exportName?: unknown }).exportName === "string"
+                ? { exportName: (target as { exportName: string }).exportName }
+                : {}),
+              ...(typeof (target as { secondaryExportName?: unknown }).secondaryExportName ===
+              "string"
+                ? {
+                    secondaryExportName: (target as { secondaryExportName: string })
+                      .secondaryExportName,
+                  }
+                : {}),
+            }
+          : undefined;
+      return requireSession().proposeInvariantTest(invariantText, draft);
+    },
+  );
   ipcMain.handle(IPC_CHANNELS.approveConstraintProposal, async (_event, id: unknown) => {
     if (typeof id !== "string") throw new Error(t("error.constraintProposalUnknown"));
     return requireSession().approveConstraintProposal(id);
@@ -925,6 +968,11 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.getFileTree, (): FileNode => requireSession().getFileTree());
+
+  ipcMain.handle(IPC_CHANNELS.getArchitectureNode, (_event, nodeId: unknown) => {
+    if (typeof nodeId !== "string" || !nodeId) return null;
+    return activeSession ? activeSession.architectureNodeDetail(nodeId) : null;
+  });
 
   ipcMain.handle(IPC_CHANNELS.readFile, (_event, path: unknown): FileContent => {
     if (typeof path !== "string" || !path) {

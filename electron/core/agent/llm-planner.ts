@@ -1,9 +1,10 @@
-import type {
-  ArchSnapshot,
-  L0Kind,
-  L1Kind,
-  NodeKind,
-  NodeStatus,
+import {
+  isEdgeKind,
+  isKindForLevel,
+  isNodeLevel,
+  isNodeStatus,
+  type ArchSnapshot,
+  type NodeKind,
 } from "../../../shared/ledger/types";
 import type { ProviderConfig } from "./provider";
 import { completeJson, ProviderError } from "./provider";
@@ -17,45 +18,6 @@ import type {
   PlanDraft,
   PlannerContext,
 } from "./plan-types";
-
-const L0_KINDS: ReadonlySet<string> = new Set<L0Kind>([
-  "system",
-  "domain",
-  "module",
-  "layer",
-  "external",
-]);
-const L1_KINDS: ReadonlySet<string> = new Set<L1Kind>([
-  "component",
-  "hook",
-  "entity",
-  "service",
-  "repository",
-  "route",
-  "store",
-  "type",
-  "module",
-  "function",
-  "table",
-  "schema",
-  "config",
-  "document",
-]);
-const FACET_KINDS: ReadonlySet<string> = new Set(["method", "field", "property", "section"]);
-const NODE_LEVELS: ReadonlySet<string> = new Set(["L0", "L1", "facet"]);
-const NODE_STATUSES: ReadonlySet<string> = new Set(["active", "planned", "deprecated"]);
-const EDGE_KINDS = new Set([
-  "contains",
-  "depends_on",
-  "uses",
-  "implements",
-  "extends",
-  "references",
-  "renders",
-  "reads",
-  "writes",
-  "constrains",
-]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -242,18 +204,12 @@ function parseOps(value: unknown, drops: ParseDrops): PlannedOp[] {
       const level = stringValue(node.level);
       const kind = stringValue(node.kind);
       const name = stringValue(node.name).trim();
-      if (
-        !NODE_LEVELS.has(level) ||
-        !name ||
-        (level === "L0" && !L0_KINDS.has(kind)) ||
-        (level === "L1" && !L1_KINDS.has(kind)) ||
-        (level === "facet" && !FACET_KINDS.has(kind))
-      ) {
+      if (!isNodeLevel(level) || !name || !isKindForLevel(level, kind)) {
         drops.ops += 1;
         continue;
       }
       const status = stringValue(node.status, "planned");
-      if (node.status !== undefined && !NODE_STATUSES.has(status)) drops.fields += 1;
+      if (node.status !== undefined && !isNodeStatus(status)) drops.fields += 1;
       if (node.metadata !== undefined && !isRecord(node.metadata)) drops.fields += 1;
       const add: PlannedNodeAdd = {
         op: "node.add",
@@ -269,7 +225,7 @@ function parseOps(value: unknown, drops: ParseDrops): PlannedOp[] {
           symbol: stringValue(node.symbol),
           responsibility: stringValue(node.responsibility).slice(0, 600),
           intentId: null,
-          status: NODE_STATUSES.has(status) ? (status as NodeStatus) : "planned",
+          status: isNodeStatus(status) ? status : "planned",
           metadata: isRecord(node.metadata) ? node.metadata : {},
         },
       };
@@ -314,7 +270,7 @@ function parseOps(value: unknown, drops: ParseDrops): PlannedOp[] {
         typeof edge.id === "string" &&
         typeof edge.from === "string" &&
         typeof edge.to === "string" &&
-        EDGE_KINDS.has(stringValue(edge.kind))
+        isEdgeKind(edge.kind)
       ) {
         ops.push({
           op: "edge.add",
@@ -360,7 +316,7 @@ Planning rules (kind "plan" only):
 - Architecture facts first: the injected L0/L1/facet graph, node files/symbols/responsibilities and ReusePlan are the source of truth for what exists and where. Ground every node, file and symbol in those facts; never invent a path, module or symbol the facts do not support, and never plan a task whose first step is exploring the repo with grep/read — implementation starts from architecture query + LSP, not text search.
 - Give each task concrete, checkable acceptance criteria and list every source/test file it is authorized to change in "files". Use only paths supported by the approved architecture; do not use broad directories or globs.
 - Prefer deterministic "assertions" over prose whenever a criterion is machine-checkable: they run as code in the isolated workspace and cannot be talked past. Assertion kinds: {"kind":"command","command":"single-line project-relative command","expectExitCode":0}, {"kind":"file-exists","path":"src/x.ts"}, {"kind":"file-absent","path":"src/old.ts"}, {"kind":"export-exists","path":"src/x.ts","symbol":"createX"}, {"kind":"grep","pattern":"regex","path":"src/dir","glob":"src/**/*.ts","shouldMatch":true}. Keep semantic criteria (behavior, design quality) in "acceptance" prose; do not duplicate an assertion as prose. Commands must be project-relative, single-line, and finish within 30 seconds.
-- Invariants first as property tests: when a nodeIntent invariant states a property over many inputs (round-trip, ordering, idempotence, bounds), do not leave it as prose alone. Put a property-test file in the task "files" (e.g. "jin-invariants/<slug>.property.mjs", fast-check style when the project already depends on fast-check, otherwise a zero-dependency seeded sampler runnable with plain node) and add a command assertion that runs it, e.g. {"kind":"command","command":"node jin-invariants/<slug>.property.mjs","expectExitCode":0}. The invariant prose stays in "invariants" as the statement; the property file + command assertion are its executable form.
+- Invariants first as property tests: when a nodeIntent invariant states a property over many inputs (round-trip, sorted output, idempotence, uniqueness, monotonicity, non-negativity, length preservation), do not leave it as prose alone. Write the sampler and assertion logic for that kind in full and bind it to the real export — never a placeholder check that throws or passes vacuously. Put a property-test file in the task "files" (e.g. "jin-invariants/<slug>.property.mjs", fast-check style when the project already depends on fast-check, otherwise a zero-dependency seeded sampler runnable with plain node) and add a command assertion that runs it, e.g. {"kind":"command","command":"node jin-invariants/<slug>.property.mjs","expectExitCode":0}. The invariant prose stays in "invariants" as the statement; the property file + command assertion are its executable form.
 - Use "dependsOn" for prerequisite task titles. Independent tasks must be safe to implement without seeing one another's intermediate edits.
 - L0 kinds: system, domain, module, layer, external. L1 kinds: component, hook, entity, service, repository, route, store, type, module, function, table, schema, config. Use module as the neutral L1 kind when a file does not clearly fit another role. Facets: method, field, property.
 - node.add requires: level, kind, parentId, name, path, file, symbol, responsibility, status, metadata.

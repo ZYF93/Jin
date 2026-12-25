@@ -48,6 +48,48 @@ export interface CompletionOptions {
    * arrive. The resolved string is still the complete response.
    */
   onDelta?: (delta: string) => void;
+  /**
+   * Provider finish reason when it reports one (OpenAI `length`/`stop`,
+   * Anthropic `max_tokens`/`end_turn`, Gemini `MAX_TOKENS`/`STOP`,
+   * Responses `incomplete`/`completed`). Fired for streaming and
+   * non-streaming responses alike.
+   */
+  onFinishReason?: (finishReason: string) => void;
+}
+
+/** ProviderError.code for an answer cut off by the output-token limit. */
+export const OUTPUT_TRUNCATED_CODE = "output-truncated";
+
+const TRUNCATION_FINISH_REASONS: ReadonlySet<string> = new Set([
+  "length",
+  "max_tokens",
+  "max_output_tokens",
+  "max-tokens",
+  "incomplete",
+]);
+
+/** True when a provider finish reason means the output was truncated. */
+export function isTruncationFinishReason(finishReason: string | undefined | null): boolean {
+  return (
+    typeof finishReason === "string" &&
+    TRUNCATION_FINISH_REASONS.has(finishReason.trim().toLowerCase())
+  );
+}
+
+/** True for the tagged truncation error (callers split the batch / shrink). */
+export function isOutputTruncatedError(error: unknown): boolean {
+  return error instanceof ProviderError && error.code === OUTPUT_TRUNCATED_CODE;
+}
+
+function outputTruncatedError(finishReason: string, details?: string): ProviderError {
+  return new ProviderError(
+    `Model output truncated (finish_reason: ${finishReason}): the answer hit the output-token limit and is incomplete. Split the batch smaller or raise max_tokens; do not retry the same size.`,
+    details,
+    undefined,
+    undefined,
+    undefined,
+    OUTPUT_TRUNCATED_CODE,
+  );
 }
 
 function count(value: unknown): number {
@@ -987,8 +1029,10 @@ function parseResponseValue(
   protocol: Protocol,
   value: unknown,
   rawBody?: string,
-): { text: string; usage: ProviderTokenUsage | null } {
+): { text: string; usage: ProviderTokenUsage | null; finishReason?: string } {
   if (protocol === "anthropic") {
+    const stopReason = (value as { stop_reason?: unknown })?.stop_reason;
+    const finishReason = typeof stopReason === "string" && stopReason ? stopReason : undefined;
     const content = (value as { content?: unknown })?.content;
     const text = Array.isArray(content)
       ? content
@@ -1004,15 +1048,26 @@ function parseResponseValue(
       : "";
     const usage = extractUsage(value);
     if (!text) {
+      if (isTruncationFinishReason(finishReason)) throw outputTruncatedError(finishReason!);
       throw new ProviderError("Anthropic response has no text content", rawBodyDetail(rawBody));
     }
-    return { text, usage };
+    return { text, usage, finishReason };
   }
   if (protocol === "responses") {
     const record = (value ?? {}) as {
       output_text?: unknown;
       output?: unknown;
+      status?: unknown;
+      incomplete_details?: { reason?: unknown } | null;
     };
+    const incompleteReason =
+      typeof record.incomplete_details?.reason === "string" ? record.incomplete_details.reason : "";
+    const finishReason =
+      record.status === "incomplete"
+        ? incompleteReason || "incomplete"
+        : typeof record.status === "string" && record.status
+          ? record.status
+          : undefined;
     let text = typeof record.output_text === "string" ? record.output_text : "";
     if (!text && Array.isArray(record.output)) {
       text = record.output
@@ -1036,9 +1091,10 @@ function parseResponseValue(
     }
     const usage = extractUsage(value);
     if (!text) {
+      if (isTruncationFinishReason(finishReason)) throw outputTruncatedError(finishReason!);
       throw new ProviderError("Responses API returned no output text", rawBodyDetail(rawBody));
     }
-    return { text, usage };
+    return { text, usage, finishReason };
   }
   if (protocol === "gemini") {
     const candidate = ((value as { candidates?: unknown })?.candidates as Array<unknown>)?.[0];
@@ -1050,12 +1106,24 @@ function parseResponseValue(
       text += part.text;
     }
     const usage = extractUsage(value);
+    const finish = (candidate as { finishReason?: unknown })?.finishReason;
+    const finishReason = typeof finish === "string" && finish ? finish : undefined;
     if (!text) {
+      if (isTruncationFinishReason(finishReason)) throw outputTruncatedError(finishReason!);
       throw new ProviderError("Gemini response has no text parts", rawBodyDetail(rawBody));
     }
-    return { text, usage };
+    return { text, usage, finishReason };
   }
-  return { text: extractContent(value, rawBody), usage: extractUsage(value) };
+  const finishReason = finishReasonOf(value) || undefined;
+  let text: string;
+  try {
+    text = extractContent(value, rawBody);
+  } catch (error) {
+    if (isTruncationFinishReason(finishReason)) throw outputTruncatedError(finishReason!);
+    throw error;
+  }
+  if (!text && isTruncationFinishReason(finishReason)) throw outputTruncatedError(finishReason!);
+  return { text, usage: extractUsage(value), finishReason };
 }
 
 /** One parsed protocol event: what a single SSE data line contributes. */
@@ -1394,6 +1462,10 @@ async function readStream(
     }
     const parsed = parseResponseValue(protocol, value, rawBody);
     if (parsed.usage) options.onUsage?.(parsed.usage);
+    if (parsed.finishReason) {
+      stats.finishReason = parsed.finishReason;
+      options.onFinishReason?.(parsed.finishReason);
+    }
     const text = parsed.text;
     if (!text) {
       const details = emptyStreamDetails(
@@ -1462,7 +1534,10 @@ async function readStream(
             if (mergedUsage) options.onUsage?.(mergedUsage);
           }
           if (info.model) stats.model = info.model;
-          if (info.finishReason) stats.finishReason = info.finishReason;
+          if (info.finishReason) {
+            stats.finishReason = info.finishReason;
+            options.onFinishReason?.(info.finishReason);
+          }
           if (info.toolCall) stats.toolCallChunks += 1;
           if (info.reasoning?.text) {
             stats.reasoningChars += info.reasoning.text.length;
@@ -1496,6 +1571,11 @@ async function readStream(
             mergedUsage = mergeUsage(mergedUsage, info.usage);
             if (mergedUsage) options.onUsage?.(mergedUsage);
           }
+          if (info.model) stats.model = info.model;
+          if (info.finishReason) {
+            stats.finishReason = info.finishReason;
+            options.onFinishReason?.(info.finishReason);
+          }
           if (info.done) done = true;
           if (info.delta) {
             stats.deltas += 1;
@@ -1512,6 +1592,14 @@ async function readStream(
     await reader.cancel().catch(() => undefined);
   }
   if (!content) {
+    if (isTruncationFinishReason(stats.finishReason)) {
+      // Truncation is not an empty-stream retry candidate: re-sending the
+      // identical request burns the same reasoning budget again.
+      throw outputTruncatedError(
+        stats.finishReason,
+        emptyStreamDetails({ stats, lastEvent: diagnostics?.lastEvent ?? "" }),
+      );
+    }
     logLlm({
       event: "error",
       phase: options.phase,
@@ -1713,6 +1801,7 @@ async function request(
       }
       const parsed = parseResponseValue(protocol, value, rawBody);
       if (parsed.usage) lastUsage = parsed.usage;
+      if (parsed.finishReason) options.onFinishReason?.(parsed.finishReason);
       const text = parsed.text;
       if (text) {
         forwardUsage();
@@ -1855,7 +1944,20 @@ export async function completeChatJson(
   messages: LlmMessage[],
   options: CompletionOptions = {},
 ): Promise<Record<string, unknown>> {
-  const text = await request(config, messages, { ...options, json: true }, true);
+  let finishReason = "";
+  const watched: CompletionOptions = {
+    ...options,
+    onFinishReason: (reason) => {
+      finishReason = reason;
+      options.onFinishReason?.(reason);
+    },
+  };
+  const text = await request(config, messages, { ...watched, json: true }, true);
+  // A truncated JSON answer is incomplete even when a prefix happens to
+  // parse: surface it tagged so the caller splits the batch smaller
+  // instead of JSON-repairing (which invents the missing tail) or
+  // retrying the identical size.
+  if (isTruncationFinishReason(finishReason)) throw outputTruncatedError(finishReason);
   try {
     return parseJsonObject(text);
   } catch (initialError) {
@@ -1866,6 +1968,7 @@ export async function completeChatJson(
     // response. Do not stream the repair into an already-rendered first pass.
     const invalidResponse = text.slice(0, 12_000);
     options.onJsonRepair?.();
+    finishReason = "";
     try {
       const repaired = await request(
         config,
@@ -1878,12 +1981,13 @@ export async function completeChatJson(
               "Your previous response was not valid JSON. Return the same answer as exactly one valid JSON object. Do not add a channel label, explanation, Markdown fence, or any text before or after the object. Preserve the original meaning and fields.",
           },
         ],
-        { ...options, onDelta: undefined, json: true },
+        { ...watched, onDelta: undefined, json: true },
         true,
       );
+      if (isTruncationFinishReason(finishReason)) throw outputTruncatedError(finishReason);
       return parseJsonObject(repaired);
     } catch (repairError) {
-      if (options.signal?.aborted) throw repairError;
+      if (options.signal?.aborted || isOutputTruncatedError(repairError)) throw repairError;
       const initialMessage =
         initialError instanceof Error ? initialError.message : String(initialError);
       const repairMessage =

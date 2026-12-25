@@ -447,7 +447,14 @@ function directRelations(
 
 function NodeInspector({ node, onClose, context, focused, onToggleFocus }: InspectorProps) {
   const t = useT();
-  const detail = node.data.node;
+  // On-demand detail (C batch 8) enriches the live-snapshot inspector; in
+  // proposal/replay contexts the graph node is the reviewed snapshot's and
+  // must not be swapped for the live one.
+  const fetchedDetail = useJin((state) => state.nodeDetail);
+  const detail =
+    context.diff === null && fetchedDetail?.node.id === node.data.node.id
+      ? fetchedDetail.node
+      : node.data.node;
   const setSelectedNode = useJin((state) => state.setSelectedNode);
   const setExpandedL0 = useJin((state) => state.setExpandedL0);
   const setLeftTab = useJin((state) => state.setLeftTab);

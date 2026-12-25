@@ -3,8 +3,11 @@ import {
   buildL0InputText,
   buildLspFactSlices,
   estimateArchitectureDesign,
+  estimateFacetOutputTokens,
   estimateLspFeedTokens,
   estimateTextTokens,
+  facetOutputBudget,
+  planFacetBatches,
   planL0Input,
   runArchitectureDesignAgent,
   type ArchitectureDesignInput,
@@ -1576,5 +1579,228 @@ describe("L1 revises L0 automatically; normal scan runs to completion", () => {
     expect(result.applied).toBe(true);
     expect(result.designed.find((n) => n.level === "L1")?.kind).toBe("document");
     expect(result.designed.find((n) => n.level === "facet")?.kind).toBe("section");
+  });
+});
+
+describe("A批: single-owner files, facet budget/dedup, truncation split", () => {
+  const fileOf = (path: string, member: string) => ({
+    path,
+    absolute: `/tmp/p/${path}`,
+    language: "typescript",
+    lines: 10,
+    symbolLocations: {},
+    bytes: 50,
+    imports: [] as string[],
+    exports: [member],
+    members: [{ name: member, kind: "method" as const }],
+    kind: "function" as const,
+    title: path,
+    responsibility: "",
+  });
+
+  it("assigns a file to one module by longest prefix and de-dups entity file sets", async () => {
+    const scan = scanFixture();
+    scan.files = [
+      fileOf("src/a.ts", "a"),
+      fileOf("src/billing/charge.ts", "charge"),
+      fileOf("src/billing/refund.ts", "refund"),
+    ] as typeof scan.files;
+    const l1Users: string[] = [];
+    const complete = async (system: string, user: string): Promise<Record<string, unknown>> => {
+      if (/L0 module layer/i.test(system)) {
+        return {
+          modules: [
+            { name: "src", kind: "module", paths: ["src"], responsibility: "All src." },
+            {
+              name: "billing",
+              kind: "module",
+              paths: ["src/billing"],
+              responsibility: "Billing.",
+            },
+          ],
+        };
+      }
+      if (/L1 entity layer/i.test(system)) {
+        l1Users.push(user);
+        return {
+          entities: [
+            {
+              name: "BillingService",
+              kind: "service",
+              responsibility: "Charges and refunds.",
+              module: "billing",
+              files: ["src/billing/charge.ts", "src/billing/refund.ts"],
+            },
+            {
+              // Identical file set: duplicate entity, dropped.
+              name: "BillingDuplicate",
+              kind: "service",
+              responsibility: "Same files again.",
+              module: "billing",
+              files: ["src/billing/refund.ts", "src/billing/charge.ts"],
+            },
+            {
+              // Overlapping claim: charge.ts already owned, stripped.
+              name: "SrcThing",
+              kind: "module",
+              responsibility: "Src misc.",
+              module: "src",
+              files: ["src/a.ts", "src/billing/charge.ts"],
+            },
+          ],
+        };
+      }
+      if (/design facets/i.test(system)) {
+        return {
+          facets: [
+            {
+              parent: "BillingService",
+              name: "charge",
+              kind: "method",
+              file: "src/billing/charge.ts",
+              responsibility: "Charges.",
+            },
+            {
+              // Same (file, member) under another parent: one facet only.
+              parent: "SrcThing",
+              name: "charge",
+              kind: "method",
+              file: "src/billing/charge.ts",
+              responsibility: "Charges again.",
+            },
+          ],
+        };
+      }
+      return {};
+    };
+    const input = baseInput(complete);
+    input.scan = scan;
+    const result = await runArchitectureDesignAgent(input);
+    // Nested file offered to L1 exactly once (not once per covering module).
+    const chargeMentions =
+      l1Users.join("\n").split("src/billing/charge.ts [typescript]").length - 1;
+    expect(chargeMentions).toBe(1);
+    const l1 = result.designed.filter((n) => n.level === "L1");
+    expect(l1.map((n) => n.name).sort()).toEqual(["BillingService", "SrcThing"]);
+    expect(l1.find((n) => n.name === "SrcThing")?.metadata.files).toEqual(["src/a.ts"]);
+    const chargeFacets = result.designed.filter((n) => n.level === "facet" && n.name === "charge");
+    expect(chargeFacets).toHaveLength(1);
+    expect(result.complete).toBe(true);
+  });
+
+  it("plans facet batches by output budget, not entity count", () => {
+    const heavy = Array.from({ length: 6 }, (_, i) => ({ name: `E${i}`, memberCount: 12 }));
+    // 12 members ≈ 1010 output tokens; a 4k maxTokens budget fits 3.
+    expect(estimateFacetOutputTokens(12)).toBe(1010);
+    expect(planFacetBatches(heavy, facetOutputBudget(4000)).map((b) => b.length)).toEqual([3, 3]);
+    const light = Array.from({ length: 30 }, (_, i) => ({ name: `L${i}`, memberCount: 1 }));
+    // Member-light entities pack denser, bounded by the entity cap.
+    expect(planFacetBatches(light, facetOutputBudget(16000)).map((b) => b.length)).toEqual([24, 6]);
+    // A single over-budget entity goes alone instead of being dropped.
+    expect(planFacetBatches([{ name: "Huge", memberCount: 100 }], 3400)).toHaveLength(1);
+  });
+
+  it("splits an L1 batch on output truncation instead of retrying the same size", async () => {
+    const scan = scanFixture();
+    scan.files = Array.from({ length: 8 }, (_, i) => fileOf(`src/f${i}.ts`, `f${i}`)) as never;
+    let l1Calls = 0;
+    const complete = async (system: string, user: string): Promise<Record<string, unknown>> => {
+      if (/L0 module layer/i.test(system)) {
+        return {
+          modules: [{ name: "src", kind: "module", paths: ["src"], responsibility: "All." }],
+        };
+      }
+      if (/L1 entity layer/i.test(system)) {
+        l1Calls += 1;
+        if (user.includes("src/f0.ts") && user.includes("src/f7.ts")) {
+          const error = new Error("Model output truncated (finish_reason: length)") as Error & {
+            code: string;
+          };
+          error.code = "output-truncated";
+          throw error;
+        }
+        return { entities: [] };
+      }
+      return {};
+    };
+    const input = baseInput(complete);
+    input.scan = scan;
+    const result = await runArchitectureDesignAgent(input);
+    // 1 truncated full batch + 2 halves; no same-size retries, no sleep loop.
+    expect(l1Calls).toBe(3);
+    expect(result.pending.l1Files).toEqual([]);
+    expect(result.complete).toBe(true);
+    expect(result.warnings.join("\n")).toMatch(/截断/);
+  });
+
+  it("queues a single-file L1 truncation as pending after one call", async () => {
+    const scan = scanFixture();
+    scan.files = [fileOf("src/only.ts", "only")] as never;
+    let l1Calls = 0;
+    const complete = async (system: string): Promise<Record<string, unknown>> => {
+      if (/L0 module layer/i.test(system)) {
+        return {
+          modules: [{ name: "src", kind: "module", paths: ["src"], responsibility: "All." }],
+        };
+      }
+      if (/L1 entity layer/i.test(system)) {
+        l1Calls += 1;
+        const error = new Error("Model output truncated (finish_reason: length)") as Error & {
+          code: string;
+        };
+        error.code = "output-truncated";
+        throw error;
+      }
+      return {};
+    };
+    const input = baseInput(complete);
+    input.scan = scan;
+    const result = await runArchitectureDesignAgent(input);
+    expect(l1Calls).toBe(1);
+    expect(result.pending.l1Files).toEqual(["src/only.ts"]);
+    expect(result.complete).toBe(false);
+    expect(result.failedRounds.some((label) => label.startsWith("L1/"))).toBe(true);
+  });
+
+  it("splits a facet batch on output truncation and continues", async () => {
+    const scan = scanFixture();
+    scan.files = Array.from({ length: 4 }, (_, i) => fileOf(`src/e${i}.ts`, `m${i}`)) as never;
+    let facetCalls = 0;
+    const complete = async (system: string, user: string): Promise<Record<string, unknown>> => {
+      if (/L0 module layer/i.test(system)) {
+        return {
+          modules: [{ name: "src", kind: "module", paths: ["src"], responsibility: "All." }],
+        };
+      }
+      if (/L1 entity layer/i.test(system)) {
+        return {
+          entities: [0, 1, 2, 3].map((i) => ({
+            name: `E${i}`,
+            kind: "service",
+            responsibility: `Entity ${i}.`,
+            module: "src",
+            files: [`src/e${i}.ts`],
+          })),
+        };
+      }
+      if (/design facets/i.test(system)) {
+        facetCalls += 1;
+        if (user.includes('"E0"') && user.includes('"E3"')) {
+          const error = new Error("Model output truncated (finish_reason: MAX_TOKENS)") as Error & {
+            code: string;
+          };
+          error.code = "output-truncated";
+          throw error;
+        }
+        return { facets: [] };
+      }
+      return {};
+    };
+    const input = baseInput(complete);
+    input.scan = scan;
+    const result = await runArchitectureDesignAgent(input);
+    expect(facetCalls).toBe(3);
+    expect(result.pending.facetEntities).toEqual([]);
+    expect(result.complete).toBe(true);
   });
 });

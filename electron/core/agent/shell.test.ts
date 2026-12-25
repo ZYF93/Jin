@@ -168,9 +168,11 @@ describe("runShell sandbox mode", () => {
       expect(result.stdout).not.toContain("sk-should-not-leak");
       expect(result.stdout).toContain(join(root, ".jin", "cache", "sandbox-home"));
       expect(result.sandbox?.networkIsolation).toBeDefined();
+      expect(result.sandbox?.filesystemIsolation).toBeDefined();
       const audit = readFileSync(join(root, ".jin", "cache", "shell-audit.jsonl"), "utf8");
       expect(audit).toContain('"sandbox":true');
       expect(audit).toContain('"networkIsolation"');
+      expect(audit).toContain('"filesystemIsolation"');
     } finally {
       delete process.env.JIN_TEST_API_KEY;
     }

@@ -1,5 +1,6 @@
 import type { ArchDiff, NodeChange, RiskHint } from "./arch/diff";
 import type {
+  ArchEdge,
   ArchNode,
   ArchOp,
   ArchSnapshot,
@@ -566,11 +567,24 @@ export interface WalInfo {
   repairMode?: boolean;
 }
 
-/** Intent creation → first approval decision. Rejected turns are excluded. */
+/**
+ * WAL decision outcomes. `count`/durations cover intent creation → first
+ * approval (rejected turns excluded, non-monotonic clocks ignored).
+ * `approvalRate` is approved / (approved + rejected) over every decision
+ * in the ledger — rejected includes proposals superseded by a revision or
+ * re-plan, so it measures review friction, not just user refusal.
+ * `rollbackRate` is rolled_back / approved: the share of approved versions
+ * later withdrawn after implementation. Null when the denominator is 0.
+ */
 export interface ApprovalMetrics {
   count: number;
   averageMs: number | null;
   medianMs: number | null;
+  approved: number;
+  rejected: number;
+  approvalRate: number | null;
+  rolledBack: number;
+  rollbackRate: number | null;
 }
 
 /** Drift among versions whose latest implementation was checked. */
@@ -627,6 +641,15 @@ export interface DeliveryMetrics {
   averageTokensPerTask: number | null;
   /** Mean repair rounds per implementation attempt. Null with no tasks. */
   averageRepairRounds: number | null;
+  /**
+   * Model acceptance verdicts over recorded attempts: pass / (pass + fail).
+   * Attempts where acceptance never ran ("none" — deterministic assertions
+   * only, or the run died first) are excluded from both sides. Null when
+   * no attempt produced a verdict.
+   */
+  acceptancePassed: number;
+  acceptanceFailed: number;
+  acceptanceRate: number | null;
   /** Review "request changes" revisions recorded. */
   requestChanges: number;
   /** Successful undo/rollback operations recorded. */
@@ -650,6 +673,9 @@ export const EMPTY_DELIVERY_METRICS: DeliveryMetrics = {
   completed: 0,
   averageTokensPerTask: null,
   averageRepairRounds: null,
+  acceptancePassed: 0,
+  acceptanceFailed: 0,
+  acceptanceRate: null,
   requestChanges: 0,
   undos: 0,
   scans: 0,
@@ -902,6 +928,38 @@ export interface AppState {
   chatTruncatedCount: number;
   /** Standing constraint rules + pending correction proposals for this project. */
   constraints: ConstraintState;
+  /**
+   * Live retrieval vectorizer. `degraded` means BGE embeddings are not in
+   * use (model missing / unpulled LFS pointer / truncated / ONNX load
+   * failure) and retrieval runs on feature-hash vectors — shown on the
+   * settings data page instead of degrading silently.
+   */
+  /**
+   * Emitted-state version this state is the base for (C batch 8 domain
+   * patches). Absent on the no-project empty state and older payloads.
+   */
+  stateVersion?: number;
+  rag: {
+    vectorizer: "bge" | "feature-hash";
+    degraded: boolean;
+    reason: "missing" | "lfs-pointer" | "too-small" | "load-failed" | null;
+  };
+}
+
+/**
+ * On-demand architecture detail for one node (C batch 8): fetched when the
+ * user selects a node instead of deriving everything from the full snapshot
+ * on every render. `snapshotRecordId` lets the renderer cache per snapshot
+ * revision and drop stale detail after the architecture moves.
+ */
+export interface ArchitectureNodeDetail {
+  node: ArchNode;
+  parent: ArchNode | null;
+  children: ArchNode[];
+  incoming: ArchEdge[];
+  outgoing: ArchEdge[];
+  intent: Intent | null;
+  snapshotRecordId: string | null;
 }
 
 export type MenuAction =
@@ -930,8 +988,22 @@ export interface JinEventStamp {
 }
 
 export type JinEvent =
-  | ({ type: "state"; state: AppState } & JinEventStamp)
-  | ({ type: "agent"; status: AgentStatus; state: AppState } & JinEventStamp)
+  | ({ type: "state"; state: AppState; stateVersion?: number } & JinEventStamp)
+  | ({ type: "agent"; status: AgentStatus; state: AppState; stateVersion?: number } & JinEventStamp)
+  /**
+   * Domain patch (C batch 8): only changed light domains ride along;
+   * snapshot/proposal/messages changes always use the full "state" event,
+   * so a renderer that ignores this type still sees structural changes.
+   * `baseVersion` is the emitted-state version the patch diffs against; a
+   * renderer not holding exactly that base must resync via getState().
+   */
+  | ({
+      type: "state-patch";
+      patch: Partial<AppState>;
+      domains: string[];
+      baseVersion: number;
+      stateVersion: number;
+    } & JinEventStamp)
   | ({ type: "stream"; stream: ChatStream | null } & JinEventStamp)
   | { type: "update"; update: UpdateState }
   | { type: "menu"; action: MenuAction; path?: string }
@@ -973,6 +1045,7 @@ export const IPC_CHANNELS = {
   retryImplementation: "jin:retry-implementation",
   reacceptImplementation: "jin:reaccept-implementation",
   replayVersion: "jin:replay-version",
+  getArchitectureNode: "jin:get-architecture-node",
   cancelAgent: "jin:cancel-agent",
   getFileTree: "jin:get-file-tree",
   readFile: "jin:read-file",
@@ -1026,6 +1099,16 @@ export const IPC_CHANNELS = {
 } as const;
 
 /** A rule draft from the settings constraint library (id/enabled assigned by main). */
+/** Optional target binding for an invariant property draft. */
+export interface InvariantTargetDraft {
+  /** Project-relative module path, e.g. "src/codec.mjs". */
+  modulePath: string;
+  /** Named export under test; omit for the default export. */
+  exportName?: string;
+  /** Inverse export for round-trip invariants. */
+  secondaryExportName?: string;
+}
+
 export type ConstraintRuleDraft =
   | { kind: "forbidden-import"; name: string; from: string; to: string }
   | { kind: "forbidden-pattern"; name: string; pattern: string; paths?: string[] }
@@ -1090,7 +1173,7 @@ export interface JinBridge {
    * the project until the user approves the proposal; approval writes the
    * template file and enables the command rule that runs it.
    */
-  proposeInvariantTest(invariantText: string): Promise<AppState>;
+  proposeInvariantTest(invariantText: string, target?: InvariantTargetDraft): Promise<AppState>;
   approveConstraintProposal(id: string): Promise<AppState>;
   rejectConstraintProposal(id: string): Promise<AppState>;
   toggleConstraint(id: string, enabled: boolean, reason?: string): Promise<AppState>;
@@ -1113,6 +1196,8 @@ export interface JinBridge {
   reacceptImplementation(versionId?: string): Promise<AppState>;
   /** Read-only reconstruction of one historical version from the WAL. */
   replayVersion(versionId: string): Promise<VersionReplay>;
+  /** On-demand detail for one architecture node; null when unknown/no project. */
+  getArchitectureNode(nodeId: string): Promise<ArchitectureNodeDetail | null>;
   cancelAgent(): Promise<void>;
   getFileTree(): Promise<FileNode>;
   readFile(path: string): Promise<FileContent>;

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { ArchSnapshot } from "../../../shared/ledger/types";
 import type { ReuseCandidate, ReusePlan } from "../../../shared/ipc";
 import type { ScanResult, ScannedFile } from "../scan/scanner";
-import { bgeAvailable, bgePipeline } from "./bge";
+import { bgeModelStatus, bgePipeline, type BgeModelStatus } from "./bge";
 import { RagStore, type PersistedRagDoc } from "./rag-store";
 import { cosine, tokenMap, tokenize, vectorize } from "./tokens";
 
@@ -22,6 +22,14 @@ interface RagDoc {
 }
 
 const MAX_DOC_CHARS = 160_000;
+
+/** Live retrieval vectorizer + degradation reason, for the settings page. */
+export interface RagVectorizerStatus {
+  vectorizer: "bge" | "feature-hash";
+  degraded: boolean;
+  /** Null only when BGE is live; otherwise why feature-hash is in use. */
+  reason: "missing" | "lfs-pointer" | "too-small" | "load-failed" | null;
+}
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -70,8 +78,14 @@ export class RagService {
     embed: (text: string) => Promise<Float32Array>;
     dims: number;
   }> | null = null;
-  /** True when the BGE model file is present on disk. */
-  private readonly bgePresent: boolean;
+  /** Model-asset classification at construction (header-only check). */
+  private readonly bgeStatus: BgeModelStatus;
+  /**
+   * Set when the ONNX session fails to load or embed at runtime despite a
+   * plausible model file. Retrieval then degrades to feature-hash vectors;
+   * the flag makes that visible in `vectorizerStatus()` instead of silent.
+   */
+  private bgeLoadFailed = false;
   /**
    * Vectorizer used for new docs. When BGE is present, this is the BGE
    * embedder; otherwise the deterministic feature-hash in `tokens.ts`.
@@ -85,8 +99,8 @@ export class RagService {
 
   constructor(store: RagStore | null = null) {
     this.store = store;
-    this.bgePresent = bgeAvailable();
-    this.vectorizer = this.bgePresent ? "bge" : "feature-hash";
+    this.bgeStatus = bgeModelStatus();
+    this.vectorizer = this.bgeStatus === "available" ? "bge" : "feature-hash";
   }
 
   /**
@@ -127,7 +141,9 @@ export class RagService {
       return await job;
     } catch {
       // The ONNX session failed to load or crashed mid-call. Fall back to
-      // the feature-hash vector so retrieval quality degrades gracefully.
+      // the feature-hash vector so retrieval quality degrades gracefully,
+      // and record it so the settings page can show the degradation.
+      this.bgeLoadFailed = true;
       return null;
     }
   }
@@ -205,7 +221,17 @@ export class RagService {
 
     const now = new Date().toISOString();
     const changed: RagDoc[] = [];
-    this.docs = scan.files.map((file) => {
+    // Index building reads + tokenizes every changed file synchronously.
+    // Yield to the event loop every few files so a large first index does
+    // not freeze the main process (IPC, window) for its whole duration;
+    // the scan structure extraction itself already runs in a worker.
+    const docs: RagDoc[] = [];
+    let sinceYield = 0;
+    for (const file of scan.files) {
+      if (++sinceYield >= 16) {
+        sinceYield = 0;
+        await new Promise<void>((resolveYield) => setImmediate(resolveYield));
+      }
       const fileNodes = nodesByFile.get(file.path) ?? [];
       const node =
         fileNodes.find((candidate) => candidate.level !== "facet") ?? fileNodes[0] ?? null;
@@ -297,8 +323,9 @@ export class RagService {
       ) {
         changed.push(doc);
       }
-      return doc;
-    });
+      docs.push(doc);
+    }
+    this.docs = docs;
     this.updatedAt = now;
     this.hydrated = true;
     // When BGE is available, replace the feature-hash placeholder with real
@@ -489,6 +516,7 @@ export class RagService {
       const pipeline = await this.bge();
       return await pipeline.embed(query);
     } catch {
+      this.bgeLoadFailed = true;
       return vectorize(tokenMap(query));
     }
   }
@@ -542,6 +570,24 @@ export class RagService {
 
   lastUpdated(): string | null {
     return this.updatedAt;
+  }
+
+  /**
+   * Which vectorizer retrieval is actually using, and why it degraded.
+   * `degraded` is true whenever BGE is not the live vectorizer — model
+   * missing, an unpulled LFS pointer packaged by mistake, a truncated
+   * asset, or an ONNX load/embed failure at runtime — so the settings
+   * page can show it instead of retrieval silently losing quality.
+   */
+  vectorizerStatus(): RagVectorizerStatus {
+    if (this.vectorizer === "bge" && !this.bgeLoadFailed) {
+      return { vectorizer: "bge", degraded: false, reason: null };
+    }
+    return {
+      vectorizer: "feature-hash",
+      degraded: true,
+      reason: this.bgeLoadFailed || this.bgeStatus === "available" ? "load-failed" : this.bgeStatus,
+    };
   }
 
   static scoreFloor(score: number): number {

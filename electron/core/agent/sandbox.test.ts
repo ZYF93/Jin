@@ -172,3 +172,113 @@ describe("write-scope detection", () => {
     expect(snap.entries.size).toBe(2);
   });
 });
+
+describe("wrapSandboxedCommand filesystem isolation", () => {
+  it("prefers unshare mount namespace on Linux when the probe passes", async () => {
+    const { wrapSandboxedCommand } = await import("./sandbox");
+    const root = fixture();
+    const wrapped = wrapSandboxedCommand("/bin/sh", ["-c", "ls"], root, {
+      platform: "linux",
+      runProbe: () => true,
+    });
+    expect(wrapped.executable).toBe("unshare");
+    expect(wrapped.args[0]).toBe("-rmn");
+    expect(wrapped.networkIsolation).toBe("unshare");
+    expect(wrapped.filesystemIsolation).toBe("unshare-mount");
+    // Mount script binds the root read-write and remounts the rest ro.
+    expect(wrapped.args.join("\n")).toContain("remount,ro,bind");
+  });
+
+  it("falls back to bwrap, then network-only, then none on Linux", async () => {
+    const { wrapSandboxedCommand } = await import("./sandbox");
+    const root = fixture();
+    // unshare-mount probe fails, bwrap+net passes.
+    let calls = 0;
+    const bwrapNet = wrapSandboxedCommand("/bin/sh", ["-c", "ls"], root, {
+      platform: "linux",
+      runProbe: () => {
+        calls += 1;
+        return calls === 2;
+      },
+    });
+    expect(bwrapNet.executable).toBe("bwrap");
+    expect(bwrapNet.args).toContain("--ro-bind");
+    expect(bwrapNet.args).toContain("--unshare-net");
+    expect(bwrapNet.filesystemIsolation).toBe("bwrap");
+    expect(bwrapNet.networkIsolation).toBe("unshare");
+    // Only network-only unshare passes.
+    calls = 0;
+    const netOnly = wrapSandboxedCommand("/bin/sh", ["-c", "ls"], root, {
+      platform: "linux",
+      runProbe: (command, args) => command === "unshare" && args[0] === "-rn",
+    });
+    expect(netOnly.networkIsolation).toBe("unshare");
+    expect(netOnly.filesystemIsolation).toBe("none");
+    // Nothing passes: honest none/none, command unwrapped.
+    const none = wrapSandboxedCommand("/bin/sh", ["-c", "ls"], root, {
+      platform: "linux",
+      runProbe: () => false,
+    });
+    expect(none).toEqual({
+      executable: "/bin/sh",
+      args: ["-c", "ls"],
+      networkIsolation: "none",
+      filesystemIsolation: "none",
+    });
+  });
+
+  it("reports none/none on Windows without probing (detection only)", async () => {
+    const { wrapSandboxedCommand } = await import("./sandbox");
+    const root = fixture();
+    let probed = false;
+    const wrapped = wrapSandboxedCommand("cmd.exe", ["/c", "dir"], root, {
+      platform: "win32",
+      runProbe: () => {
+        probed = true;
+        return true;
+      },
+    });
+    expect(wrapped.networkIsolation).toBe("none");
+    expect(wrapped.filesystemIsolation).toBe("none");
+    expect(probed).toBe(false);
+  });
+
+  it("builds a macOS write-whitelist profile scoped to the root", async () => {
+    const { macosSandboxProfile, wrapSandboxedCommand } = await import("./sandbox");
+    const root = fixture();
+    const profile = macosSandboxProfile(root);
+    expect(profile).toContain("(deny network*)");
+    expect(profile).toContain("(deny file-write*)");
+    expect(profile).toContain(`(allow file-write* (subpath "${root}")`);
+    const wrapped = wrapSandboxedCommand("/bin/sh", ["-c", "ls"], root, {
+      platform: "darwin",
+      runProbe: () => true,
+    });
+    expect(wrapped.executable).toBe("sandbox-exec");
+    expect(wrapped.filesystemIsolation).toBe("sandbox-exec");
+    expect(wrapped.networkIsolation).toBe("sandbox-exec");
+  });
+
+  it("actually blocks writes outside the root on Linux when unshare works", async () => {
+    if (process.platform !== "linux") return;
+    const { spawnSync } = await import("node:child_process");
+    const { existsSync } = await import("node:fs");
+    const { wrapSandboxedCommand } = await import("./sandbox");
+    const root = fixture();
+    const outside = fixture();
+    const wrapped = wrapSandboxedCommand(
+      "/bin/sh",
+      ["-c", `echo inside > inside.txt; echo evil > ${join(outside, "evil.txt")} || echo BLOCKED`],
+      root,
+    );
+    if (wrapped.filesystemIsolation === "none") return; // mechanism unavailable here
+    const result = spawnSync(wrapped.executable, wrapped.args, {
+      cwd: root,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    expect(result.stdout).toContain("BLOCKED");
+    expect(existsSync(join(root, "inside.txt"))).toBe(true);
+    expect(existsSync(join(outside, "evil.txt"))).toBe(false);
+  });
+});

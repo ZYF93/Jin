@@ -295,7 +295,7 @@ export interface StampedEvent {
 /**
  * Drop expired / previous-project events. Project events carry a monotonic
  * seq and their projectRoot: anything at or below the last applied seq is
- * stale, and stream/chat-delete events for a different project than the one
+ * stale, and stream/chat-delete/state-patch events for a different project than the one
  * on screen belong to the project the user switched away from. State/agent
  * events with a fresh seq may legitimately switch the project (the main
  * process seals the old session's emit, so a fresh-seq state event is the
@@ -307,7 +307,7 @@ export function shouldAcceptJinEvent(
 ): boolean {
   if (event.seq !== undefined && event.seq <= current.lastSeq) return false;
   if (
-    (event.type === "stream" || event.type === "chat-delete") &&
+    (event.type === "stream" || event.type === "chat-delete" || event.type === "state-patch") &&
     event.projectRoot !== undefined &&
     current.projectRoot !== null &&
     event.projectRoot !== current.projectRoot

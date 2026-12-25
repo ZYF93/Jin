@@ -209,6 +209,11 @@ export function ConstraintLibrarySection() {
   const setConstraintDraft = useJin((state) => state.setConstraintDraft);
   const correction = draftRoot ? (constraintDrafts[draftRoot]?.correction ?? "") : "";
   const invariant = draftRoot ? (constraintDrafts[draftRoot]?.invariant ?? "") : "";
+  const invariantModule = draftRoot ? (constraintDrafts[draftRoot]?.invariantModule ?? "") : "";
+  const invariantExport = draftRoot ? (constraintDrafts[draftRoot]?.invariantExport ?? "") : "";
+  const invariantSecondary = draftRoot
+    ? (constraintDrafts[draftRoot]?.invariantSecondary ?? "")
+    : "";
   const setCorrection = (next: string | ((current: string) => string)): void => {
     const current = draftRoot
       ? (useJin.getState().constraintDrafts[draftRoot]?.correction ?? "")
@@ -678,6 +683,43 @@ export function ConstraintLibrarySection() {
                   "Describe an invariant for a property-test template…",
                 )}
               />
+              <div className="mt-2 grid grid-cols-3 gap-2">
+                <input
+                  className="field h-8 px-2 text-[12px]"
+                  value={invariantModule}
+                  onChange={(event) =>
+                    setConstraintDraft(draftRoot, "invariantModule", event.target.value)
+                  }
+                  placeholder={L(
+                    lang,
+                    "目标模块（可选）如 src/codec.mjs",
+                    "Target module (optional), e.g. src/codec.mjs",
+                  )}
+                />
+                <input
+                  className="field h-8 px-2 text-[12px]"
+                  value={invariantExport}
+                  onChange={(event) =>
+                    setConstraintDraft(draftRoot, "invariantExport", event.target.value)
+                  }
+                  placeholder={L(lang, "导出名（可选）", "Export name (optional)")}
+                />
+                <input
+                  className="field h-8 px-2 text-[12px]"
+                  value={invariantSecondary}
+                  onChange={(event) =>
+                    setConstraintDraft(draftRoot, "invariantSecondary", event.target.value)
+                  }
+                  placeholder={L(lang, "逆操作导出（round-trip）", "Inverse export (round-trip)")}
+                />
+              </div>
+              <div className="mt-1 text-[11px] text-[var(--faint)]">
+                {L(
+                  lang,
+                  "认得出的不变量（round-trip/有序/幂等/唯一/单调/非负/保长）会自动生成采样与断言逻辑；填了目标模块就直接绑定导出，批准后即可运行。认不出则生成待填模板，绝不空过。",
+                  "Recognised invariants (round-trip/sorted/idempotent/unique/monotonic/non-negative/length-preserved) get generated sampler + assertion logic; naming a target module binds the export so it runs on approval. Unrecognised ones get a fill-in template that never passes vacuously.",
+                )}
+              </div>
               <button
                 type="button"
                 className="btn btn-primary mt-2 h-8 text-[11.5px]"
@@ -685,8 +727,17 @@ export function ConstraintLibrarySection() {
                 onClick={() => {
                   const sent = invariant;
                   const sentRoot = draftRoot;
+                  const target = invariantModule.trim()
+                    ? {
+                        modulePath: invariantModule.trim(),
+                        ...(invariantExport.trim() ? { exportName: invariantExport.trim() } : {}),
+                        ...(invariantSecondary.trim()
+                          ? { secondaryExportName: invariantSecondary.trim() }
+                          : {}),
+                      }
+                    : undefined;
                   setConstraintDraft(sentRoot, "invariant", "");
-                  void proposeInvariantTest(sent).then((ok) => {
+                  void proposeInvariantTest(sent, target).then((ok) => {
                     if (!ok && sentRoot) {
                       const current = useJin.getState().constraintDrafts[sentRoot]?.invariant ?? "";
                       setConstraintDraft(

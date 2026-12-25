@@ -189,7 +189,7 @@ async function runCommandCheck(
     if (result.sandbox && result.sandbox.writeViolations.length > 0) {
       return fail(
         name,
-        `Sandbox write-scope violation: command wrote outside the workspace scope: ${result.sandbox.writeViolations.join(", ")} (network isolation: ${result.sandbox.networkIsolation})`,
+        `Sandbox write-scope violation: command wrote outside the workspace scope: ${result.sandbox.writeViolations.join(", ")} (network isolation: ${result.sandbox.networkIsolation}, filesystem isolation: ${result.sandbox.filesystemIsolation})`,
       );
     }
     const output = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join("\n");

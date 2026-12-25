@@ -32,6 +32,9 @@
   // dependencies are unpacked as well.
   asarUnpack: [
     "dist-electron/merge-wal.cjs",
+    // The scan worker is spawned through worker_threads by path; unpacked
+    // for the same reason as the merge driver.
+    "dist-electron/scan-worker.cjs",
     "node_modules/typescript-language-server/**/*",
     "node_modules/typescript/**/*",
     "node_modules/onnxruntime-node/**/*",

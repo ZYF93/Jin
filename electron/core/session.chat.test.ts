@@ -403,7 +403,10 @@ describe("compaction + proposal persistence (mid-change 15/16)", () => {
     const inner = internals(session);
     inner.scanStatus.firstScanComplete = true;
     inner.scanResult = {};
-    inner.rag = { plan: () => ({ summary: "", candidates: [], query: "", createdAt: "" }) };
+    inner.rag = {
+      plan: () => ({ summary: "", candidates: [], query: "", createdAt: "" }),
+      vectorizerStatus: () => ({ vectorizer: "feature-hash", degraded: true, reason: "missing" }),
+    };
     inner.skills = { promptFor: () => "" };
     return session;
   }
@@ -1225,7 +1228,10 @@ describe("chat images, corrupt cache, truncation (mid-change 18)", () => {
     const inner = internals(session);
     inner.scanStatus.firstScanComplete = true;
     inner.scanResult = {};
-    inner.rag = { plan: () => ({ summary: "", candidates: [], query: "", createdAt: "" }) };
+    inner.rag = {
+      plan: () => ({ summary: "", candidates: [], query: "", createdAt: "" }),
+      vectorizerStatus: () => ({ vectorizer: "feature-hash", degraded: true, reason: "missing" }),
+    };
     inner.skills = { promptFor: () => "" };
     return session;
   }

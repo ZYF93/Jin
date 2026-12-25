@@ -1,12 +1,14 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import type { ImplementationCheck } from "../../../shared/ledger/types";
 import {
   buildSandboxEnv,
-  detectNetworkIsolation,
+  wrapSandboxedCommand,
   wrapWithNetworkIsolation,
+  type FilesystemIsolation,
   type NetworkIsolation,
 } from "../agent/sandbox";
 import { packageManagerFor } from "./verify";
@@ -18,14 +20,27 @@ import { packageManagerFor } from "./verify";
  * sooner). This catches "compiles and tests pass, but the app crashes on
  * boot" — the class of failure typecheck/test/lint cannot see.
  *
+ * HTTP probe: while the process runs, `GET /` is polled on the injected
+ * PORT and on any `localhost:<port>` / `127.0.0.1:<port>` the script
+ * prints. A response below 500 passes early with the status recorded;
+ * only-5xx responses fail at the window end (the server is up but broken);
+ * no HTTP response at all still passes on liveness in the default "auto"
+ * mode, because the script may not be an HTTP server — the detail says no
+ * HTTP answer was seen. `http: "require"` makes no-HTTP a failure for
+ * projects known to serve HTTP. Under sandbox network isolation the
+ * child's loopback lives in another namespace and is unreachable from
+ * here, so the HTTP probe is skipped and the detail says so instead of
+ * reporting a misleading no-answer.
+ *
  * Honest limits, also stated in the check detail:
- * - Liveness is not correctness: a process that hangs before serving, or
- *   serves errors, still passes. No HTTP request is made (the script may
- *   not be a server at all).
+ * - Liveness/HTTP-200 on `/` is not correctness: routes, auth, and data
+ *   are unchecked.
  * - `PORT`/`HOST` are injected best-effort; scripts that hard-code a port
- *   ignore them and may collide with a dev server the user already runs.
- *   That is why this is opt-in (settings `agent.smokeTest`, default off)
- *   and only ever runs in the isolated workspace copy.
+ *   ignore them and may collide with a dev server the user already runs
+ *   (output-discovered ports are probed too, which can hit that other
+ *   server — the detail names the port that answered). That is why this
+ *   is opt-in (settings `agent.smokeTest`, default off) and only ever
+ *   runs in the isolated workspace copy.
  * - The process group is always killed when the probe ends, pass or fail.
  */
 
@@ -33,15 +48,27 @@ export const DEFAULT_SMOKE_PROBE_MS = 8_000;
 const MAX_OUTPUT_BYTES = 32 * 1024;
 const READY_PATTERN =
   /\b(?:ready|listening|started|server running|running at|localhost|127\.0\.0\.1)\b/i;
+const OUTPUT_PORT_PATTERN = /(?:localhost|127\.0\.0\.1):(\d{2,5})\b/g;
+/** After ready output, wait this long for an HTTP answer before passing. */
+const READY_HTTP_GRACE_MS = 1_500;
+const HTTP_POLL_MS = 250;
+const HTTP_TIMEOUT_MS = 800;
 
 export interface SmokeCheckOptions {
   signal?: AbortSignal;
   /** Probe window; tests shorten it. Clamped to 200ms..30s. */
   probeMs?: number;
-  /** Run under the restricted-execution env/network rules. */
+  /** Run under the restricted-execution env/network/filesystem rules. */
   sandbox?: boolean;
   /** Injectable network-isolation level for tests. */
   networkIsolation?: NetworkIsolation;
+  /**
+   * HTTP probe mode: "auto" (default) passes on liveness without HTTP,
+   * "require" fails without an HTTP response, "off" never probes.
+   */
+  http?: "auto" | "require" | "off";
+  /** Path to GET for the HTTP probe. Default "/". */
+  httpPath?: string;
 }
 
 function abortError(): Error {
@@ -85,6 +112,26 @@ function killTree(child: ChildProcess): void {
       // already gone
     }
   }
+}
+
+/** One HTTP GET; resolves the status code, or null on any error/timeout. */
+function probeHttp(port: number, path: string): Promise<number | null> {
+  return new Promise((resolveStatus) => {
+    const req = httpRequest(
+      { host: "127.0.0.1", port, path, method: "GET", timeout: HTTP_TIMEOUT_MS },
+      (res) => {
+        res.resume();
+        res.on("end", () => resolveStatus(res.statusCode ?? null));
+        res.on("error", () => resolveStatus(res.statusCode ?? null));
+      },
+    );
+    req.on("timeout", () => {
+      req.destroy();
+      resolveStatus(null);
+    });
+    req.on("error", () => resolveStatus(null));
+    req.end();
+  });
 }
 
 /**
@@ -138,10 +185,26 @@ export async function runSmokeCheck(
   const manager = packageManagerFor(root);
   const isWindows = process.platform === "win32";
   const baseCommand = isWindows ? `${manager}.cmd` : manager;
-  const isolation: NetworkIsolation = options.sandbox
-    ? (options.networkIsolation ?? detectNetworkIsolation())
-    : "none";
-  const wrapped = wrapWithNetworkIsolation(baseCommand, ["run", script], isolation);
+  let isolation: NetworkIsolation = "none";
+  let filesystemIsolation: FilesystemIsolation = "none";
+  let wrapped: { executable: string; args: string[] };
+  if (options.sandbox && options.networkIsolation === undefined) {
+    const result = wrapSandboxedCommand(baseCommand, ["run", script], root);
+    wrapped = result;
+    isolation = result.networkIsolation;
+    filesystemIsolation = result.filesystemIsolation;
+  } else if (options.sandbox) {
+    isolation = options.networkIsolation ?? "none";
+    wrapped = wrapWithNetworkIsolation(baseCommand, ["run", script], isolation);
+  } else {
+    wrapped = { executable: baseCommand, args: ["run", script] };
+  }
+  const httpMode = options.http ?? "auto";
+  const httpPath = options.httpPath?.startsWith("/") ? options.httpPath : "/";
+  // A network-isolated child's loopback is unreachable from the host;
+  // probing it would only manufacture a false "no HTTP answer".
+  const httpSkippedForIsolation = httpMode !== "off" && isolation !== "none";
+  const httpEnabled = httpMode !== "off" && !httpSkippedForIsolation;
   const extraEnv = {
     CI: "1",
     NO_COLOR: "1",
@@ -157,6 +220,10 @@ export async function runSmokeCheck(
   return new Promise<ImplementationCheck>((resolveCheck, rejectCheck) => {
     let output = "";
     let settled = false;
+    let readySeen = false;
+    let httpOk: { status: number; port: number } | null = null;
+    let httpServerError: { status: number; port: number } | null = null;
+    const candidatePorts = new Set<number>([port]);
     const started = Date.now();
     const child = spawn(wrapped.executable, wrapped.args, {
       cwd: root,
@@ -166,36 +233,106 @@ export async function runSmokeCheck(
       detached: !isWindows,
     });
     const tail = (): string => output.trim().slice(-2_000);
+    const seconds = (): number => Math.round((Date.now() - started) / 100) / 10;
+    const sandboxNote = options.sandbox
+      ? ` Network isolation: ${isolation}; filesystem isolation: ${filesystemIsolation}.`
+      : "";
+    const httpNote = (): string => {
+      if (httpOk)
+        return ` HTTP GET ${httpPath} on 127.0.0.1:${httpOk.port} answered ${httpOk.status}.`;
+      if (httpSkippedForIsolation) {
+        return " HTTP probe skipped: sandbox network isolation puts the child's loopback in another namespace, unreachable from here.";
+      }
+      if (httpMode === "off") return " HTTP probe off.";
+      if (httpServerError) {
+        return ` HTTP GET ${httpPath} on 127.0.0.1:${httpServerError.port} answered ${httpServerError.status} (server error) and never recovered within the probe window.`;
+      }
+      return ` No HTTP answer on the injected PORT=${port} or any printed localhost port (the script may not be an HTTP server, or hard-codes its own port).`;
+    };
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      if (graceTimer) clearTimeout(graceTimer);
+      if (pollTimer) clearInterval(pollTimer);
+      options.signal?.removeEventListener("abort", onAbort);
+    };
     const finish = (check: ImplementationCheck): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
+      cleanup();
       killTree(child);
       resolveCheck(check);
     };
+    const passDetail = (how: string): string =>
+      `\`${manager} run ${script}\` ${how} after ${seconds()}s. ` +
+      `PORT=${port} was injected best-effort — a script that hard-codes its own port ignores it.` +
+      `${httpNote()} Process group killed after the probe.${sandboxNote}` +
+      (tail() ? `\n${tail()}` : "");
     const onAbort = (): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       killTree(child);
       rejectCheck(abortError());
     };
     const timer = setTimeout(() => {
-      const seconds = Math.round((Date.now() - started) / 100) / 10;
+      if (httpOk) {
+        finish({ name, status: "pass", detail: passDetail("stayed alive and served HTTP") });
+        return;
+      }
+      if (httpEnabled && httpServerError) {
+        finish({
+          name,
+          status: "fail",
+          detail:
+            `\`${manager} run ${script}\` stayed alive for the ${seconds()}s probe window but ` +
+            `only answered HTTP server errors.${httpNote()}${sandboxNote}` +
+            (tail() ? `\n${tail()}` : ""),
+        });
+        return;
+      }
+      if (httpEnabled && httpMode === "require") {
+        finish({
+          name,
+          status: "fail",
+          detail:
+            `\`${manager} run ${script}\` stayed alive for the ${seconds()}s probe window but ` +
+            `never answered HTTP, and this check requires an HTTP response.${httpNote()}${sandboxNote}` +
+            (tail() ? `\n${tail()}` : ""),
+        });
+        return;
+      }
       finish({
         name,
         status: "pass",
-        detail:
-          `\`${manager} run ${script}\` stayed alive for the ${seconds}s probe window ` +
-          `(liveness only; no ready output parsed, no HTTP request made). ` +
-          `PORT=${port} was injected best-effort — a script that hard-codes its own port ignores it. ` +
-          `Process group killed after the probe.` +
-          (options.sandbox ? ` Network isolation: ${isolation}.` : "") +
-          (tail() ? `\n${tail()}` : ""),
+        detail: passDetail(
+          readySeen
+            ? "printed ready/listening output and stayed alive for the probe window"
+            : "stayed alive for the probe window (liveness only; no ready output parsed)",
+        ),
       });
     }, probeMs);
     timer.unref?.();
+    let graceTimer: NodeJS.Timeout | null = null;
+    let pollTimer: NodeJS.Timeout | null = null;
+    const pollHttp = async (): Promise<void> => {
+      if (settled || httpOk) return;
+      for (const candidate of candidatePorts) {
+        if (settled || httpOk) return;
+        const status = await probeHttp(candidate, httpPath);
+        if (settled || status === null) continue;
+        if (status < 500) {
+          httpOk = { status, port: candidate };
+          finish({ name, status: "pass", detail: passDetail("served HTTP") });
+          return;
+        }
+        httpServerError = { status, port: candidate };
+      }
+    };
+    if (httpEnabled) {
+      pollTimer = setInterval(() => void pollHttp(), HTTP_POLL_MS);
+      pollTimer.unref?.();
+      void pollHttp();
+    }
     if (options.signal?.aborted) {
       onAbort();
       return;
@@ -203,18 +340,38 @@ export async function runSmokeCheck(
     options.signal?.addEventListener("abort", onAbort, { once: true });
     const onData = (chunk: Buffer): void => {
       output = (output + chunk.toString("utf8")).slice(-MAX_OUTPUT_BYTES);
-      if (!settled && READY_PATTERN.test(output)) {
-        const seconds = Math.round((Date.now() - started) / 100) / 10;
-        finish({
-          name,
-          status: "pass",
-          detail:
-            `\`${manager} run ${script}\` printed ready/listening output after ${seconds}s ` +
-            `and was still alive. PORT=${port} was injected best-effort — a script that ` +
-            `hard-codes its own port ignores it. Process group killed after the probe.` +
-            (options.sandbox ? ` Network isolation: ${isolation}.` : "") +
-            (tail() ? `\n${tail()}` : ""),
-        });
+      if (httpEnabled) {
+        for (const match of output.matchAll(OUTPUT_PORT_PATTERN)) {
+          const discovered = Number(match[1]);
+          if (discovered > 0 && discovered <= 65_535) candidatePorts.add(discovered);
+        }
+      }
+      if (!settled && !readySeen && READY_PATTERN.test(output)) {
+        readySeen = true;
+        if (!httpEnabled) {
+          finish({
+            name,
+            status: "pass",
+            detail: passDetail("printed ready/listening output and was still alive"),
+          });
+          return;
+        }
+        // Give the HTTP probe a short grace period after ready output so
+        // a real server is verified over HTTP, not just by its log line;
+        // a 5xx-only server keeps the full window to recover.
+        graceTimer = setTimeout(
+          () => {
+            if (settled || httpOk || httpServerError) return;
+            if (httpMode === "require") return; // full window decides
+            finish({
+              name,
+              status: "pass",
+              detail: passDetail("printed ready/listening output and was still alive"),
+            });
+          },
+          Math.min(READY_HTTP_GRACE_MS, probeMs),
+        );
+        graceTimer.unref?.();
       }
     };
     child.stdout?.on("data", onData);
@@ -228,14 +385,13 @@ export async function runSmokeCheck(
     });
     child.on("close", (code) => {
       if (settled) return;
-      const seconds = Math.round((Date.now() - started) / 100) / 10;
       finish({
         name,
         status: "fail",
         detail:
-          `\`${manager} run ${script}\` exited after ${seconds}s (exit ${code ?? "killed"}) ` +
+          `\`${manager} run ${script}\` exited after ${seconds()}s (exit ${code ?? "killed"}) ` +
           `before the ${Math.round(probeMs / 100) / 10}s probe window ended; a start/dev ` +
-          `script is expected to keep running.${tail() ? `\n${tail()}` : ""}`,
+          `script is expected to keep running.${httpNote()}${tail() ? `\n${tail()}` : ""}`,
       });
     });
   });

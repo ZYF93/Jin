@@ -79,6 +79,11 @@ describe("summarizeTaskMetrics", () => {
     expect(summary.completed).toBe(3);
     expect(summary.averageTokensPerTask).toBe(Math.round(6500 / 4));
     expect(summary.averageRepairRounds).toBe(0.75);
+    // Acceptance verdicts: 2 pass / 1 fail; the cancelled attempt ran no
+    // acceptance ("none") and stays out of the rate.
+    expect(summary.acceptancePassed).toBe(2);
+    expect(summary.acceptanceFailed).toBe(1);
+    expect(summary.acceptanceRate).toBeCloseTo(2 / 3);
     expect(summary.requestChanges).toBe(2);
     expect(summary.undos).toBe(1);
     expect(summary.scans).toBe(2);
@@ -92,6 +97,7 @@ describe("summarizeTaskMetrics", () => {
       implementation("cancelled", 0, 100, "2026-01-01T00:00:00.000Z"),
     ]);
     expect(summary.firstPassRate).toBeNull();
+    expect(summary.acceptanceRate).toBeNull();
     expect(summary.averageTokensPerTask).toBe(100);
     expect(summary.averageScanTokens).toBeNull();
   });

@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import type {
   AppState,
+  ArchitectureNodeDetail,
   AppSettings,
   ChatMode,
   ChatStream,
@@ -12,6 +13,7 @@ import type {
   GitCommit,
   GitCommitDetail,
   GitStatus,
+  InvariantTargetDraft,
   LspInstallResult,
   MarketplaceSearchResult,
   MenuAction,
@@ -26,6 +28,7 @@ import type {
   VersionReplay,
 } from "../../shared/ipc";
 import { setLanguage, t } from "../lib/i18n";
+import { applyAppStatePatch } from "../../shared/state-patch";
 import {
   draftForProject,
   draftWithRestoredTexts,
@@ -93,6 +96,9 @@ interface JinStore {
   expandedL0: ExpandedL0;
   leftTab: LeftTab;
   selectedNodeId: string | null;
+  /** On-demand architecture detail for the selected node (C batch 8). */
+  nodeDetail: ArchitectureNodeDetail | null;
+  loadNodeDetail: (nodeId: string | null) => Promise<void>;
   /** Direct-relation focus mode on the architecture canvas. */
   focusNodeId: string | null;
   /** Render the bundled demo architecture instead of a project. */
@@ -139,7 +145,16 @@ interface JinStore {
    * component state) so a failed draft restores even after switching
    * projects unmounted the constraint library.
    */
-  constraintDrafts: Record<string, { correction: string; invariant: string }>;
+  constraintDrafts: Record<
+    string,
+    {
+      correction: string;
+      invariant: string;
+      invariantModule?: string;
+      invariantExport?: string;
+      invariantSecondary?: string;
+    }
+  >;
   /** Text to refill the composer with (e.g. after undoing a message). */
   composerSeed: string;
   update: UpdateState | null;
@@ -183,7 +198,12 @@ interface JinStore {
   setDraft: (root: string | null, text: string) => void;
   setConstraintDraft: (
     root: string | null,
-    field: "correction" | "invariant",
+    field:
+      | "correction"
+      | "invariant"
+      | "invariantModule"
+      | "invariantExport"
+      | "invariantSecondary",
     text: string,
   ) => void;
   /** Drop one queued turn without sending. */
@@ -204,7 +224,7 @@ interface JinStore {
   /** Draft a pending constraint proposal from a correction; never auto-enabled. */
   proposeConstraint: (correctionText: string) => Promise<boolean>;
   /** Draft a pending property-test proposal from an invariant description. */
-  proposeInvariantTest: (invariantText: string) => Promise<boolean>;
+  proposeInvariantTest: (invariantText: string, target?: InvariantTargetDraft) => Promise<boolean>;
   approveConstraintProposal: (id: string) => Promise<void>;
   rejectConstraintProposal: (id: string) => Promise<void>;
   toggleConstraint: (id: string, enabled: boolean) => Promise<void>;
@@ -304,6 +324,13 @@ let toastSequence = 0;
 let lastEventSeq = 0;
 /** Latest intentional project switch; older switch results never apply. */
 let latestSwitchSeq = 0;
+/**
+ * Emitted-state version of the app state currently applied (C batch 8).
+ * A state-patch only applies on top of its exact baseVersion; anything else
+ * (invoke result from another base, project switch, empty state) resyncs.
+ */
+let appliedStateVersion: number | null = null;
+let stateResyncInFlight = false;
 /** Which execute() call currently owns the busy flag. */
 let busyOwnerSeq = 0;
 
@@ -392,6 +419,7 @@ export const useJin = create<JinStore>((set, get) => {
   };
 
   const acceptState = (next: AppState): void => {
+    appliedStateVersion = next.stateVersion ?? null;
     setLanguage(next.settings.language);
     const previous = get().app;
     const previousProject = previous?.project?.root ?? null;
@@ -452,6 +480,7 @@ export const useJin = create<JinStore>((set, get) => {
     }
     if (newProposal || reviewEnded) patch.reviewOpen = false;
     if (projectChanged) {
+      patch.nodeDetail = null;
       patch.fileTree = null;
       patch.fileTreeLoading = false;
       patch.selectedFile = null;
@@ -530,6 +559,7 @@ export const useJin = create<JinStore>((set, get) => {
     expandedL0: {},
     leftTab: "intents",
     selectedNodeId: null,
+    nodeDetail: null,
     focusNodeId: null,
     demoGraph: new URLSearchParams(window.location.search).get("demo") === "1",
     settingsOpen: false,
@@ -597,6 +627,34 @@ export const useJin = create<JinStore>((set, get) => {
             }
             if (event.type === "state") {
               acceptState(event.state);
+            } else if (event.type === "state-patch") {
+              const current = get().app;
+              if (
+                current &&
+                appliedStateVersion !== null &&
+                event.baseVersion === appliedStateVersion
+              ) {
+                acceptState({
+                  ...applyAppStatePatch(current, event.patch),
+                  stateVersion: event.stateVersion,
+                });
+              } else if (!stateResyncInFlight) {
+                // Base mismatch: an omitted domain only means "unchanged
+                // since baseVersion", which is not the state on screen.
+                // Resync with one full getState() instead of guessing.
+                stateResyncInFlight = true;
+                void window.jin
+                  .getState()
+                  .then((app) => {
+                    if ((app.project?.root ?? null) === (get().app?.project?.root ?? null)) {
+                      acceptState(app);
+                    }
+                  })
+                  .catch(() => undefined)
+                  .finally(() => {
+                    stateResyncInFlight = false;
+                  });
+              }
             } else if (event.type === "chat-delete") {
               // The main process is authoritative for chat history; mirror its
               // cut (the recalled message and every later one) so the deleted
@@ -811,6 +869,7 @@ export const useJin = create<JinStore>((set, get) => {
         constraintDrafts: {
           ...state.constraintDrafts,
           [root]: {
+            ...state.constraintDrafts[root],
             correction: state.constraintDrafts[root]?.correction ?? "",
             invariant: state.constraintDrafts[root]?.invariant ?? "",
             [field]: text,
@@ -941,11 +1000,11 @@ export const useJin = create<JinStore>((set, get) => {
       return true;
     },
 
-    proposeInvariantTest: async (invariantText) => {
+    proposeInvariantTest: async (invariantText, target) => {
       const text = invariantText.trim();
       if (!text) return false;
       const result = await executeDetailed(t("busy.proposingConstraint"), () =>
-        window.jin.proposeInvariantTest(text),
+        window.jin.proposeInvariantTest(text, target),
       );
       if (!result) return false;
       // The proposal landed in the project it was drafted for, even if the
@@ -1474,7 +1533,31 @@ export const useJin = create<JinStore>((set, get) => {
       }
     },
 
-    setSelectedNode: (id) => set({ selectedNodeId: id }),
+    setSelectedNode: (id) => {
+      set({ selectedNodeId: id });
+      void get().loadNodeDetail(id);
+    },
+
+    loadNodeDetail: async (nodeId) => {
+      if (!nodeId || !window.jin?.getArchitectureNode) {
+        set({ nodeDetail: null });
+        return;
+      }
+      const root = get().app?.project?.root ?? null;
+      const recordId = get().app?.snapshot?.lastRecordId ?? null;
+      const cached = get().nodeDetail;
+      if (cached?.node.id === nodeId && cached.snapshotRecordId === recordId) return;
+      try {
+        const detail = await window.jin.getArchitectureNode(nodeId);
+        // Drop stale answers: selection or project moved while fetching.
+        if (get().selectedNodeId !== nodeId) return;
+        if ((get().app?.project?.root ?? null) !== root) return;
+        set({ nodeDetail: detail });
+      } catch {
+        // Detail is an enrichment; the canvas already has the snapshot node.
+        if (get().selectedNodeId === nodeId) set({ nodeDetail: null });
+      }
+    },
 
     setFocusNode: (id) => set({ focusNodeId: id }),
 

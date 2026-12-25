@@ -8,11 +8,7 @@ import type {
   ImplementationCheck,
 } from "../../../shared/ledger/types";
 import type { ScanResult } from "../scan/scanner";
-import {
-  buildSandboxEnv,
-  detectNetworkIsolation,
-  wrapWithNetworkIsolation,
-} from "../agent/sandbox";
+import { buildSandboxEnv, wrapSandboxedCommand } from "../agent/sandbox";
 
 export interface VerifyInput {
   root: string;
@@ -185,14 +181,20 @@ function runScript(
 ): Promise<ImplementationCheck> {
   const baseArgs = ["run", script];
   const baseCommand = process.platform === "win32" ? `${manager}.cmd` : manager;
-  // Sandbox mode: same env whitelist + best-effort network isolation as
-  // agent shell commands, so a test script cannot read provider keys from
-  // the environment or phone home where the platform can prevent it.
-  const wrapped = sandbox
-    ? wrapWithNetworkIsolation(baseCommand, baseArgs, detectNetworkIsolation())
-    : { executable: baseCommand, args: baseArgs };
-  const command = wrapped.executable;
-  const args = wrapped.args;
+  // Sandbox mode: same env whitelist + best-effort network/filesystem
+  // isolation as agent shell commands, so a test script cannot read
+  // provider keys from the environment, phone home, or write outside the
+  // workspace where the platform can prevent it. The achieved levels are
+  // appended to the check detail, never assumed.
+  const wrapped = sandbox ? wrapSandboxedCommand(baseCommand, baseArgs, root) : null;
+  const command = wrapped?.executable ?? baseCommand;
+  const args = wrapped?.args ?? baseArgs;
+  const sandboxNote = wrapped
+    ? `\nSandbox: network isolation ${wrapped.networkIsolation}, filesystem isolation ${wrapped.filesystemIsolation}` +
+      (wrapped.filesystemIsolation === "none"
+        ? " (writes outside the workspace detected, not prevented on this platform)."
+        : " (writes outside the workspace blocked read-only).")
+    : "";
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(abortError());
@@ -227,14 +229,15 @@ function runScript(
           resolve({
             name: script,
             status: "fail",
-            detail: `${timeout ? "Timed out" : error.message}\n${output.slice(-2000)}`.trim(),
+            detail:
+              `${timeout ? "Timed out" : error.message}\n${output.slice(-2000)}${sandboxNote}`.trim(),
           });
           return;
         }
         resolve({
           name: script,
           status: "pass",
-          detail: output.slice(-2000) || "Passed",
+          detail: `${output.slice(-2000) || "Passed"}${sandboxNote}`,
         });
       },
     );

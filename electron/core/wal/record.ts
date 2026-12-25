@@ -1,20 +1,21 @@
 import { hashValue, isSha256 } from "../hash/canonical";
 import { isUlid } from "../ids/ulid";
 import { parseHlc } from "../time/hlc";
-import type {
-  Actor,
-  ArchOp,
-  Decision,
-  EdgeKind,
-  ImplementationRecord,
-  Intent,
-  NodeKind,
-  NodeLevel,
-  Touch,
-  ConstraintAudit,
-  WalRecord,
-  WalRecordDraft,
-  WalRecordType,
+import {
+  isEdgeKind,
+  isNodeKind,
+  isNodeLevel,
+  isNodeStatus,
+  type Actor,
+  type ArchOp,
+  type Decision,
+  type ImplementationRecord,
+  type Intent,
+  type Touch,
+  type ConstraintAudit,
+  type WalRecord,
+  type WalRecordDraft,
+  type WalRecordType,
 } from "../../../shared/ledger/types";
 
 const RECORD_TYPES: ReadonlySet<string> = new Set<WalRecordType>([
@@ -24,44 +25,6 @@ const RECORD_TYPES: ReadonlySet<string> = new Set<WalRecordType>([
   "decision",
   "implementation",
   "constraint",
-]);
-
-const NODE_LEVELS: ReadonlySet<string> = new Set<NodeLevel>(["L0", "L1", "facet"]);
-const NODE_KINDS: ReadonlySet<string> = new Set<NodeKind>([
-  "system",
-  "domain",
-  "module",
-  "layer",
-  "external",
-  "component",
-  "hook",
-  "entity",
-  "service",
-  "repository",
-  "route",
-  "store",
-  "type",
-  "function",
-  "table",
-  "schema",
-  "config",
-  "document",
-  "method",
-  "field",
-  "property",
-  "section",
-]);
-const EDGE_KINDS: ReadonlySet<string> = new Set<EdgeKind>([
-  "contains",
-  "depends_on",
-  "uses",
-  "implements",
-  "extends",
-  "references",
-  "renders",
-  "reads",
-  "writes",
-  "constrains",
 ]);
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -128,40 +91,69 @@ function validateIntent(payload: unknown, versionId: string): string[] {
   return issues;
 }
 
+/**
+ * WAL rules for one node draft, shared by `node.add` validation and by the
+ * scan checkpoint: a checkpoint node that would fail WAL validation must
+ * never be persisted, or resume would re-offer poisoned nodes forever.
+ * Enum membership comes from shared/arch/types (single source); kind-for-
+ * level matching is enforced by the parsers that author nodes, not here,
+ * so WALs written before that tightening still replay.
+ */
+export function validateArchNodeDraft(node: unknown, label = "node"): string[] {
+  if (!isObject(node)) return [`${label} must be an object`];
+  const issues: string[] = [];
+  if (!isUlid(node.id)) issues.push(`${label}.id must be a ULID`);
+  if (!isNodeLevel(node.level)) issues.push(`${label}.level is invalid`);
+  if (!isNodeKind(node.kind)) issues.push(`${label}.kind is invalid`);
+  if (!isNonEmptyString(node.name)) issues.push(`${label}.name is required`);
+  if (node.parentId !== null && !isUlid(node.parentId))
+    issues.push(`${label}.parentId must be a ULID or null`);
+  if (node.intentId !== null && !isUlid(node.intentId))
+    issues.push(`${label}.intentId must be a ULID or null`);
+  if (!isNodeStatus(node.status)) issues.push(`${label}.status is invalid`);
+  if (!isObject(node.metadata)) issues.push(`${label}.metadata must be an object`);
+  return issues;
+}
+
+/** WAL rules for one edge draft (see validateArchNodeDraft). */
+export function validateArchEdgeDraft(edge: unknown, label = "edge"): string[] {
+  if (!isObject(edge)) return [`${label} must be an object`];
+  const issues: string[] = [];
+  if (!isUlid(edge.id)) issues.push(`${label}.id must be a ULID`);
+  if (!isUlid(edge.from)) issues.push(`${label}.from must be a ULID`);
+  if (!isUlid(edge.to)) issues.push(`${label}.to must be a ULID`);
+  if (!isEdgeKind(edge.kind)) issues.push(`${label}.kind is invalid`);
+  if (!isObject(edge.metadata)) issues.push(`${label}.metadata must be an object`);
+  return issues;
+}
+
 function validateOp(payload: unknown): string[] {
   if (!isObject(payload)) return ["op payload must be an object"];
   const issues: string[] = [];
   const op = payload.op;
   if (op === "node.add") {
     if (!isObject(payload.node)) return ["node.add requires node"];
-    const node = payload.node;
-    if (!isUlid(node.id)) issues.push("node.add node.id must be a ULID");
-    if (!NODE_LEVELS.has(String(node.level))) issues.push("node.add node.level is invalid");
-    if (!NODE_KINDS.has(String(node.kind))) issues.push("node.add node.kind is invalid");
-    if (!isNonEmptyString(node.name)) issues.push("node.add node.name is required");
-    if (node.parentId !== null && !isUlid(node.parentId))
-      issues.push("node.add node.parentId must be a ULID or null");
-    if (node.intentId !== null && !isUlid(node.intentId))
-      issues.push("node.add node.intentId must be a ULID or null");
-    if (node.status !== "active" && node.status !== "planned" && node.status !== "deprecated") {
-      issues.push("node.add node.status is invalid");
-    }
-    if (!isObject(node.metadata)) issues.push("node.add node.metadata must be an object");
+    issues.push(...validateArchNodeDraft(payload.node, "node.add node"));
   } else if (op === "node.update") {
     if (!isUlid(payload.id)) issues.push("node.update id must be a ULID");
     if (!isSha256(payload.beforeHash)) issues.push("node.update beforeHash must be a sha256 hash");
-    if (!isObject(payload.patch)) issues.push("node.update patch must be an object");
+    if (!isObject(payload.patch)) {
+      issues.push("node.update patch must be an object");
+    } else {
+      const patch = payload.patch;
+      if (patch.level !== undefined && !isNodeLevel(patch.level))
+        issues.push("node.update patch.level is invalid");
+      if (patch.kind !== undefined && !isNodeKind(patch.kind))
+        issues.push("node.update patch.kind is invalid");
+      if (patch.status !== undefined && !isNodeStatus(patch.status))
+        issues.push("node.update patch.status is invalid");
+    }
   } else if (op === "node.remove") {
     if (!isUlid(payload.id)) issues.push("node.remove id must be a ULID");
     if (!isSha256(payload.beforeHash)) issues.push("node.remove beforeHash must be a sha256 hash");
   } else if (op === "edge.add") {
     if (!isObject(payload.edge)) return ["edge.add requires edge"];
-    const edge = payload.edge;
-    if (!isUlid(edge.id)) issues.push("edge.add edge.id must be a ULID");
-    if (!isUlid(edge.from)) issues.push("edge.add edge.from must be a ULID");
-    if (!isUlid(edge.to)) issues.push("edge.add edge.to must be a ULID");
-    if (!EDGE_KINDS.has(String(edge.kind))) issues.push("edge.add edge.kind is invalid");
-    if (!isObject(edge.metadata)) issues.push("edge.add edge.metadata must be an object");
+    issues.push(...validateArchEdgeDraft(payload.edge, "edge.add edge"));
   } else if (op === "edge.remove") {
     if (!isUlid(payload.id)) issues.push("edge.remove id must be a ULID");
     if (!isSha256(payload.beforeHash)) issues.push("edge.remove beforeHash must be a sha256 hash");

@@ -8,7 +8,16 @@
  *   JIN_SMOKE_APP=/path/to/jin node scripts/smoke-packaged.mjs
  */
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -69,6 +78,50 @@ function findExecutable() {
   return candidates[0];
 }
 
+/**
+ * The packaged BGE weights must be the real ONNX file, not an unpulled
+ * Git LFS pointer (packaging guard: scripts/check-bge-asset.mjs; this is
+ * the second line of defence for builds that bypassed it). Header-only
+ * read; constants mirror electron/core/rag/bge.ts.
+ */
+function checkPackagedBgeAsset(executable) {
+  const roots = [dirname(executable), dirname(dirname(executable))];
+  const candidates = roots.flatMap((root) =>
+    walk(root).filter((path) => basename(path) === "bge-small.onnx"),
+  );
+  if (candidates.length === 0) {
+    throw new Error(
+      "Packaged BGE model asset (bge-small.onnx) not found next to the executable; " +
+        "retrieval would degrade to feature-hash vectors.",
+    );
+  }
+  for (const path of candidates) {
+    const fd = openSync(path, "r");
+    try {
+      const head = Buffer.alloc(64);
+      const read = readSync(fd, head, 0, head.length, 0);
+      if (
+        head
+          .subarray(0, read)
+          .toString("utf8")
+          .startsWith("version https://git-lfs.github.com/spec/v1")
+      ) {
+        throw new Error(
+          `Packaged BGE model asset at ${path} is an unpulled Git LFS pointer; run \`git lfs pull\` and repackage.`,
+        );
+      }
+      if (statSync(path).size < 1024 * 1024) {
+        throw new Error(
+          `Packaged BGE model asset at ${path} is implausibly small; repackage after \`git lfs pull\`.`,
+        );
+      }
+    } finally {
+      closeSync(fd);
+    }
+  }
+  console.log(`[smoke] BGE asset OK: ${candidates[0]}`);
+}
+
 function main() {
   const executable = findExecutable();
   const smokeUserData = mkdtempSync(join(tmpdir(), "jin-packaged-smoke-"));
@@ -80,6 +133,7 @@ function main() {
   }
 
   console.log(`[smoke] ${executable}`);
+  checkPackagedBgeAsset(executable);
   const env = {
     ...process.env,
     JIN_SMOKE_TEST: "1",

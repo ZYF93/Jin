@@ -20,6 +20,23 @@ function median(values: readonly number[]): number | null {
 
 /** Intent creation → first approval. A non-monotonic clock is ignored, not guessed. */
 function approvalMetrics(snapshot: ArchSnapshot): ApprovalMetrics {
+  let approved = 0;
+  let rejected = 0;
+  let rolledBack = 0;
+  for (const decision of Object.values(snapshot.decisions)) {
+    if (decision.decision === "approved") approved += 1;
+    else if (decision.decision === "rejected") rejected += 1;
+    else if (decision.decision === "rolled_back") rolledBack += 1;
+    // "cancelled" (approved but never implemented) is neither an approval
+    // outcome nor a rollback of landed code; it stays out of both rates.
+  }
+  const rates = {
+    approved,
+    rejected,
+    approvalRate: approved + rejected > 0 ? approved / (approved + rejected) : null,
+    rolledBack,
+    rollbackRate: approved > 0 ? rolledBack / approved : null,
+  };
   const durations: number[] = [];
   for (const version of Object.values(snapshot.versions)) {
     const intent = snapshot.intents[version.intentId];
@@ -38,13 +55,14 @@ function approvalMetrics(snapshot: ArchSnapshot): ApprovalMetrics {
     durations.push(duration);
   }
   if (durations.length === 0) {
-    return { count: 0, averageMs: null, medianMs: null };
+    return { count: 0, averageMs: null, medianMs: null, ...rates };
   }
   const total = durations.reduce((sum, value) => sum + value, 0);
   return {
     count: durations.length,
     averageMs: Math.round(total / durations.length),
     medianMs: median(durations),
+    ...rates,
   };
 }
 

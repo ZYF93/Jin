@@ -113,6 +113,8 @@ export function summarizeTaskMetrics(events: readonly TaskMetricEvent[]): Delive
   let firstPass = 0;
   let taskTokens = 0;
   let repairRounds = 0;
+  let acceptancePassed = 0;
+  let acceptanceFailed = 0;
   let requestChanges = 0;
   let undos = 0;
   let scans = 0;
@@ -124,6 +126,8 @@ export function summarizeTaskMetrics(events: readonly TaskMetricEvent[]): Delive
         tasks += 1;
         taskTokens += counter(event.tokens);
         repairRounds += counter(event.repairRounds);
+        if (event.acceptance === "pass") acceptancePassed += 1;
+        else if (event.acceptance === "fail") acceptanceFailed += 1;
         if (event.outcome === "pass") {
           passed += 1;
           if (counter(event.repairRounds) === 0) firstPass += 1;
@@ -154,6 +158,12 @@ export function summarizeTaskMetrics(events: readonly TaskMetricEvent[]): Delive
     completed,
     averageTokensPerTask: tasks > 0 ? Math.round(taskTokens / tasks) : null,
     averageRepairRounds: tasks > 0 ? Math.round((repairRounds / tasks) * 100) / 100 : null,
+    acceptancePassed,
+    acceptanceFailed,
+    acceptanceRate:
+      acceptancePassed + acceptanceFailed > 0
+        ? acceptancePassed / (acceptancePassed + acceptanceFailed)
+        : null,
     requestChanges,
     undos,
     scans,

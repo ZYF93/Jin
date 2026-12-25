@@ -101,6 +101,18 @@ describe("computeProjectMetrics", () => {
       "decision-b": decision("decision-b", "b", "approved", "2026-01-01T00:04:00.000Z"),
       "decision-c": decision("decision-c", "c", "rejected", "2026-01-01T00:01:00.000Z"),
       "decision-d": decision("decision-d", "d", "approved", "2026-01-01T00:06:00.000Z"),
+      "decision-d-rollback": decision(
+        "decision-d-rollback",
+        "d",
+        "rolled_back",
+        "2026-01-01T00:09:00.000Z",
+      ),
+      "decision-b-cancel": decision(
+        "decision-b-cancel",
+        "b",
+        "cancelled",
+        "2026-01-01T00:10:00.000Z",
+      ),
     };
     snapshot.implementations = {
       // A's older implementation failed drift, but only the latest one counts.
@@ -153,6 +165,11 @@ describe("computeProjectMetrics", () => {
       count: 3,
       averageMs: 240_000,
       medianMs: 240_000,
+      approved: 3,
+      rejected: 1,
+      approvalRate: 3 / 4,
+      rolledBack: 1,
+      rollbackRate: 1 / 3,
     });
     expect(metrics.drift).toEqual({ implemented: 3, drifted: 1, rate: 1 / 3 });
     expect(metrics.reuse).toEqual({
@@ -184,7 +201,18 @@ describe("computeProjectMetrics", () => {
       pricedCalls: 0,
     });
 
-    expect(metrics.approval).toEqual({ count: 0, averageMs: null, medianMs: null });
+    // The approval exists but its clock is non-monotonic: durations drop
+    // it, the decision counts still see it.
+    expect(metrics.approval).toEqual({
+      count: 0,
+      averageMs: null,
+      medianMs: null,
+      approved: 1,
+      rejected: 0,
+      approvalRate: 1,
+      rolledBack: 0,
+      rollbackRate: 0,
+    });
     expect(metrics.drift.rate).toBeNull();
     expect(metrics.reuse.rate).toBeNull();
   });

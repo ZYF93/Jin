@@ -1,14 +1,14 @@
-import type {
-  ArchEdgeDraft,
-  ArchNode,
-  ArchNodeDraft,
-  ArchOp,
-  ArchSnapshot,
-  L0Kind,
-  L1Kind,
-  NodeIntent,
-  NodeKind,
-  NodeStatus,
+import {
+  isKindForLevel,
+  isNodeStatus,
+  type ArchEdgeDraft,
+  type ArchNode,
+  type ArchNodeDraft,
+  type ArchOp,
+  type ArchSnapshot,
+  type NodeIntent,
+  type NodeKind,
+  type NodeStatus,
 } from "../../../shared/ledger/types";
 import { translate, type Language } from "../../../shared/i18n";
 import { hashEdgeForWrite, hashNodeForWrite } from "../arch/snapshot";
@@ -39,31 +39,8 @@ export function planApprovalBlockers(
   return blockers;
 }
 
-const L0_KINDS = new Set<string>(["system", "domain", "module", "layer", "external"]);
-const L1_KINDS = new Set<string>([
-  "component",
-  "hook",
-  "entity",
-  "service",
-  "repository",
-  "route",
-  "store",
-  "type",
-  "module",
-  "function",
-  "table",
-  "schema",
-  "config",
-  "document",
-]);
-const FACET_KINDS = new Set<string>(["method", "field", "property", "section"]);
-const STATUSES = new Set<string>(["active", "planned", "deprecated"]);
-
 function nodeKindForLevel(level: string, kind: string): NodeKind | null {
-  if (level === "L0" && L0_KINDS.has(kind)) return kind as L0Kind;
-  if (level === "L1" && L1_KINDS.has(kind)) return kind as L1Kind;
-  if (level === "facet" && FACET_KINDS.has(kind)) return kind as NodeKind;
-  return null;
+  return isKindForLevel(level, kind) ? kind : null;
 }
 
 function findSystemId(snapshot: ArchSnapshot): string | null {
@@ -179,7 +156,7 @@ export function normalizePlan(
         if (patch.responsibility) {
           draft.raw = { ...draft.raw, responsibility: patch.responsibility };
         }
-        if (patch.status && STATUSES.has(patch.status)) {
+        if (patch.status && isNodeStatus(patch.status)) {
           draft.raw = { ...draft.raw, status: patch.status };
         }
         if (patch.metadata) {
@@ -260,9 +237,7 @@ export function normalizePlan(
         `New node "${draft.raw.name}" referenced an unknown parent; attached to the system root`,
       );
     }
-    const status: NodeStatus = STATUSES.has(draft.raw.status ?? "")
-      ? (draft.raw.status as NodeStatus)
-      : "planned";
+    const status: NodeStatus = isNodeStatus(draft.raw.status) ? draft.raw.status : "planned";
     const node: ArchNodeDraft = {
       id: draft.actualId,
       level: draft.level,
