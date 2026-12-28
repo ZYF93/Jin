@@ -5,6 +5,9 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 import type { ImplementationCheck } from "../../../shared/ledger/types";
 import {
   formatFailureEvidence,
+  frontendEvidenceCheck,
+  frontendEvidenceWaiver,
+  hasFrontendRuntimeEvidence,
   ImplementationPipelineError,
   materializeStagedEdits,
   runVerificationPipeline,
@@ -360,5 +363,41 @@ describe("deterministic hard failures", () => {
     });
     expect(result.projectChecks).toHaveLength(2);
     expect(order).toEqual(["acceptance", "commit"]);
+  });
+});
+
+describe("frontend runtime evidence gate", () => {
+  it("ignores non-frontend changes and accepts build/smoke/command evidence", () => {
+    expect(frontendEvidenceCheck(["src/a.ts"], [pass("test")])).toBe(null);
+    expect(frontendEvidenceCheck(["src/App.tsx"], [pass("build")])).toBe(null);
+    expect(frontendEvidenceCheck(["src/App.tsx"], [pass("packages/ui: build:web")])).toBe(null);
+    expect(frontendEvidenceCheck(["src/App.tsx"], [pass("smoke: startup")])).toBe(null);
+    expect(frontendEvidenceCheck(["src/App.tsx"], [pass("assertion: $ pnpm build (exit 0)")])).toBe(
+      null,
+    );
+    expect(hasFrontendRuntimeEvidence([pass("typecheck"), pass("test"), pass("lint")])).toBe(false);
+  });
+
+  it("fails explicitly when only typecheck/test/lint passed", () => {
+    const check = frontendEvidenceCheck(
+      ["src/App.tsx", "src/app.css"],
+      [pass("typecheck"), pass("test"), skip("build")],
+    );
+    expect(check?.status).toBe("fail");
+    expect(check?.detail).toContain("src/App.tsx");
+    expect(check?.detail).toMatch(/build script|smoke|command assertion/);
+    expect(check?.detail).toMatch(/waiver/);
+  });
+
+  it("reports an explicit plan waiver as a visible skip quoting it", () => {
+    const waiver = frontendEvidenceWaiver([
+      "Loading state shows a spinner",
+      "Frontend runtime evidence waived: design-only mock, no build in this repo",
+    ]);
+    expect(waiver).toContain("waived");
+    const check = frontendEvidenceCheck(["src/App.tsx"], [pass("test")], waiver);
+    expect(check?.status).toBe("skip");
+    expect(check?.detail).toContain("design-only mock");
+    expect(frontendEvidenceWaiver(["Waive the migration step"])).toBeUndefined();
   });
 });

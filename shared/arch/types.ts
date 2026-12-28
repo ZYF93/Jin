@@ -6,7 +6,7 @@
  * snapshot is a fold of approved WAL records, never the source of truth.
  */
 
-import type { DeterministicAssertion } from "../constraints";
+import type { BrowserAssertion, DeterministicAssertion } from "../constraints";
 
 export type ActorKind = "user" | "agent" | "system";
 
@@ -159,6 +159,15 @@ export interface IntentTask {
    * records written before assertions existed fold unchanged.
    */
   assertions?: DeterministicAssertion[];
+  /**
+   * Browser runtime acceptance (restricted DSL, see BrowserAssertion in
+   * shared/constraints), executed by the frontend verification stage in a
+   * hidden browser window against the built/served frontend. A failure is
+   * a hard failure like `assertions`. Separate field, not an assertion
+   * kind, so the non-browser assertion executor can never silently skip
+   * one. Optional so WAL records written before it existed fold unchanged.
+   */
+  browserAssertions?: BrowserAssertion[];
   /** Project-relative implementation paths approved for this task. */
   files?: string[];
 }
@@ -172,6 +181,8 @@ export interface NodeIntent {
   acceptance: string[];
   /** Deterministic assertions for this node; see IntentTask.assertions. */
   assertions?: DeterministicAssertion[];
+  /** Browser assertions for this node; see IntentTask.browserAssertions. */
+  browserAssertions?: BrowserAssertion[];
 }
 
 export interface Intent {

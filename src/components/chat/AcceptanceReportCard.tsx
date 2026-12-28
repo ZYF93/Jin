@@ -39,6 +39,7 @@ function GateIcon({ status }: { status: AcceptanceGate["status"] }) {
 }
 
 function CheckEvidence({ check }: { check: AcceptanceGateCheck }) {
+  const t = useT();
   return (
     <div className="min-w-0">
       <div className="flex items-start gap-1.5 text-[11px] leading-snug">
@@ -51,6 +52,17 @@ function CheckEvidence({ check }: { check: AcceptanceGateCheck }) {
         <pre className="mt-1 max-h-36 overflow-auto rounded-md bg-[var(--code-bg)] p-2 font-mono-ui text-[10.5px] leading-snug whitespace-pre-wrap text-[var(--muted)]">
           {check.detail}
         </pre>
+      ) : null}
+      {check.artifacts && check.artifacts.length > 0 ? (
+        <div className="mt-1 text-[10.5px] leading-snug text-[var(--faint)]">
+          <span className="font-semibold">{t("chat.acceptance.artifacts")}</span>
+          {check.artifacts.map((artifact) => (
+            <div key={`${artifact.path}-${artifact.hash}`} className="font-mono-ui break-all">
+              {artifact.kind}
+              {artifact.label ? ` (${artifact.label})` : ""}: {artifact.path}
+            </div>
+          ))}
+        </div>
       ) : null}
     </div>
   );

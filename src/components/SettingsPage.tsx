@@ -995,8 +995,8 @@ function SafetySection({ settings, lang, save }: SectionProps) {
           title={L(lang, "命令超时", "Command timeout")}
           desc={L(
             lang,
-            "覆盖 Agent shell 与约束/断言命令：单条最长跑多久，超时杀掉并把输出尾巴给模型。默认 120 秒，范围 5–600。项目检查（typecheck/test/lint）取 max(此值, 180 秒)，不会被调得更严；启动冒烟固定探活 8 秒，不受此值影响。",
-            "Covers agent shell and constraint/assertion commands; killed on timeout with output tail. Default 120s, range 5–600. Project checks (typecheck/test/lint) use max(this, 180s) and are never tightened by it; the startup smoke probe is fixed at 8s.",
+            "覆盖 Agent shell 与约束/断言命令：单条最长跑多久，超时杀掉并把输出尾巴给模型。默认 120 秒，范围 5–600。项目检查（typecheck/lint/test/build，含 monorepo 受影响包）取 max(此值, 180 秒)，不会被调得更严；启动冒烟固定探活 8 秒，不受此值影响。",
+            "Covers agent shell and constraint/assertion commands; killed on timeout with output tail. Default 120s, range 5–600. Project checks (typecheck/lint/test/build, incl. affected monorepo packages) use max(this, 180s) and are never tightened by it; the startup smoke probe is fixed at 8s.",
           )}
         >
           <CommitNumber

@@ -14,7 +14,7 @@ import type { EdgeChange, NodeChange, RiskHint } from "../../shared/arch/diff";
 import type { MessageKey } from "../../shared/i18n";
 import type { ProposalRevisionDiff, ProposalView } from "../../shared/ipc";
 import { isEmptyRevisionDiff } from "../../shared/plan-revision-diff";
-import { describeAssertion } from "../../shared/constraints";
+import { describeAssertion, describeBrowserAssertion } from "../../shared/constraints";
 import { useT } from "../lib/i18n";
 import {
   diffVisibleCounts,
@@ -166,6 +166,22 @@ function NodeIntentCard({
                 >
                   <ShieldCheck size={11} className="mt-0.5 shrink-0 text-[var(--accent)]" />
                   <span className="break-words">{describeAssertion(assertion)}</span>
+                </div>
+              ))}
+            </div>
+          ) : null}
+          {nodeIntent.browserAssertions?.length ? (
+            <div className="mt-1 space-y-0.5">
+              <span className="text-[11px] font-semibold text-[var(--muted)]">
+                {t("review.browserAssertions")}
+              </span>
+              {nodeIntent.browserAssertions.map((assertion, index) => (
+                <div
+                  key={index}
+                  className="font-mono-ui flex items-start gap-1.5 text-[11px] leading-relaxed text-[var(--muted)]"
+                >
+                  <ShieldCheck size={11} className="mt-0.5 shrink-0 text-[var(--accent)]" />
+                  <span className="break-words">{describeBrowserAssertion(assertion)}</span>
                 </div>
               ))}
             </div>
@@ -736,6 +752,22 @@ function ReviewDetails({ proposal }: { proposal: ProposalView }) {
                         >
                           <ShieldCheck size={11} className="mt-0.5 shrink-0 text-[var(--accent)]" />
                           <span className="break-words">{describeAssertion(assertion)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                  {task.browserAssertions?.length ? (
+                    <div className="mt-1.5 space-y-1">
+                      <div className="text-[11px] font-semibold text-[var(--muted)]">
+                        {t("review.browserAssertions")}
+                      </div>
+                      {task.browserAssertions.map((assertion, index) => (
+                        <div
+                          key={index}
+                          className="font-mono-ui flex items-start gap-1.5 text-[11px] leading-relaxed text-[var(--muted)]"
+                        >
+                          <ShieldCheck size={11} className="mt-0.5 shrink-0 text-[var(--accent)]" />
+                          <span className="break-words">{describeBrowserAssertion(assertion)}</span>
                         </div>
                       ))}
                     </div>

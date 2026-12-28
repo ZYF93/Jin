@@ -1,5 +1,6 @@
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -121,5 +122,35 @@ describe("implementation workspace", () => {
         content: "export const count = 2;\n",
       })),
     ).toThrow(/Implementation conflict.*src\/counter\.ts/);
+  });
+});
+
+describe("monorepo isolation workspace", () => {
+  it("symlinks nested package node_modules instead of copying them", async () => {
+    const root = fixture();
+    mkdirSync(join(root, "packages", "ui", "src"), { recursive: true });
+    mkdirSync(join(root, "packages", "ui", "node_modules", "dep"), { recursive: true });
+    mkdirSync(join(root, "node_modules", "rootdep"), { recursive: true });
+    writeFileSync(join(root, "package.json"), JSON.stringify({ name: "root" }));
+    writeFileSync(join(root, "packages", "ui", "package.json"), JSON.stringify({ name: "@x/ui" }));
+    writeFileSync(join(root, "packages", "ui", "src", "Button.tsx"), "export {};\n");
+    writeFileSync(
+      join(root, "packages", "ui", "node_modules", "dep", "index.js"),
+      "module.exports=1;\n",
+    );
+    writeFileSync(join(root, "node_modules", "rootdep", "index.js"), "module.exports=2;\n");
+    const workspace = await createImplementationWorkspace(root);
+    try {
+      const nested = join(workspace, "packages", "ui", "node_modules");
+      expect(lstatSync(nested).isSymbolicLink()).toBe(true);
+      expect(readFileSync(join(nested, "dep", "index.js"), "utf8")).toContain("=1");
+      expect(lstatSync(join(workspace, "node_modules")).isSymbolicLink()).toBe(true);
+      expect(existsSync(join(workspace, "packages", "ui", "src", "Button.tsx"))).toBe(true);
+    } finally {
+      await disposeImplementationWorkspace(workspace);
+    }
+    // Disposal must not delete through the symlinks into the real project.
+    expect(existsSync(join(root, "packages", "ui", "node_modules", "dep", "index.js"))).toBe(true);
+    expect(existsSync(join(root, "node_modules", "rootdep", "index.js"))).toBe(true);
   });
 });

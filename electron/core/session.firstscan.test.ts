@@ -248,3 +248,47 @@ describe("first scan via architecture design agent", () => {
     MULTI_SESSION_TEST_TIMEOUT_MS,
   );
 });
+
+describe("empty project (new-project flow)", () => {
+  it("initialize on an empty directory scans nothing, calls no model, and unlocks chat", async () => {
+    rmSync(join(tmpDir, "src"), { recursive: true, force: true });
+    let designerCalls = 0;
+    const counting = makeDesigner(true);
+    const session = makeSession(async (input) => {
+      designerCalls += 1;
+      return counting(input);
+    });
+    await session.initialize();
+    expect(designerCalls).toBe(0);
+    const state = session.getState() as {
+      scan: { firstScanComplete: boolean; phase: string };
+      messages: Array<{ content: string }>;
+    };
+    expect(state.scan.firstScanComplete).toBe(true);
+    expect(state.scan.phase).toBe("ready");
+    const text = state.messages.map((m) => m.content).join("\n");
+    expect(text).toMatch(/empty project/i);
+    expect(text).toMatch(/no model tokens|nothing was scanned/i);
+    expect(text).toMatch(/describe what you want to build/i);
+  });
+
+  it("manual scan with zero files makes zero model calls and states the exits", async () => {
+    rmSync(join(tmpDir, "src"), { recursive: true, force: true });
+    let designerCalls = 0;
+    const counting = makeDesigner(true);
+    const session = makeSession(async (input) => {
+      designerCalls += 1;
+      return counting(input);
+    });
+    await session.scan();
+    expect(designerCalls).toBe(0);
+    const state = session.getState() as {
+      scan: { firstScanComplete: boolean };
+      messages: Array<{ content: string }>;
+    };
+    expect(state.scan.firstScanComplete).toBe(true);
+    const text = state.messages.map((m) => m.content).join("\n");
+    expect(text).toMatch(/zero model calls/i);
+    expect(text).toMatch(/scan again/i);
+  });
+});

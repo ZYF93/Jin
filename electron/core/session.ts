@@ -69,12 +69,14 @@ import {
   acceptanceCriteria,
   hasAcceptance,
   implementationVerified,
+  repairFeedbackFromChecks,
   reviewProposalAcceptance,
   skippedChecks,
 } from "./agent/acceptance";
 import {
   describeConstraintRule,
   intentAssertions,
+  intentBrowserAssertions,
   type ConstraintAudit,
   type ConstraintFileDraft,
   type ConstraintProposal,
@@ -127,6 +129,7 @@ import {
   consumeToolsUnsupportedHint,
 } from "./agent/provider";
 import { ensureConfigWithWarnings, walPath, cachePath, type JinConfig } from "./project/config";
+import { isEmptyProjectRoot } from "./project/init";
 import { backupCorruptFile } from "./corrupt-backup";
 import { loadHooksState } from "./agent/hooks";
 import {
@@ -177,6 +180,10 @@ import {
 import { applyUnifiedPatchFile, parseUnifiedPatch } from "./agent/patch";
 import {
   formatFailureEvidence,
+  frontendEvidenceCheck,
+  frontendEvidenceWaiver,
+  frontendPaths,
+  uiTasksMissingAssertions,
   ImplementationPipelineError,
   materializeStagedEdits,
   runVerificationPipeline,
@@ -199,6 +206,7 @@ import { readScanManifest, writeScanManifest } from "./scan/manifest";
 import { estimateArchitectureDesign, runArchitectureDesignAgent } from "./scan/arch-agent";
 import { gitState, runProjectChecks, verifyArchitecture } from "./verify/verify";
 import { runSmokeCheck } from "./verify/smoke";
+import { runFrontendVerify } from "./verify/frontend-verify";
 import { installMergeDriver, mergeInstructions } from "./git/merge-driver";
 import type { SettingsStore } from "./settings/app-settings";
 import {
@@ -774,6 +782,35 @@ export class ProjectSession {
       return;
     }
     if (this.records.length === 0) {
+      // Brand-new empty directory (the "new project" flow): there is
+      // nothing to scan, and auto-scanning would burn model tokens
+      // describing nothing, then dead-end behind the first-scan gate.
+      // Unlock chat immediately and guide the user to write the first
+      // requirement; the architecture grows from that plan. Adding files
+      // first and rescanning also works — scan() handles the empty case
+      // with zero model calls too.
+      if (isEmptyProjectRoot(this.root)) {
+        this.scanStatus = {
+          ...this.scanStatus,
+          phase: "ready",
+          files: 0,
+          symbols: 0,
+          nodes: 0,
+          edges: 0,
+          message: this.t("session.emptyProjectReady"),
+          firstScanComplete: true,
+          semanticRetryPending: false,
+        };
+        if (this.messages.length === 0) {
+          this.addMessage(
+            "system",
+            "text",
+            this.t("session.emptyProjectGuide", { name: this.config.project.name }),
+          );
+        }
+        this.emitState();
+        return;
+      }
       if (this.messages.length === 0) {
         this.addMessage(
           "system",
@@ -2366,6 +2403,7 @@ export class ProjectSession {
           ),
           acceptance: task.acceptance,
           ...(task.assertions?.length ? { assertions: task.assertions } : {}),
+          ...(task.browserAssertions?.length ? { browserAssertions: task.browserAssertions } : {}),
           files: task.files,
         }))
       : [
@@ -3496,6 +3534,29 @@ export class ProjectSession {
     this.emitState();
     try {
       let scan = await this.refreshFacts(operation.signal);
+      // No source/document files at all: zero model calls, no token burn,
+      // and no first-scan dead end. Say the exits explicitly — write the
+      // first requirement in chat (architecture grows from the plan), or
+      // add files and scan again. An established project that lost all
+      // files keeps its first-scan state; only the guidance is shown.
+      if (scan.files.length === 0) {
+        this.scanResult = scan;
+        this.scanStatus = {
+          ...this.scanStatus,
+          phase: "ready",
+          files: 0,
+          symbols: scan.stats.symbols,
+          nodes: scan.stats.nodes,
+          edges: scan.stats.edges,
+          message: this.t("session.emptyProjectReady"),
+          updatedAt: scan.scannedAt,
+          firstScanComplete: true,
+          semanticRetryPending: false,
+        };
+        this.addMessage("assistant", "scan", this.t("session.emptyScanGuide"));
+        this.emitState();
+        return this.getState();
+      }
       let semanticSummary = "";
       let semanticWarnings: string[] = [];
       const settings = this.deps.settings.get();
@@ -4595,6 +4656,14 @@ export class ProjectSession {
         },
         this.deps.settings.get().language,
       );
+      // UI tasks must carry an executable assertion: prose acceptance for
+      // a frontend change cannot be machine-checked and the acceptance
+      // review cannot see the rendered result. Block approval (before any
+      // WAL write) naming the tasks, instead of approving into a
+      // verification that can only wave the UI through.
+      for (const title of uiTasksMissingAssertions(proposal.intent.tasks)) {
+        blockers.push(this.t("error.uiTaskNoAssertion", { title }));
+      }
       if (blockers.length > 0) throw new Error(blockers.join("\n"));
     }
     if (hashSnapshot(this.snapshot) !== proposal.baseHash) {
@@ -4983,7 +5052,9 @@ export class ProjectSession {
       }
       return buildAcceptanceReport({
         ...input,
-        assertionCount: intentAssertions(proposal.intent).length,
+        assertionCount:
+          intentAssertions(proposal.intent).length +
+          intentBrowserAssertions(proposal.intent).length,
         constraintRules: rules,
         tokens: Math.max(0, this.usageTokensTotal() - metricTokensAtStart),
         durationMs: Date.now() - attemptStartedAt,
@@ -4995,7 +5066,9 @@ export class ProjectSession {
       !check
         ? "not-run"
         : acceptanceCriteria(proposal.intent).length === 0 &&
-            intentAssertions(proposal.intent).length > 0
+            intentAssertions(proposal.intent).length +
+              intentBrowserAssertions(proposal.intent).length >
+              0
           ? "assertions-only"
           : "ran";
     let attemptSummary = retained?.summary ?? "";
@@ -5097,7 +5170,7 @@ ${TOOL_HIERARCHY_RULES}
 - MCP tools (mcp__server__tool) are for external capabilities architecture/LSP cannot provide; they never substitute for tier 1-2 code facts and must not be used to explore the codebase.
 - Never modify .jin/, .git/, node_modules/, dist/, dist-electron/, or release/. The tools reject those paths.
 - Keep the change within approved files or their conventional test companions. Do not add helper files unless they are explicitly present in the approved architecture scope.
-- Before finishing, run run_checks and fix any failing typecheck/test/lint check.
+- Before finishing, run run_checks and fix any failing typecheck/lint/test/build check. A frontend change needs deterministic runtime evidence (passing build, startup smoke, command assertion, or passing browser assertion — the frontend verification stage loads the built UI in a hidden browser at desktop+mobile viewports and fails on console/page/network errors, blank DOM, and responsive/a11y subset errors) or it cannot be verified.
 - Before finishing, go through every line of the "Facet-level intent (must satisfy)" block and confirm in your summary that each one is satisfied (or explain why it could not be).
 - Work until the implementation is complete, then finish with a short plain-text summary of what changed.
 - If an approved file cannot be implemented, explain why in the summary instead of inventing unrelated files.`;
@@ -5621,9 +5694,14 @@ ${TOOL_HIERARCHY_RULES}
               },
               {
                 sandbox: sandboxOn,
-                // Project checks (typecheck/test/lint) historically ran with
-                // a 180s cap; the command-timeout setting (default 120s)
-                // must not silently tighten that. It can only raise it.
+                // Monorepo: verify the packages the staged edits actually
+                // touch (nearest package.json + workspace dependents),
+                // including each affected package's build gate.
+                changedFiles: currentChanged().map((edit) => edit.path),
+                // Project checks (typecheck/lint/test/build) historically
+                // ran with a 180s cap; the command-timeout setting
+                // (default 120s) must not silently tighten that. It can
+                // only raise it.
                 timeoutMs: Math.max(settings.agent.commandTimeoutSeconds ?? 120, 180) * 1000,
               },
             );
@@ -5673,6 +5751,45 @@ ${TOOL_HIERARCHY_RULES}
             if (settings.agent.smokeTest === "auto") {
               checks.push(await runSmokeCheck(workspace, { signal, sandbox: sandboxOn }));
             }
+            // Frontend verification: when the change touches frontend files
+            // (or the plan carries browser assertions), load the built/served
+            // frontend in a hidden browser at desktop+mobile viewports and
+            // judge console/page/network/DOM + responsive/a11y subset +
+            // bundle budgets deterministically. Config is read from the real
+            // root; build output and configured commands run in the isolated
+            // workspace; evidence artifacts persist under .jin/cache so they
+            // survive workspace disposal. A failure here is a hard failure
+            // entering the repair loop like any other deterministic check.
+            const changedPathsNow = currentChanged().map((edit) => edit.path);
+            const browserAssertions = intentBrowserAssertions(proposal.intent);
+            if (frontendPaths(changedPathsNow).length > 0 || browserAssertions.length > 0) {
+              checks.push(
+                ...(await runFrontendVerify({
+                  projectRoot: this.root,
+                  workspaceRoot: workspace,
+                  changedPaths: changedPathsNow,
+                  browserAssertions,
+                  artifactDir: join(
+                    cachePath(this.root),
+                    "frontend-verify",
+                    `${proposal.id}-${Date.now()}`,
+                  ),
+                  signal,
+                  sandbox: sandboxOn,
+                })),
+              );
+            }
+            // Frontend evidence gate: a UI change with no passing build /
+            // smoke / command assertion must not silently reach verified.
+            // It fails here (repair loop, then retention with the remedy
+            // named) unless the approved plan carries an explicit waiver,
+            // which surfaces as a visible skip quoting it.
+            const evidence = frontendEvidenceCheck(
+              currentChanged().map((edit) => edit.path),
+              checks,
+              frontendEvidenceWaiver(acceptanceCriteria(proposal.intent)),
+            );
+            if (evidence) checks.push(evidence);
             latestProjectChecks = checks;
             return checks;
           },
@@ -5691,9 +5808,7 @@ ${TOOL_HIERARCHY_RULES}
               tool: "repair",
               detail: `Project checks failed (${failing.map((check) => check.name).join(", ")}); asking the agent to fix them (round ${round}).`,
             });
-            const repairFeedback = failing
-              .map((check) => `${check.name} failed:\n${check.detail.slice(0, 4_000)}`)
-              .join("\n\n");
+            const repairFeedback = repairFeedbackFromChecks(failing);
             const repair = await runEkoCoder({
               root: workspace,
               allowedPaths: [...allowedPaths],
@@ -5809,6 +5924,12 @@ ${TOOL_HIERARCHY_RULES}
               snapshot: proposal.targetSnapshot,
               edits,
               signal,
+              // Deterministic stage results (browser/frontend evidence,
+              // assertions, constraints…) ride into the review: failures
+              // hard-block before any model call, passes/skips are evidence
+              // the reviewer may cite (screenshots are references it cannot
+              // see — the prompt says so).
+              runtimeChecks: latestProjectChecks,
               language: this.deps.settings.get().language,
               onRetryWait: (wait) => {
                 if (signal.aborted) return;

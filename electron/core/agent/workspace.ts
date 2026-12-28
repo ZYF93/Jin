@@ -10,7 +10,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { cp, lstat, rm, symlink } from "node:fs/promises";
+import { cp, lstat, readdir, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import type { StagedFileEdit } from "./file-transaction";
@@ -63,23 +63,66 @@ export async function createImplementationWorkspace(
           return false;
         }
         const relative = path.slice(source.length).replace(/^[\\/]+/, "");
-        const first = relative.split(/[\\/]/, 1)[0] ?? "";
-        return !COPY_EXCLUDES.has(first);
+        const segments = relative.split(/[\\/]/).filter(Boolean);
+        const first = segments[0] ?? "";
+        if (COPY_EXCLUDES.has(first)) return false;
+        // Monorepo: a nested package's node_modules must not be copied
+        // either — it is huge, and pnpm's internal relative symlinks are
+        // dropped by the symlink filter above, leaving a broken tree.
+        // Every package's node_modules is symlinked back below instead.
+        if (segments.includes("node_modules")) return false;
+        return true;
       },
     });
     signal?.throwIfAborted();
-    const modules = join(source, "node_modules");
-    if (existsSync(modules)) {
-      await symlink(
-        modules,
-        join(workspace, "node_modules"),
-        process.platform === "win32" ? "junction" : "dir",
-      );
-    }
+    await linkPackageNodeModules(source, workspace, signal);
     return workspace;
   } catch (error) {
     await rm(parent, { recursive: true, force: true }).catch(() => undefined);
     throw error;
+  }
+}
+
+/**
+ * Symlink every package's node_modules from the real project into the
+ * isolated workspace: the root package plus each nested workspace package
+ * (any directory holding a package.json, depth-capped). Without the nested
+ * links, a monorepo package's build/test in isolation cannot resolve its
+ * dependencies — or resolves the root's hoisted copies and verifies the
+ * wrong tree. Linking the directory itself (not its entries) keeps pnpm's
+ * relative symlinks inside it resolving against the real location.
+ */
+async function linkPackageNodeModules(
+  source: string,
+  workspace: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const packageDirs: string[] = [""];
+  const walk = async (relative: string, depth: number): Promise<void> => {
+    if (depth >= 4) return;
+    let entries;
+    try {
+      entries = await readdir(join(source, relative), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || COPY_EXCLUDES.has(entry.name) || entry.name.startsWith(".")) {
+        continue;
+      }
+      const child = relative ? join(relative, entry.name) : entry.name;
+      if (existsSync(join(source, child, "package.json"))) packageDirs.push(child);
+      await walk(child, depth + 1);
+    }
+  };
+  await walk("", 0);
+  for (const dir of packageDirs) {
+    signal?.throwIfAborted();
+    const modules = join(source, dir, "node_modules");
+    const target = join(workspace, dir, "node_modules");
+    if (!existsSync(modules) || existsSync(target)) continue;
+    if (!existsSync(join(workspace, dir))) continue;
+    await symlink(modules, target, process.platform === "win32" ? "junction" : "dir");
   }
 }
 

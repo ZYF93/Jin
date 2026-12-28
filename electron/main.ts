@@ -12,10 +12,10 @@ import {
   type MenuItemConstructorOptions,
   type OpenDialogOptions,
 } from "electron";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { MenuAction } from "../shared/ipc";
 import { translate, type MessageKey, type TranslationParams } from "../shared/i18n";
@@ -1561,17 +1561,29 @@ function runPackagedSmoke(win: BrowserWindow): void {
   });
   win.webContents.once("did-finish-load", () => {
     setTimeout(() => {
-      void win.webContents
-        .executeJavaScript("typeof window.jin?.getState === 'function'")
-        .then((bridge) =>
-          finish(
-            bridge === true,
-            `bridge=${String(bridge)} version=${app.getVersion()} packaged=${app.isPackaged} platform=${process.platform}`,
-          ),
-        )
-        .catch((error: unknown) =>
-          finish(false, error instanceof Error ? error.message : String(error)),
+      void (async () => {
+        const bridge = await win.webContents.executeJavaScript(
+          "typeof window.jin?.getState === 'function'",
         );
+        // Screenshot hook for scripts/smoke-screenshot.mjs: only inside the
+        // JIN_SMOKE_TEST branch, only when JIN_SCREENSHOT_PATH is set. A
+        // capture failure fails the smoke — a missing PNG must never read
+        // as a visual pass.
+        let screenshotNote = "";
+        const screenshotPath = process.env.JIN_SCREENSHOT_PATH;
+        if (screenshotPath) {
+          const image = await win.webContents.capturePage();
+          mkdirSync(dirname(resolve(screenshotPath)), { recursive: true });
+          writeFileSync(resolve(screenshotPath), image.toPNG());
+          screenshotNote = ` screenshot=${resolve(screenshotPath)}`;
+        }
+        finish(
+          bridge === true,
+          `bridge=${String(bridge)} version=${app.getVersion()} packaged=${app.isPackaged} platform=${process.platform}${screenshotNote}`,
+        );
+      })().catch((error: unknown) =>
+        finish(false, error instanceof Error ? error.message : String(error)),
+      );
     }, 1_000);
   });
 }

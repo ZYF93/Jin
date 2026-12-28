@@ -8,6 +8,7 @@ import type {
   NodeIntent,
   NodeStatus,
   DeterministicAssertion,
+  BrowserAssertion,
 } from "../../../shared/ledger/types";
 
 export type NodePatch = Partial<
@@ -78,6 +79,8 @@ export interface PlannedTask {
   acceptance: string[];
   /** Machine-checkable acceptance; see DeterministicAssertion. */
   assertions?: DeterministicAssertion[];
+  /** Browser runtime acceptance; see BrowserAssertion. */
+  browserAssertions?: BrowserAssertion[];
   files?: string[];
   dependsOn?: string[];
 }
@@ -89,6 +92,7 @@ export interface PlannedNodeIntent {
   invariants?: string[];
   acceptance?: string[];
   assertions?: DeterministicAssertion[];
+  browserAssertions?: BrowserAssertion[];
 }
 
 /** A turn is either a direct conversational reply or an architecture proposal. */

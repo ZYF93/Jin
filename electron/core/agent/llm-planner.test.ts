@@ -2,7 +2,12 @@ import { describe, expect, it } from "vite-plus/test";
 import type { ArchNode, ArchSnapshot } from "../../../shared/ledger/types";
 import { emptySnapshot } from "../arch/snapshot";
 import { ProviderError } from "./provider";
-import { architectureSummary, plannerContextBudget, planWithProvider } from "./llm-planner";
+import {
+  architectureSummary,
+  plannerContextBudget,
+  planWithProvider,
+  uiTasksMissingAssertions,
+} from "./llm-planner";
 import { normalizePlan, planApprovalBlockers } from "./normalize-plan";
 import type { PlanDraft } from "./plan-types";
 
@@ -724,5 +729,188 @@ describe("planner deterministic assertions", () => {
       { kind: "file-exists", path: "src/unit.ts" },
     ]);
     expect(normalized.warnings.join("\n")).not.toContain("验收标准");
+  });
+});
+
+describe("frontend planner checklist + UI assertions", () => {
+  it("flags UI tasks without executable assertions only", () => {
+    expect(
+      uiTasksMissingAssertions([
+        { title: "Panel", files: ["src/Panel.tsx"] },
+        { title: "Panel2", files: ["src/Panel2.tsx"], assertions: [{ kind: "grep" }] },
+        {
+          title: "Panel3",
+          files: ["src/Panel3.tsx"],
+          browserAssertions: [{ kind: "browser", route: "/" }],
+        },
+        { title: "Logic", files: ["src/logic.ts"] },
+        { title: "Style", files: ["src/app.css"], assertions: [] },
+      ]),
+    ).toEqual(["Panel", "Style"]);
+  });
+});
+
+describe("frontend checklist reaches the planner prompt", () => {
+  it("injects loading/error/empty/disabled/permission/i18n/ripple and warns on assertion-less UI tasks", async () => {
+    const original = globalThis.fetch;
+    let systemPrompt = "";
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+        messages?: Array<{ role: string; content: string }>;
+      };
+      systemPrompt = body.messages?.find((m) => m.role === "system")?.content ?? "";
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  kind: "plan",
+                  title: "Add panel",
+                  goal: "Add panel",
+                  message: "Review",
+                  tasks: [
+                    {
+                      title: "Add panel",
+                      acceptance: ["Panel shows data"],
+                      files: ["src/Panel.tsx"],
+                      dependsOn: [],
+                    },
+                  ],
+                  nodeIntents: [],
+                  ops: [],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+    try {
+      const draft = await planWithProvider(
+        {
+          kind: "openai-compatible",
+          baseUrl: "https://provider.test/v1",
+          model: "test-model",
+          apiKey: "test-key",
+        } as never,
+        "Add a panel",
+        { snapshot: emptySnapshot(), skills: "", reuseSummary: "", language: "en" },
+      );
+      for (const term of [
+        "loading state",
+        "error state",
+        "empty state",
+        "disabled",
+        "permission",
+        "i18n",
+        "ripple",
+      ]) {
+        expect(systemPrompt.toLowerCase()).toContain(term);
+      }
+      expect(draft.warnings?.join("\n")).toContain("UI assertion missing");
+      expect(draft.warnings?.join("\n")).toContain("Add panel");
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+});
+
+describe("planner browser assertions", () => {
+  const config = {
+    kind: "openai-compatible" as const,
+    baseUrl: "https://provider.test/v1",
+    model: "test-model",
+    apiKey: "test-key",
+    reasoningEffort: "auto" as const,
+    contextWindow: 128_000,
+    compactionRatio: 0.8,
+    inputPricePerMillion: 0,
+    outputPricePerMillion: 0,
+  };
+
+  it("parses task/node-intent browserAssertions, drops invalid DSL, teaches it in the prompt", async () => {
+    const original = globalThis.fetch;
+    let systemPrompt = "";
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+        messages?: Array<{ role: string; content: string }>;
+      };
+      systemPrompt = body.messages?.find((m) => m.role === "system")?.content ?? "";
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  kind: "plan",
+                  title: "Add panel",
+                  goal: "Add it",
+                  message: "Review",
+                  tasks: [
+                    {
+                      title: "Add panel",
+                      acceptance: [],
+                      browserAssertions: [
+                        {
+                          kind: "browser",
+                          route: "/panel",
+                          steps: [{ action: "expect-text", text: "Panel" }],
+                        },
+                        { kind: "browser", route: "https://evil.example/" },
+                        { kind: "browser", route: "/", script: "alert(1)" },
+                      ],
+                      files: ["src/Panel.tsx"],
+                      dependsOn: [],
+                    },
+                  ],
+                  nodeIntents: [
+                    {
+                      nodeId: "new:panel",
+                      statement: "s",
+                      invariants: [],
+                      acceptance: [],
+                      browserAssertions: [{ kind: "browser", route: "/#/panel" }],
+                    },
+                  ],
+                  ops: [],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+    try {
+      const draft = await planWithProvider(config, "Add it", {
+        snapshot: emptySnapshot(),
+        skills: "",
+        reuseSummary: "",
+      });
+      expect(draft.tasks[0]?.browserAssertions).toEqual([
+        {
+          kind: "browser",
+          route: "/panel",
+          steps: [{ action: "expect-text", text: "Panel" }],
+        },
+      ]);
+      expect(draft.nodeIntents[0]?.browserAssertions).toEqual([
+        { kind: "browser", route: "/#/panel" },
+      ]);
+      // The two invalid DSL entries count as dropped fields, and the UI
+      // task is not flagged: a browser assertion is its executable assertion.
+      expect(draft.warnings?.join("\n")).toContain("2");
+      expect(draft.warnings?.join("\n") ?? "").not.toContain("Add panel");
+      expect(systemPrompt).toContain('"browserAssertions"');
+      expect(systemPrompt).toContain("expect-text");
+      expect(systemPrompt).toContain("NO script/evaluate field");
+      // Browser assertions alone satisfy the empty-acceptance blocker.
+      const normalized = normalizePlan(draft, emptySnapshot(), "v1");
+      expect(normalized.warnings.join("\n")).not.toContain("验收标准");
+    } finally {
+      globalThis.fetch = original;
+    }
   });
 });

@@ -154,10 +154,10 @@ export function localizeEvidence(evidence: string, t: Translator): string {
 
 /** Translate fixed project-check skip/pass details; command output stays verbatim. */
 export function localizeCheckDetail(detail: string, t: Translator): string {
-  if (detail === "No package.json found; no project test/typecheck scripts to run.") {
+  if (detail === "No package.json found; no project typecheck/lint/test/build scripts to run.") {
     return t("verify.noPackage");
   }
-  if (detail === "No typecheck/test/lint scripts found in package.json.") {
+  if (detail === "No typecheck/lint/test/build scripts found in package.json.") {
     return t("verify.noScripts");
   }
   if (detail === "package.json is not valid JSON.") {
@@ -467,7 +467,9 @@ export function proposalTaskIssues(
       missingFiles: !(task.files ?? []).some((file) => file.trim()),
       // Deterministic assertions are acceptance too (checked by code).
       missingAcceptance:
-        !(task.acceptance ?? []).some((item) => item.trim()) && !(task.assertions ?? []).length,
+        !(task.acceptance ?? []).some((item) => item.trim()) &&
+        !(task.assertions ?? []).length &&
+        !(task.browserAssertions ?? []).length,
     }))
     .filter((issue) => issue.missingFiles || issue.missingAcceptance);
   const noTasks = tasks.length === 0;

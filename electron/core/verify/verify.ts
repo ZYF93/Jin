@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type {
   ArchOp,
   ArchSnapshot,
@@ -160,8 +160,283 @@ export function verifyArchitecture(input: VerifyInput): {
   };
 }
 
-interface PackageJson {
+export interface VerifyPackageJson {
+  name?: string;
   scripts?: Record<string, string>;
+  workspaces?: string[] | { packages?: string[] };
+  dependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
+  peerDependencies?: Record<string, string>;
+  /**
+   * Explicit verify configuration, e.g.
+   * `"jin": { "verify": { "build": "build:web" } }` to pick a build variant,
+   * `"build": false` to waive the build gate explicitly (reported as a skip,
+   * never silent), or `"scripts": ["typecheck", "build"]` to pin the list.
+   */
+  jin?: { verify?: { build?: string | false; scripts?: string[] } };
+}
+
+type PackageJson = VerifyPackageJson;
+
+/**
+ * Build-script probe order. A build is a mandatory gate whenever the project
+ * defines one: typecheck/test/lint passing does not prove the app bundles
+ * (a missing export once shipped exactly that way). `build:app` wins over
+ * `build` because in Electron-style repos `build` often adds packaging
+ * (electron-builder) on top of the real compile/bundle step; the compile
+ * gate is what verification needs. Frontend variants follow, then the
+ * generic `compile`.
+ */
+export const BUILD_SCRIPT_VARIANTS = [
+  "build:app",
+  "build",
+  "build:web",
+  "build:client",
+  "build:renderer",
+  "build:frontend",
+  "compile",
+] as const;
+
+export interface SelectedVerifyScripts {
+  /** Scripts to run, in order. */
+  selected: string[];
+  /** Explicit skips (build waived by config, typecheck covered by build). */
+  skipped: ImplementationCheck[];
+  /** Config named a build script that does not exist: a hard failure. */
+  configError?: string;
+}
+
+/** Does this script body already type-check (so a separate typecheck is a duplicate)? */
+function scriptCoversTypecheck(body: string): boolean {
+  return (
+    /(?:^|[\s;&|])(?:tsc|vue-tsc|svelte-check)(?:\s|$)/.test(body) ||
+    /(?:pnpm|npm|yarn|bun)(?:\s+run)?\s+typecheck(?:\s|$)/.test(body)
+  );
+}
+
+export function selectVerifyScripts(pkg: VerifyPackageJson): SelectedVerifyScripts {
+  const scripts = pkg.scripts ?? {};
+  const has = (name: string): boolean => typeof scripts[name] === "string";
+  const config = pkg.jin?.verify;
+  const skipped: ImplementationCheck[] = [];
+
+  let build: string | null = null;
+  let configError: string | undefined;
+  if (config?.build === false) {
+    skipped.push({
+      name: "build",
+      status: "skip",
+      detail:
+        "Build gate explicitly waived by jin.verify.build=false in package.json; " +
+        "no build evidence was produced for this change.",
+    });
+  } else if (typeof config?.build === "string" && config.build.trim()) {
+    if (has(config.build)) build = config.build;
+    else
+      configError =
+        `jin.verify.build names script "${config.build}" but package.json has no such script. ` +
+        `Fix the config or add the script; the build gate cannot run.`;
+  } else {
+    build = BUILD_SCRIPT_VARIANTS.find(has) ?? null;
+  }
+
+  let selected: string[];
+  if (Array.isArray(config?.scripts) && config.scripts.length > 0) {
+    selected = config.scripts.filter((name) => typeof name === "string" && has(name));
+    // An explicit list does not silently drop the build gate.
+    if (build && !selected.includes(build)) selected.push(build);
+  } else {
+    selected = ["typecheck", "lint", "test"].filter(has);
+    if (build) selected.push(build);
+  }
+
+  // Build must run; a standalone typecheck the build already performs is a
+  // duplicate, so it becomes an explicit skip naming the covering script.
+  if (build && selected.includes("typecheck") && scriptCoversTypecheck(scripts[build] ?? "")) {
+    selected = selected.filter((name) => name !== "typecheck");
+    skipped.push({
+      name: "typecheck",
+      status: "skip",
+      detail: `Covered by the "${build}" script, which already type-checks; not run twice.`,
+    });
+  }
+  return { selected, skipped, ...(configError ? { configError } : {}) };
+}
+
+function readPackageJson(dir: string): PackageJson | null {
+  const path = join(dir, "package.json");
+  if (!existsSync(path)) return null;
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as PackageJson;
+  } catch {
+    return null;
+  }
+}
+
+/** Workspace glob patterns from package.json `workspaces` + pnpm-workspace.yaml. */
+function workspacePatterns(root: string, rootPkg: PackageJson | null): string[] {
+  const patterns: string[] = [];
+  const workspaces = rootPkg?.workspaces;
+  if (Array.isArray(workspaces)) patterns.push(...workspaces);
+  else if (workspaces?.packages) patterns.push(...workspaces.packages);
+  const pnpmWorkspace = join(root, "pnpm-workspace.yaml");
+  if (existsSync(pnpmWorkspace)) {
+    let inPackages = false;
+    for (const line of readFileSync(pnpmWorkspace, "utf8").split("\n")) {
+      if (/^packages\s*:/.test(line)) {
+        inPackages = true;
+        continue;
+      }
+      if (inPackages) {
+        const item = line.match(/^\s+-\s*['"]?([^'"#]+?)['"]?\s*$/);
+        if (item?.[1]) patterns.push(item[1].trim());
+        else if (/^\S/.test(line)) inPackages = false;
+      }
+    }
+  }
+  return [...new Set(patterns.filter((pattern) => pattern && !pattern.startsWith("!")))];
+}
+
+/** Expand one workspace pattern (`packages/*`, `apps/web`, `libs/**`) to dirs. */
+function expandWorkspacePattern(root: string, pattern: string): string[] {
+  const segments = pattern.replace(/\\/g, "/").split("/").filter(Boolean);
+  let dirs = [""];
+  for (const segment of segments) {
+    const next: string[] = [];
+    for (const dir of dirs) {
+      if (segment === "*" || segment === "**") {
+        let entries: string[] = [];
+        try {
+          entries = readdirSync(join(root, dir), { withFileTypes: true })
+            .filter(
+              (entry) =>
+                entry.isDirectory() && entry.name !== "node_modules" && !entry.name.startsWith("."),
+            )
+            .map((entry) => entry.name);
+        } catch {
+          entries = [];
+        }
+        for (const entry of entries) next.push(dir ? `${dir}/${entry}` : entry);
+        if (segment === "**") next.push(dir);
+      } else if (segment.includes("*")) {
+        const regex = new RegExp(
+          `^${segment.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`,
+        );
+        try {
+          for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
+            if (entry.isDirectory() && regex.test(entry.name)) {
+              next.push(dir ? `${dir}/${entry.name}` : entry.name);
+            }
+          }
+        } catch {
+          // Missing directory: pattern simply matches nothing.
+        }
+      } else {
+        next.push(dir ? `${dir}/${segment}` : segment);
+      }
+    }
+    dirs = next;
+  }
+  return dirs.filter((dir) => dir && existsSync(join(root, dir, "package.json")));
+}
+
+export interface AffectedPackage {
+  /** Project-relative package directory; "" is the root package. */
+  dir: string;
+  pkg: PackageJson;
+}
+
+/** All workspace packages (excluding root), keyed by relative dir. */
+export function discoverWorkspacePackages(root: string): AffectedPackage[] {
+  const rootPkg = readPackageJson(root);
+  const dirs = new Set<string>();
+  for (const pattern of workspacePatterns(root, rootPkg)) {
+    for (const dir of expandWorkspacePattern(root, pattern)) dirs.add(dir);
+  }
+  const packages: AffectedPackage[] = [];
+  for (const dir of [...dirs].sort()) {
+    const pkg = readPackageJson(join(root, dir));
+    if (pkg) packages.push({ dir, pkg });
+  }
+  return packages;
+}
+
+const ROOT_CONFIG_FILE =
+  /^(package\.json|pnpm-workspace\.yaml|pnpm-lock\.yaml|yarn\.lock|package-lock\.json|bun\.lockb?|tsconfig[^/]*\.json|vite\.config\.[^/]+|webpack\.config\.[^/]+|rollup\.config\.[^/]+|babel\.config\.[^/]+|\.babelrc[^/]*)$/;
+
+/**
+ * Which packages a change must verify. Each changed file belongs to its
+ * nearest enclosing package.json; workspace packages that (transitively)
+ * depend on an affected package are affected too, because their build/test
+ * consumes the changed code. A root config/lockfile change affects every
+ * workspace package. With no changed-file list (unknown scope) only the
+ * root package runs, preserving the legacy behavior.
+ */
+export function affectedPackages(
+  root: string,
+  changedFiles?: readonly string[],
+): AffectedPackage[] {
+  const rootPkg = readPackageJson(root);
+  const workspace = discoverWorkspacePackages(root);
+  const byDir = new Map<string, AffectedPackage>();
+  if (rootPkg) byDir.set("", { dir: "", pkg: rootPkg });
+  for (const entry of workspace) byDir.set(entry.dir, entry);
+
+  if (!changedFiles || changedFiles.length === 0) {
+    return rootPkg ? [{ dir: "", pkg: rootPkg }] : [];
+  }
+
+  const affected = new Set<string>();
+  let rootConfigChanged = false;
+  for (const raw of changedFiles) {
+    const file = raw.replace(/\\/g, "/").replace(/^\.\//, "");
+    if (!file.includes("/") && ROOT_CONFIG_FILE.test(file)) rootConfigChanged = true;
+    // Nearest enclosing package.json, walking up to (and including) root.
+    let dir = dirname(file);
+    if (dir === ".") dir = "";
+    for (;;) {
+      if (byDir.has(dir) || existsSync(join(root, dir, "package.json"))) {
+        if (!byDir.has(dir)) {
+          const pkg = readPackageJson(join(root, dir));
+          if (pkg) byDir.set(dir, { dir, pkg });
+        }
+        if (byDir.has(dir)) affected.add(dir);
+        break;
+      }
+      if (!dir) break;
+      const parent = dirname(dir);
+      dir = parent === "." ? "" : parent;
+    }
+  }
+  if (rootConfigChanged) {
+    for (const entry of workspace) affected.add(entry.dir);
+    if (rootPkg) affected.add("");
+  }
+  // Reverse workspace dependencies, transitively.
+  let grew = true;
+  while (grew) {
+    grew = false;
+    const affectedNames = new Set(
+      [...affected].map((dir) => byDir.get(dir)?.pkg.name).filter(Boolean),
+    );
+    for (const entry of workspace) {
+      if (affected.has(entry.dir)) continue;
+      const deps = {
+        ...entry.pkg.dependencies,
+        ...entry.pkg.devDependencies,
+        ...entry.pkg.peerDependencies,
+      };
+      if (Object.keys(deps).some((name) => affectedNames.has(name))) {
+        affected.add(entry.dir);
+        grew = true;
+      }
+    }
+  }
+  if (affected.size === 0 && rootPkg) affected.add("");
+  return [...affected]
+    .sort((a, b) => (a === "" ? -1 : b === "" ? 1 : a.localeCompare(b)))
+    .map((dir) => byDir.get(dir))
+    .filter((entry): entry is AffectedPackage => Boolean(entry));
 }
 
 function packageManager(root: string): string {
@@ -178,7 +453,9 @@ function runScript(
   timeoutMs = 180_000,
   signal?: AbortSignal,
   sandbox = false,
+  options: { cwd?: string; label?: string } = {},
 ): Promise<ImplementationCheck> {
+  const label = options.label ?? script;
   const baseArgs = ["run", script];
   const baseCommand = process.platform === "win32" ? `${manager}.cmd` : manager;
   // Sandbox mode: same env whitelist + best-effort network/filesystem
@@ -204,7 +481,7 @@ function runScript(
       command,
       args,
       {
-        cwd: root,
+        cwd: options.cwd ?? root,
         timeout: timeoutMs,
         maxBuffer: 2 * 1024 * 1024,
         // Stop kills the check process instead of letting it run to the
@@ -227,7 +504,7 @@ function runScript(
         if (error) {
           const timeout = (error as NodeJS.ErrnoException & { killed?: boolean }).killed;
           resolve({
-            name: script,
+            name: label,
             status: "fail",
             detail:
               `${timeout ? "Timed out" : error.message}\n${output.slice(-2000)}${sandboxNote}`.trim(),
@@ -235,7 +512,7 @@ function runScript(
           return;
         }
         resolve({
-          name: script,
+          name: label,
           status: "pass",
           detail: `${output.slice(-2000) || "Passed"}${sandboxNote}`,
         });
@@ -246,7 +523,7 @@ function runScript(
         reject(abortError());
         return;
       }
-      resolve({ name: script, status: "fail", detail: error.message });
+      resolve({ name: label, status: "fail", detail: error.message });
     });
   });
 }
@@ -258,68 +535,84 @@ function abortError(): Error {
 }
 
 /**
- * Run the project's own typecheck/test/lint scripts; never invent commands.
- * With `signal`, cancellation kills the running script and rejects with an
- * AbortError so callers never record check results (or a WAL implementation
- * record) for a run the user stopped.
+ * Run the project's own typecheck/lint/test/build scripts; never invent
+ * commands. The build gate is mandatory whenever a build variant exists
+ * (see BUILD_SCRIPT_VARIANTS / jin.verify config). With `changedFiles`, a
+ * monorepo verifies each affected package (nearest package.json per file,
+ * plus workspace dependents) instead of only the root; without it, only
+ * the root package runs. With `signal`, cancellation kills the running
+ * script and rejects with an AbortError so callers never record check
+ * results (or a WAL implementation record) for a run the user stopped.
  */
 export async function runProjectChecks(
   root: string,
   signal?: AbortSignal,
   onProgress?: (current: number, total: number, script: string) => void,
-  options: { sandbox?: boolean; timeoutMs?: number } = {},
+  options: { sandbox?: boolean; timeoutMs?: number; changedFiles?: readonly string[] } = {},
 ): Promise<ImplementationCheck[]> {
-  const packagePath = join(root, "package.json");
-  if (!existsSync(packagePath)) {
+  const packages = affectedPackages(root, options.changedFiles);
+  if (packages.length === 0) {
+    // Distinguish "no package.json anywhere relevant" (skip) from a root
+    // package.json that exists but does not parse (fail).
+    if (existsSync(join(root, "package.json"))) {
+      return [
+        {
+          name: "project checks",
+          status: "fail",
+          detail: "package.json is not valid JSON.",
+        },
+      ];
+    }
     return [
       {
         name: "project checks",
         status: "skip",
-        detail: "No package.json found; no project test/typecheck scripts to run.",
-      },
-    ];
-  }
-  let pkg: PackageJson;
-  try {
-    pkg = JSON.parse(readFileSync(packagePath, "utf8")) as PackageJson;
-  } catch {
-    return [
-      {
-        name: "project checks",
-        status: "fail",
-        detail: "package.json is not valid JSON.",
-      },
-    ];
-  }
-  const scripts = pkg.scripts ?? {};
-  const selected = ["typecheck", "test", "lint"].filter(
-    (script) => typeof scripts[script] === "string",
-  );
-  if (selected.length === 0) {
-    return [
-      {
-        name: "project checks",
-        status: "skip",
-        detail: "No typecheck/test/lint scripts found in package.json.",
+        detail: "No package.json found; no project typecheck/lint/test/build scripts to run.",
       },
     ];
   }
   const manager = packageManager(root);
+  const plan = packages.map((entry) => ({ entry, ...selectVerifyScripts(entry.pkg) }));
+  const total = plan.reduce((sum, item) => sum + item.selected.length, 0);
   const checks: ImplementationCheck[] = [];
-  for (const [index, script] of selected.entries()) {
-    if (signal?.aborted) throw abortError();
-    onProgress?.(index, selected.length, script);
-    checks.push(
-      await runScript(
-        root,
-        manager,
-        script,
-        options.timeoutMs ?? 180_000,
-        signal,
-        options.sandbox === true,
-      ),
-    );
-    onProgress?.(index + 1, selected.length, script);
+  let done = 0;
+  for (const { entry, selected, skipped, configError } of plan) {
+    const prefix = entry.dir ? `${entry.dir}: ` : "";
+    if (configError) {
+      checks.push({ name: `${prefix}build`, status: "fail", detail: configError });
+    }
+    for (const skip of skipped) {
+      checks.push({ ...skip, name: `${prefix}${skip.name}` });
+    }
+    if (selected.length === 0 && !configError) {
+      checks.push({
+        name: entry.dir ? `${entry.dir}: project checks` : "project checks",
+        status: "skip",
+        detail: `No typecheck/lint/test/build scripts found in ${entry.dir ? `${entry.dir}/` : ""}package.json.`,
+      });
+      continue;
+    }
+    for (const script of selected) {
+      if (signal?.aborted) throw abortError();
+      const label = `${prefix}${script}`;
+      onProgress?.(done, total, label);
+      checks.push(
+        await runScript(
+          root,
+          manager,
+          script,
+          options.timeoutMs ?? 180_000,
+          signal,
+          options.sandbox === true,
+          {
+            cwd: entry.dir ? join(root, entry.dir) : root,
+            label,
+          },
+        ),
+      );
+      done += 1;
+      onProgress?.(done, total, label);
+    }
   }
   return checks;
 }

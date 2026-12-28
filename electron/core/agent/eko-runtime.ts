@@ -695,6 +695,11 @@ export class StagedWorkspace {
     return this.staged.size;
   }
 
+  /** Project-relative paths currently staged (for affected-package checks). */
+  get stagedPaths(): string[] {
+    return [...this.staged.keys()];
+  }
+
   /** Staging calls made by the agent in this run; seeded edits do not count. */
   get touched(): number {
     return this.touchedCount;
@@ -1839,7 +1844,7 @@ export async function runEkoCoder(
     {
       name: "run_checks",
       description:
-        "Run the project's own typecheck/test/lint scripts and report each result with its failing output. Call it to verify your implementation before finishing; fix any failing check.",
+        "Run the project's own typecheck/lint/test/build scripts (in a monorepo, for each package your staged edits touch, including its build gate) and report each result with its failing output. Call it to verify your implementation before finishing; fix any failing check.",
       parameters: { type: "object", properties: {} },
       async execute() {
         try {
@@ -1848,7 +1853,10 @@ export async function runEkoCoder(
           const checks = await workspace.withMaterialized(() =>
             runProjectChecks(input.root, input.signal, undefined, {
               sandbox: input.sandbox === true,
-              timeoutMs: (input.commandTimeoutSeconds ?? 120) * 1000,
+              // Same affected-package selection as the session pipeline,
+              // keyed off the edits staged so far in this run.
+              changedFiles: workspace.stagedPaths,
+              timeoutMs: Math.max(input.commandTimeoutSeconds ?? 120, 180) * 1000,
             }),
           );
           if (checks.length === 0) return toolResult("No project checks to run.");

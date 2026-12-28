@@ -189,6 +189,7 @@ function planStructureJson(input: ReplanContextInput): string {
       title: task.title,
       acceptance: task.acceptance,
       ...(task.assertions?.length ? { assertions: task.assertions } : {}),
+      ...(task.browserAssertions?.length ? { browserAssertions: task.browserAssertions } : {}),
       files: task.files ?? [],
     })),
     nodeIntents: intent.nodeIntents,

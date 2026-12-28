@@ -22,7 +22,7 @@ import {
   walPath,
 } from "./config";
 import { preflightProjectPaths } from "./preflight";
-import { initProject } from "./init";
+import { initProject, isEmptyProjectRoot } from "./init";
 
 describe("project init", () => {
   it("creates the committed scaffold and ignored cache", () => {
@@ -255,6 +255,24 @@ describe("project path preflight (dead-end audit batch 2)", () => {
       expect(() => preflightProjectPaths(root)).not.toThrow();
       initProject(root);
       expect(() => preflightProjectPaths(root)).not.toThrow();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("empty project root detection", () => {
+  it("treats scaffold-only directories as empty, any real entry as not", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-empty-"));
+    try {
+      expect(isEmptyProjectRoot(root)).toBe(true);
+      initProject(root);
+      expect(isEmptyProjectRoot(root)).toBe(true);
+      mkdirSync(join(root, ".git"), { recursive: true });
+      writeFileSync(join(root, ".DS_Store"), "");
+      expect(isEmptyProjectRoot(root)).toBe(true);
+      writeFileSync(join(root, "README.md"), "# hi\n");
+      expect(isEmptyProjectRoot(root)).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -321,6 +321,9 @@ export function normalizePlan(
       invariants: planned.invariants ?? [],
       acceptance: planned.acceptance ?? [],
       ...(planned.assertions?.length ? { assertions: planned.assertions } : {}),
+      ...(planned.browserAssertions?.length
+        ? { browserAssertions: planned.browserAssertions }
+        : {}),
     });
   }
 
@@ -343,6 +346,7 @@ export function normalizePlan(
           dependsOn: [],
           acceptance: task.acceptance,
           ...(task.assertions?.length ? { assertions: task.assertions } : {}),
+          ...(task.browserAssertions?.length ? { browserAssertions: task.browserAssertions } : {}),
           files: task.files,
         })),
         nodeIntents,
@@ -372,7 +376,9 @@ export function normalizePlan(
         ...nodeIntents.flatMap((intent) => [...intent.invariants, ...intent.acceptance]),
       ].filter((item) => item.trim()).length +
       plan.tasks.reduce((sum, task) => sum + (task.assertions?.length ?? 0), 0) +
-      nodeIntents.reduce((sum, intent) => sum + (intent.assertions?.length ?? 0), 0);
+      nodeIntents.reduce((sum, intent) => sum + (intent.assertions?.length ?? 0), 0) +
+      plan.tasks.reduce((sum, task) => sum + (task.browserAssertions?.length ?? 0), 0) +
+      nodeIntents.reduce((sum, intent) => sum + (intent.browserAssertions?.length ?? 0), 0);
     warnings.push(
       ...planApprovalBlockers(
         {

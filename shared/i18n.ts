@@ -541,6 +541,8 @@ const en = {
   "review.staleApprove": "Plan expired",
   "review.expandAll": "Show all {count} changes",
   "review.assertions": "Deterministic assertions (checked by code)",
+  "review.browserAssertions": "Browser assertions (run in a hidden browser)",
+  "chat.acceptance.artifacts": "Evidence artifacts",
   "review.nodeAssertions": "Assertions",
 
   "file.explorer": "Explorer",
@@ -1125,12 +1127,19 @@ const en = {
     "The model did not give a complete plan (missing title or goal), so this was treated as a chat reply and no plan was generated. Add detail and send again, or explicitly ask for a plan.",
   "planner.emptyPlan":
     "[No plan generated] The model gave only a title and goal — no tasks, ops, or node intents — so there is nothing reviewable. Name the files to change and the expected result, then send again.",
+  "planner.uiTaskNoAssertion":
+    '[UI assertion missing] Task "{title}" changes frontend files but carries no executable assertion; approval is blocked until one is added (command/grep/export assertion machine-checking the UI change).',
   "session.semanticWarnings":
     "Semantic refinement warnings (why parts are undescribed): {warnings}",
   "session.imageRejected": "Some images were not sent: {details}. The rest of the turn continued.",
 
   "session.openedEmpty":
     "Opened {name}. The WAL is empty; scanning the repository to create the first import proposal.",
+  "session.emptyProjectReady": "Empty project — ready for your first requirement.",
+  "session.emptyProjectGuide":
+    "Opened {name}. This is an empty project, so nothing was scanned and no model tokens were spent. Describe what you want to build in the chat below — Jin will plan the architecture from your requirement and create the first files. Or add existing files to the folder and run Scan to import them.",
+  "session.emptyScanGuide":
+    "No source or document files were found, so the scan made zero model calls and spent no tokens. Two ways forward: describe what you want to build in the chat and Jin will plan and create it from scratch, or add files to the project folder and scan again to import them.",
   "session.openedLoaded":
     "Opened {name}. Loaded {records} WAL records and {nodes} architecture nodes.",
   "session.initialScanFailed": "Initial scan failed: {message}",
@@ -1337,6 +1346,8 @@ const en = {
     "Approve or reject the current proposal before starting another turn.",
   "error.firstScanRequired":
     "The first scan is not complete, so chat and proposals are blocked. Finish the scan first (see the message above).",
+  "error.uiTaskNoAssertion":
+    'UI task "{title}" has no executable assertion. Add a command/grep/export assertion that machine-checks the UI change (build, render, or state), then approve again — prose-only UI acceptance cannot be verified.',
   "error.rescanBlocked": "Approve or reject the current proposal before rescanning.",
   "error.operationBusy":
     "Cannot start {requested} while {current} is running. Wait for it to finish, or press Stop to cancel it first — the running operation was left untouched.",
@@ -1449,8 +1460,8 @@ const en = {
   "verify.structural": "Structural {op} is declared in the approved snapshot",
   "verify.undeclared": "Undeclared source node {id}",
   "verify.declaredMissing": "Declared node {id} has no source fact",
-  "verify.noPackage": "No package.json found; no project test/typecheck scripts to run.",
-  "verify.noScripts": "No typecheck/test/lint scripts found in package.json.",
+  "verify.noPackage": "No package.json found; no project typecheck/lint/test/build scripts to run.",
+  "verify.noScripts": "No typecheck/lint/test/build scripts found in package.json.",
   "verify.invalidPackage": "package.json is not valid JSON.",
   "verify.passed": "Passed",
 
@@ -1991,6 +2002,8 @@ const zh: Record<MessageKey, string> = {
   "review.staleApprove": "计划已过期",
   "review.expandAll": "展开全部 {count} 项变更",
   "review.assertions": "确定性断言（代码检查）",
+  "review.browserAssertions": "浏览器断言（隐藏浏览器窗口中运行）",
+  "chat.acceptance.artifacts": "证据文件",
   "review.nodeAssertions": "断言",
 
   "file.explorer": "资源管理器",
@@ -2547,10 +2560,17 @@ const zh: Record<MessageKey, string> = {
     "模型没有给出完整的计划（缺少标题或目标），已按聊天回复处理，未生成计划。请补充需求细节后重新发送，或明确要求生成计划。",
   "planner.emptyPlan":
     "【未生成计划】模型只给出了标题和目标，没有任务、架构操作或节点意图，没有可审阅的计划内容。请补充要改的文件与预期结果后重新发送。",
+  "planner.uiTaskNoAssertion":
+    "【缺 UI 断言】任务「{title}」改前端文件却没有可执行断言；补上断言（command/grep/export 机器校验 UI 改动）前批准会被拦下。",
   "session.semanticWarnings": "语义精修警告（未描述部分的原因）：{warnings}",
   "session.imageRejected": "部分图片未发送：{details}。本轮其余内容已继续。",
 
   "session.openedEmpty": "已打开 {name}。WAL 为空；正在扫描仓库以创建第一份导入提案。",
+  "session.emptyProjectReady": "空项目——可以写第一条需求了。",
+  "session.emptyProjectGuide":
+    "已打开 {name}。这是空项目，没有扫描、也没有花模型 token。直接在下方聊天里描述你想做什么——Jin 会根据需求规划架构并创建第一批文件。或者先把已有文件放进目录，再点扫描导入。",
+  "session.emptyScanGuide":
+    "没有找到任何源码或文档文件，本次扫描零模型调用、零 token 花费。出路有两条：在聊天里描述你想做什么，Jin 会从零规划并创建；或把文件放进项目目录后重新扫描导入。",
   "session.openedLoaded": "已打开 {name}。已加载 {records} 条 WAL 记录与 {nodes} 个架构节点。",
   "session.initialScanFailed": "初始扫描失败：{message}",
   "session.pulled": "从磁盘拉取 {records} 条 WAL 记录：{labels}。{conflictText}",
@@ -2735,6 +2755,8 @@ const zh: Record<MessageKey, string> = {
   "error.notFolder": "不是文件夹：{path}",
   "error.approveOrRejectFirst": "开始下一轮前，请先批准或拒绝当前提案。",
   "error.firstScanRequired": "首次扫描尚未完成，聊天与提案被锁定。请先完成扫描（见上方提示）。",
+  "error.uiTaskNoAssertion":
+    "UI 任务「{title}」没有可执行断言。请补一条能机器校验 UI 改动的断言（command/grep/export，覆盖构建/渲染/状态）后再批准——只有文字验收的 UI 改动无法验证。",
   "error.rescanBlocked": "重新扫描前，请先批准或拒绝当前提案。",
   "error.operationBusy":
     "无法在{current}运行期间开始{requested}。请等待其完成，或先点停止取消它——正在运行的操作未受影响。",
@@ -2836,8 +2858,8 @@ const zh: Record<MessageKey, string> = {
   "verify.structural": "结构性操作 {op} 已在批准的架构快照中声明",
   "verify.undeclared": "未声明的源码节点 {id}",
   "verify.declaredMissing": "已声明的节点 {id} 没有对应的源码事实",
-  "verify.noPackage": "未找到 package.json；没有可运行的项目 test/typecheck 脚本。",
-  "verify.noScripts": "package.json 中没有 typecheck/test/lint 脚本。",
+  "verify.noPackage": "未找到 package.json；没有可运行的项目 typecheck/lint/test/build 脚本。",
+  "verify.noScripts": "package.json 中没有 typecheck/lint/test/build 脚本。",
   "verify.invalidPackage": "package.json 不是有效的 JSON。",
   "verify.passed": "通过",
 

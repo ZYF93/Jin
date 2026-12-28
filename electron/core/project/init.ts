@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ensureWalFile } from "../wal/io";
 import { backupCorruptFile } from "../corrupt-backup";
@@ -25,6 +25,28 @@ export interface InitProjectResult {
 }
 
 const JIN_GITIGNORE = "cache/\n*.tmp\n";
+
+/** Entries that do not make a directory a project with anything to scan. */
+const NON_SOURCE_ENTRIES = new Set([".jin", ".git", ".DS_Store", "Thumbs.db", "desktop.ini"]);
+
+/**
+ * True when the directory holds nothing but Jin/VCS scaffolding and OS
+ * junk — the just-created empty project. Such a project must not be
+ * auto-scanned (there is nothing to describe; a model scan would only burn
+ * tokens) and must not dead-end behind the first-scan gate: the user
+ * writes the first requirement and the architecture grows from the plan.
+ * A directory with any real entry (even one README) is not empty and goes
+ * through the normal scan.
+ */
+export function isEmptyProjectRoot(root: string): boolean {
+  let entries: string[];
+  try {
+    entries = readdirSync(root);
+  } catch {
+    return false;
+  }
+  return entries.every((entry) => NON_SOURCE_ENTRIES.has(entry));
+}
 
 /**
  * Initialize `.jin/` idempotently. `force` refreshes config but never truncates

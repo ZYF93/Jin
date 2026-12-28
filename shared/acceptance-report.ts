@@ -23,6 +23,7 @@
  * toolEvents degradation).
  */
 import type { ImplementationCheck } from "./arch/types";
+import { parseCheckArtifacts, type CheckArtifact } from "./ledger/types";
 import { describeConstraintRule, type ConstraintRule } from "./constraints";
 
 export type AcceptanceGateId = "project-checks" | "assertions" | "constraints" | "model-acceptance";
@@ -40,6 +41,12 @@ export interface AcceptanceGateCheck {
   name: string;
   status: "pass" | "fail" | "skip";
   detail: string;
+  /**
+   * Evidence files the check produced (browser screenshot / console log /
+   * DOM snapshot), passed through from ImplementationCheck.artifacts.
+   * Optional: reports written before artifacts existed simply have none.
+   */
+  artifacts?: CheckArtifact[];
 }
 
 export interface AcceptanceGate {
@@ -136,6 +143,7 @@ const GATE_ORDER: AcceptanceGateId[] = [
 ];
 
 const MAX_CHECKS_PER_GATE = 40;
+const MAX_ARTIFACTS_PER_CHECK = 12;
 const MAX_DETAIL_CHARS = 4_000;
 const MAX_FILES = 60;
 
@@ -144,7 +152,13 @@ function cap(text: string, max = MAX_DETAIL_CHARS): string {
 }
 
 function toGateCheck(check: ImplementationCheck): AcceptanceGateCheck {
-  return { name: check.name.slice(0, 300), status: check.status, detail: cap(check.detail) };
+  const artifacts = parseCheckArtifacts(check.artifacts).slice(0, MAX_ARTIFACTS_PER_CHECK);
+  return {
+    name: check.name.slice(0, 300),
+    status: check.status,
+    detail: cap(check.detail),
+    ...(artifacts.length > 0 ? { artifacts } : {}),
+  };
 }
 
 function gateFromChecks(
@@ -224,7 +238,8 @@ export function buildAcceptanceReport(input: AcceptanceReportInput): AcceptanceR
   const assertions: AcceptanceGateCheck[] = [];
   const constraints: AcceptanceGateCheck[] = [];
   for (const check of checks ?? []) {
-    if (check.name.startsWith("assertion:")) assertions.push(toGateCheck(check));
+    if (check.name.startsWith("assertion:") || check.name.startsWith("browser:"))
+      assertions.push(toGateCheck(check));
     else if (check.name.startsWith("constraint:")) constraints.push(toGateCheck(check));
     else if (check.name === "proposal acceptance") continue;
     else project.push(toGateCheck(check));
@@ -365,10 +380,14 @@ function sanitizeCheck(value: unknown): AcceptanceGateCheck | null {
   const name = cleanString(value.name, 300);
   if (!name) return null;
   if (value.status !== "pass" && value.status !== "fail" && value.status !== "skip") return null;
+  // Old records have no artifacts field; malformed entries drop individually
+  // via the shared sanitizer instead of sinking the whole check.
+  const artifacts = parseCheckArtifacts(value.artifacts).slice(0, MAX_ARTIFACTS_PER_CHECK);
   return {
     name,
     status: value.status,
     detail: typeof value.detail === "string" ? cap(value.detail) : "",
+    ...(artifacts.length > 0 ? { artifacts } : {}),
   };
 }
 

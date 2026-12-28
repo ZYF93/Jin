@@ -10,7 +10,7 @@ import type { ProviderConfig } from "./provider";
 import { completeJson, ProviderError } from "./provider";
 import { clipPreview } from "../log/llm-log";
 import { translate, type Language } from "../../../shared/i18n";
-import { parseDeterministicAssertions } from "../../../shared/constraints";
+import { parseBrowserAssertions, parseDeterministicAssertions } from "../../../shared/constraints";
 import type {
   PlannedNodeAdd,
   PlannedOp,
@@ -18,6 +18,9 @@ import type {
   PlanDraft,
   PlannerContext,
 } from "./plan-types";
+import { uiTasksMissingAssertions } from "./implementation-pipeline";
+
+export { uiTasksMissingAssertions };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -151,10 +154,15 @@ function parseTasks(value: unknown, drops: ParseDrops): PlannedTask[] {
     }
     const assertions = parseDeterministicAssertions(task.assertions);
     drops.fields += assertions.dropped;
+    const browserAssertions = parseBrowserAssertions(task.browserAssertions);
+    drops.fields += browserAssertions.dropped;
     tasks.push({
       title: title.slice(0, 300),
       acceptance: stringArray(task.acceptance, drops).map((item) => item.slice(0, 300)),
       ...(assertions.assertions.length > 0 ? { assertions: assertions.assertions } : {}),
+      ...(browserAssertions.assertions.length > 0
+        ? { browserAssertions: browserAssertions.assertions }
+        : {}),
       files: stringArray(task.files, drops).map((item) => item.slice(0, 500)),
       dependsOn: stringArray(task.dependsOn, drops),
     });
@@ -178,6 +186,8 @@ function parseNodeIntents(value: unknown, drops: ParseDrops): PlanDraft["nodeInt
     }
     const assertions = parseDeterministicAssertions(item.assertions);
     drops.fields += assertions.dropped;
+    const browserAssertions = parseBrowserAssertions(item.browserAssertions);
+    drops.fields += browserAssertions.dropped;
     intents.push({
       nodeId,
       facetId: stringValue(item.facetId).trim() || undefined,
@@ -185,6 +195,9 @@ function parseNodeIntents(value: unknown, drops: ParseDrops): PlanDraft["nodeInt
       invariants: stringArray(item.invariants, drops),
       acceptance: stringArray(item.acceptance, drops),
       ...(assertions.assertions.length > 0 ? { assertions: assertions.assertions } : {}),
+      ...(browserAssertions.assertions.length > 0
+        ? { browserAssertions: browserAssertions.assertions }
+        : {}),
     });
   }
   return intents;
@@ -316,8 +329,10 @@ Planning rules (kind "plan" only):
 - Architecture facts first: the injected L0/L1/facet graph, node files/symbols/responsibilities and ReusePlan are the source of truth for what exists and where. Ground every node, file and symbol in those facts; never invent a path, module or symbol the facts do not support, and never plan a task whose first step is exploring the repo with grep/read — implementation starts from architecture query + LSP, not text search.
 - Give each task concrete, checkable acceptance criteria and list every source/test file it is authorized to change in "files". Use only paths supported by the approved architecture; do not use broad directories or globs.
 - Prefer deterministic "assertions" over prose whenever a criterion is machine-checkable: they run as code in the isolated workspace and cannot be talked past. Assertion kinds: {"kind":"command","command":"single-line project-relative command","expectExitCode":0}, {"kind":"file-exists","path":"src/x.ts"}, {"kind":"file-absent","path":"src/old.ts"}, {"kind":"export-exists","path":"src/x.ts","symbol":"createX"}, {"kind":"grep","pattern":"regex","path":"src/dir","glob":"src/**/*.ts","shouldMatch":true}. Keep semantic criteria (behavior, design quality) in "acceptance" prose; do not duplicate an assertion as prose. Commands must be project-relative, single-line, and finish within 30 seconds.
+- For frontend runtime behavior use "browserAssertions" (separate from "assertions"): a restricted DSL executed in a hidden browser against the built/served frontend at desktop+mobile viewports — {"kind":"browser","route":"/settings","name":"optional label","viewport":{"width":390,"height":844},"steps":[{"action":"click","selector":"button.save"},{"action":"fill","selector":"input[name=q]","value":"x"},{"action":"expect-text","text":"Saved","selector":".toast"},{"action":"expect-url","url":"/done"}]}. Route must be a same-origin path starting with a single "/" (hash routes like "/#/settings" are fine); viewport and steps are optional (no viewport = both desktop and mobile run); steps are only click/fill/expect-text/expect-url with CSS selectors as data — there is NO script/evaluate field and external URLs are rejected. Console/page/network errors and a blank DOM fail the check automatically, so steps only need to pin the behavior the task adds. A browser assertion counts as the executable assertion a UI task must carry.
 - Invariants first as property tests: when a nodeIntent invariant states a property over many inputs (round-trip, sorted output, idempotence, uniqueness, monotonicity, non-negativity, length preservation), do not leave it as prose alone. Write the sampler and assertion logic for that kind in full and bind it to the real export — never a placeholder check that throws or passes vacuously. Put a property-test file in the task "files" (e.g. "jin-invariants/<slug>.property.mjs", fast-check style when the project already depends on fast-check, otherwise a zero-dependency seeded sampler runnable with plain node) and add a command assertion that runs it, e.g. {"kind":"command","command":"node jin-invariants/<slug>.property.mjs","expectExitCode":0}. The invariant prose stays in "invariants" as the statement; the property file + command assertion are its executable form.
 - Use "dependsOn" for prerequisite task titles. Independent tasks must be safe to implement without seeing one another's intermediate edits.
+- Frontend/UI tasks (any task whose files include .tsx/.jsx/.vue/.svelte/.css/.scss/.html): acceptance MUST walk this checklist and state each item that applies as a concrete criterion — loading state, error state, empty state, disabled/pending state (no double-submit), permission/unauthenticated state, i18n (every new user-visible string in every supported language, no orphan keys), and ripple surfaces (nav/command palette/shortcuts/old entry points pointing at the new surface, shared state consistent everywhere it is shown). A UI task MUST also carry at least one executable assertion (a browserAssertion exercising the new surface, a command assertion that builds/renders/tests the UI, or grep/export assertions pinning the new states/keys); prose-only UI acceptance is not approvable. If no deterministic runtime evidence is possible, say so explicitly in an acceptance criterion as a frontend-evidence waiver with the reason, for the reviewer to approve — never leave it implicit.
 - L0 kinds: system, domain, module, layer, external. L1 kinds: component, hook, entity, service, repository, route, store, type, module, function, table, schema, config. Use module as the neutral L1 kind when a file does not clearly fit another role. Facets: method, field, property.
 - node.add requires: level, kind, parentId, name, path, file, symbol, responsibility, status, metadata.
 - node.update requires id and a patch containing only changed structural fields.
@@ -338,8 +353,8 @@ JSON shape for a plan turn:
   "goal": "one paragraph",
   "message": "what you want the user to review",
   "reuseQuery": "code/reuse search query",
-  "tasks": [{"title": "...", "acceptance": ["semantic check ..."], "assertions": [{"kind": "export-exists", "path": "src/file.ts", "symbol": "createThing"}], "files": ["src/file.ts", "src/file.test.ts"], "dependsOn": []}],
-  "nodeIntents": [{"nodeId": "ULID or new:slug", "facetId": "optional", "statement": "...", "invariants": [], "acceptance": [], "assertions": []}],
+  "tasks": [{"title": "...", "acceptance": ["semantic check ..."], "assertions": [{"kind": "export-exists", "path": "src/file.ts", "symbol": "createThing"}], "browserAssertions": [{"kind": "browser", "route": "/", "steps": [{"action": "expect-text", "text": "..."}]}], "files": ["src/file.ts", "src/file.test.ts"], "dependsOn": []}],
+  "nodeIntents": [{"nodeId": "ULID or new:slug", "facetId": "optional", "statement": "...", "invariants": [], "acceptance": [], "assertions": [], "browserAssertions": []}],
   "ops": [
     {"op":"node.add","node":{"id":"new:slug","level":"L1","kind":"component","parentId":"ULID","name":"...","path":"src/...","file":"src/...","symbol":"","responsibility":"...","status":"planned","metadata":{}}},
     {"op":"node.update","id":"ULID","patch":{"responsibility":"..."}},
@@ -514,6 +529,9 @@ export async function planWithProvider(
   const nodeIntents = parseNodeIntents(json.nodeIntents, drops);
   const tasks = parseTasks(json.tasks, drops);
   const warnings = dropWarnings(drops, language);
+  for (const title of uiTasksMissingAssertions(tasks)) {
+    warnings.push(translate(language, "planner.uiTaskNoAssertion", { title }));
+  }
   if (tasks.length === 0 && ops.length === 0 && nodeIntents.length === 0) {
     warnings.push(translate(language, "planner.emptyPlan"));
   }

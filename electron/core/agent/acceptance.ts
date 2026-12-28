@@ -1,15 +1,17 @@
 import type {
   ArchOp,
   ArchSnapshot,
+  CheckArtifact,
   ConformanceResult,
   ImplementationCheck,
   Intent,
 } from "../../../shared/ledger/types";
+import { parseCheckArtifacts } from "../../../shared/ledger/types";
 import type { StagedFileEdit } from "./file-transaction";
 import type { ProviderConfig, ProviderTokenUsage } from "./provider";
 import { translate, type Language } from "../../../shared/i18n";
 import { completeJson } from "./provider";
-import { intentAssertions } from "../../../shared/constraints";
+import { intentAssertions, intentBrowserAssertions } from "../../../shared/constraints";
 import { truncateEvidence } from "./implementation-pipeline";
 
 export interface AcceptanceResult {
@@ -106,7 +108,11 @@ export function acceptanceCriteria(intent: Intent): string[] {
  * instead of burning a full agent run to discover it.
  */
 export function hasAcceptance(intent: Intent): boolean {
-  return acceptanceCriteria(intent).length > 0 || intentAssertions(intent).length > 0;
+  return (
+    acceptanceCriteria(intent).length > 0 ||
+    intentAssertions(intent).length > 0 ||
+    intentBrowserAssertions(intent).length > 0
+  );
 }
 
 export const ACCEPTANCE_EVIDENCE_LIMIT = 12_000;
@@ -140,6 +146,105 @@ export function acceptanceEvidenceFiles(edits: readonly StagedFileEdit[]): Array
   });
 }
 
+/**
+ * One check rendered with its evidence artifacts (screenshot / console-log /
+ * DOM snapshot references). Artifacts are re-sanitized on read, so a check
+ * folded back from an old WAL/chat record (no artifacts, or malformed ones)
+ * renders exactly as before. The path+hash line is what lets a repair agent
+ * or a human open the exact evidence file the check produced.
+ */
+export function formatCheckEvidence(check: ImplementationCheck): string {
+  const artifacts = parseCheckArtifacts(check.artifacts);
+  if (artifacts.length === 0) return check.detail;
+  const lines = artifacts.map(
+    (artifact) =>
+      `  - ${artifact.kind}${artifact.label ? ` (${artifact.label})` : ""}: ${artifact.path} (sha256 ${artifact.hash})`,
+  );
+  return `${check.detail}\nevidence artifacts:\n${lines.join("\n")}`;
+}
+
+/** Every evidence artifact across checks, deduplicated by path+hash. */
+export function collectCheckArtifacts(checks: readonly ImplementationCheck[]): CheckArtifact[] {
+  const seen = new Set<string>();
+  const artifacts: CheckArtifact[] = [];
+  for (const check of checks) {
+    for (const artifact of parseCheckArtifacts(check.artifacts)) {
+      const key = `${artifact.path}\0${artifact.hash}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      artifacts.push(artifact);
+    }
+  }
+  return artifacts;
+}
+
+/**
+ * Repair-loop feedback for failing checks: name, (truncated, labelled)
+ * detail, and evidence artifact references, so the repair agent sees the
+ * console/page/network failure text and can open the screenshot/DOM files
+ * instead of guessing from a bare check name. Empty string when nothing
+ * failed. The pipeline's repair prompt should use this in place of a bare
+ * name+detail join.
+ */
+export function repairFeedbackFromChecks(
+  checks: readonly ImplementationCheck[],
+  options: { detailLimit?: number } = {},
+): string {
+  const failing = checks.filter((check) => check.status === "fail");
+  if (failing.length === 0) return "";
+  const limit = options.detailLimit ?? 4_000;
+  return failing
+    .map((check) => `${check.name}:\n${truncateEvidence(formatCheckEvidence(check), limit).text}`)
+    .join("\n\n");
+}
+
+/**
+ * Structured runtime evidence for the acceptance reviewer / report: per
+ * check, its status, detail excerpt, and artifact references. Screenshot
+ * artifacts are references only — the reviewer cannot see the image, and
+ * the prompt says so; console/network/DOM text in the detail is the
+ * evidence it may judge from.
+ */
+export function runtimeEvidenceForReview(checks: readonly ImplementationCheck[]): Array<{
+  name: string;
+  status: ImplementationCheck["status"];
+  detail: string;
+  artifacts: CheckArtifact[];
+  /**
+   * Present when the check produced screenshots. The vision input (route,
+   * viewport, checklist) is assembled in the check detail by the frontend
+   * stage, but no vision model judged the image in this pipeline and the
+   * reviewer cannot see it — stated here so nobody reads a screenshot
+   * reference as a visual verdict.
+   */
+  vision?: { screenshots: string[]; note: string };
+}> {
+  return checks.map((check) => {
+    const artifacts = parseCheckArtifacts(check.artifacts);
+    const screenshots = artifacts
+      .filter((artifact) => artifact.kind === "screenshot")
+      .map((artifact) => artifact.path);
+    return {
+      name: check.name,
+      status: check.status,
+      detail: truncateEvidence(check.detail, 4_000).text,
+      artifacts,
+      ...(screenshots.length > 0
+        ? {
+            vision: {
+              screenshots,
+              note:
+                "Screenshot artifact(s) are file references only. You cannot see the image, " +
+                "and no vision-model verdict was produced for it; judge only from the " +
+                "deterministic detail text (console/page/network/DOM findings). The screenshot " +
+                "is evidence for a human or the repair agent to open.",
+            },
+          }
+        : {}),
+    };
+  });
+}
+
 export async function reviewProposalAcceptance(input: {
   provider: ProviderConfig;
   intent: Intent;
@@ -150,7 +255,29 @@ export async function reviewProposalAcceptance(input: {
   onUsage?: (usage: ProviderTokenUsage) => void;
   onRetryWait?: import("./provider").CompletionOptions["onRetryWait"];
   language?: Language;
+  /**
+   * Deterministic runtime checks already run against the proposal (browser
+   * verification, smoke, assertions…). A failure here is a hard failure the
+   * model cannot release, so it short-circuits before any model call;
+   * passes/skips ride into the review payload as evidence (with artifact
+   * references) instead of being invisible to the reviewer.
+   */
+  runtimeChecks?: readonly ImplementationCheck[];
 }): Promise<ImplementationCheck> {
+  const runtimeChecks = input.runtimeChecks ?? [];
+  const runtimeFailures = runtimeChecks.filter((check) => check.status === "fail");
+  if (runtimeFailures.length > 0) {
+    return {
+      name: "proposal acceptance",
+      status: "fail",
+      detail:
+        `Deterministic runtime check(s) failed; model review cannot release them:\n` +
+        repairFeedbackFromChecks(runtimeFailures),
+      ...(collectCheckArtifacts(runtimeFailures).length > 0
+        ? { artifacts: collectCheckArtifacts(runtimeFailures) }
+        : {}),
+    };
+  }
   const criteria = acceptanceCriteria(input.intent);
   if (criteria.length === 0) {
     // Assertions-only intent: every criterion was already decided by code
@@ -158,11 +285,20 @@ export async function reviewProposalAcceptance(input: {
     // review), so there is nothing left for the model to judge. No
     // criteria at all still fails closed.
     const assertions = intentAssertions(input.intent);
-    if (assertions.length > 0) {
+    const browserAssertions = intentBrowserAssertions(input.intent);
+    if (assertions.length > 0 || browserAssertions.length > 0) {
+      const runtimeArtifacts = collectCheckArtifacts(runtimeChecks);
+      const runtimeNote =
+        runtimeChecks.length > 0
+          ? ` Runtime evidence: ${runtimeChecks
+              .map((check) => `${check.name} ${check.status}`)
+              .join(", ")}.`
+          : "";
       return {
         name: "proposal acceptance",
         status: "pass",
-        detail: `${assertions.length} deterministic assertion(s) passed as project checks; no semantic criteria required model review.`,
+        detail: `${assertions.length} deterministic assertion(s) and ${browserAssertions.length} browser assertion(s) passed as project checks; no semantic criteria required model review.${runtimeNote}`,
+        ...(runtimeArtifacts.length > 0 ? { artifacts: runtimeArtifacts } : {}),
       };
     }
     return {
@@ -184,7 +320,7 @@ export async function reviewProposalAcceptance(input: {
     }));
   const files = acceptanceEvidenceFiles(input.edits);
   const system = `You are an independent acceptance reviewer for an architecture-first coding workflow.
-Compare the proposed source edits against every approved criterion. Use only the supplied proposal and code. Mark a criterion pass only when the code shown provides concrete evidence; otherwise mark it fail. A file side marked truncated (beforeTruncated/afterTruncated, with a '[truncated: ...]' note) is only partially shown; do not fail a criterion solely because the relevant code may lie beyond the truncation point, and say so in the evidence when truncation prevents a judgement. Do not infer behavior from file names or summaries. Return JSON only with exactly one result for each zero-based criterion index: {"results":[{"index":0,"status":"pass","evidence":"..."}]}.`;
+Compare the proposed source edits against every approved criterion. Use only the supplied proposal and code. Mark a criterion pass only when the code shown provides concrete evidence; otherwise mark it fail. A file side marked truncated (beforeTruncated/afterTruncated, with a '[truncated: ...]' note) is only partially shown; do not fail a criterion solely because the relevant code may lie beyond the truncation point, and say so in the evidence when truncation prevents a judgement. Do not infer behavior from file names or summaries. When runtimeEvidence is supplied, it is deterministic check output (browser console/page/network evidence, smoke, assertions) already decided by code: you may cite its text as evidence, but artifact entries are file references (path+hash) only — you cannot see screenshots, so never claim visual evidence from them. A runtimeEvidence check marked skip did not run and proves nothing. Return JSON only with exactly one result for each zero-based criterion index: {"results":[{"index":0,"status":"pass","evidence":"..."}]}.`;
   const review = await completeJson(
     input.provider,
     system,
@@ -195,6 +331,9 @@ Compare the proposed source edits against every approved criterion. Use only the
         approvedOps: input.ops,
         approvedNodes: nodes,
         edits: files,
+        ...(runtimeChecks.length > 0
+          ? { runtimeEvidence: runtimeEvidenceForReview(runtimeChecks) }
+          : {}),
       },
       null,
       2,

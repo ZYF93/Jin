@@ -176,3 +176,55 @@ describe("sanitizeAcceptanceReport", () => {
     assert.equal(sanitizeAcceptanceReport({ version: 99, gates: [] }), undefined);
   });
 });
+
+describe("acceptance report artifacts", () => {
+  const hash = "d".repeat(64);
+  const browserCheck = {
+    name: "browser: browser /panel @390x844",
+    status: "fail" as const,
+    detail: "console error: boom",
+    artifacts: [
+      { kind: "screenshot" as const, path: "/tmp/evidence/shot.png", hash, label: "/panel" },
+      { kind: "console-log" as const, path: "/tmp/evidence/console.json", hash: "e".repeat(64) },
+    ],
+  };
+
+  it("passes artifacts through and classifies browser checks into the assertions gate", () => {
+    const report = buildAcceptanceReport(
+      input({ outcome: "fail", projectChecks: [browserCheck], assertionCount: 1 }),
+    );
+    const gate = report.gates.find((candidate) => candidate.id === "assertions");
+    assert.equal(gate?.status, "fail");
+    assert.equal(gate?.hardFailure, true);
+    assert.deepEqual(gate?.checks[0]?.artifacts, browserCheck.artifacts);
+    // Round-trips through the sanitizer unchanged.
+    assert.deepEqual(sanitizeAcceptanceReport(JSON.parse(JSON.stringify(report))), report);
+  });
+
+  it("old records without artifacts sanitize unchanged; malformed artifacts drop per-entry", () => {
+    const report = buildAcceptanceReport(input());
+    const legacy = JSON.parse(JSON.stringify(report)) as {
+      gates: Array<{ checks: Array<Record<string, unknown>> }>;
+    };
+    for (const gate of legacy.gates) {
+      for (const check of gate.checks) delete check.artifacts;
+    }
+    assert.deepEqual(sanitizeAcceptanceReport(legacy), report);
+
+    const damaged = JSON.parse(JSON.stringify(report)) as {
+      gates: Array<{ checks: Array<Record<string, unknown>> }>;
+    };
+    const first = damaged.gates[0]?.checks[0];
+    assert.ok(first);
+    first.artifacts = [
+      { kind: "screenshot", path: "/tmp/ok.png", hash },
+      { kind: "screenshot", path: "/tmp/bad.png", hash: "not-a-hash" },
+      { kind: "evil", path: "/tmp/evil.png", hash },
+      42,
+    ];
+    const sanitized = sanitizeAcceptanceReport(damaged);
+    assert.deepEqual(sanitized?.gates[0]?.checks[0]?.artifacts, [
+      { kind: "screenshot", path: "/tmp/ok.png", hash },
+    ]);
+  });
+});

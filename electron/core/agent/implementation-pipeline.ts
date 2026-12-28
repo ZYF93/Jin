@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { ImplementationCheck } from "../../../shared/ledger/types";
+import { parseCheckArtifacts, type ImplementationCheck } from "../../../shared/ledger/types";
 import type { StagedFileEdit } from "./file-transaction";
 import { normalizeProjectPath } from "./path-safety";
 
@@ -62,6 +62,115 @@ export interface RetainedImplementation {
   editsDropped?: { bytes: number; limit: number };
 }
 
+/** Extensions whose change is only really verified by building/running the UI. */
+const FRONTEND_FILE = /\.(tsx|jsx|vue|svelte|astro|css|scss|sass|less|html|htm)$/i;
+
+export function isFrontendPath(path: string): boolean {
+  return FRONTEND_FILE.test(path.replace(/\\/g, "/"));
+}
+
+export function frontendPaths(paths: readonly string[]): string[] {
+  return paths.filter(isFrontendPath);
+}
+
+/**
+ * Deterministic runtime evidence for a frontend change: a passing build
+ * (root or monorepo package variant), a passing startup smoke probe, or a
+ * passing command assertion. Typecheck/lint/test alone do not prove the UI
+ * bundles or renders, so they do not count.
+ */
+export function hasFrontendRuntimeEvidence(checks: readonly ImplementationCheck[]): boolean {
+  return checks.some((check) => {
+    if (check.status !== "pass") return false;
+    const name =
+      check.name.includes(": ") && !check.name.startsWith("assertion:")
+        ? check.name.slice(check.name.lastIndexOf(": ") + 2)
+        : check.name;
+    return (
+      /^(build(:[a-z-]+)?|compile)$/.test(name) ||
+      check.name === "smoke: startup" ||
+      check.name.startsWith("assertion: $") ||
+      // A passing browser check loaded the real frontend in a hidden
+      // window — the strongest runtime evidence there is. A skip (no
+      // Electron/display, no build output) never counts.
+      check.name.startsWith("browser:")
+    );
+  });
+}
+
+/**
+ * The frontend-evidence gate, evaluated over the deterministic checks
+ * before acceptance/commit. Returns null when no frontend file changed or
+ * evidence exists. Without evidence the change must not silently reach
+ * "verified": it fails here (entering the repair loop / retention with the
+ * remedy named), unless the approved plan carries an explicit waiver
+ * criterion — which is reported as a visible skip quoting the waiver, so
+ * the exemption is a reviewed decision, never a silent pass.
+ */
+export function frontendEvidenceCheck(
+  changedPaths: readonly string[],
+  checks: readonly ImplementationCheck[],
+  waiver?: string,
+): ImplementationCheck | null {
+  const frontend = frontendPaths(changedPaths);
+  if (frontend.length === 0) return null;
+  if (hasFrontendRuntimeEvidence(checks)) return null;
+  if (waiver?.trim()) {
+    return {
+      name: "frontend runtime evidence",
+      status: "skip",
+      detail:
+        `No deterministic runtime evidence (passing build / startup smoke / command assertion) ` +
+        `for frontend change(s): ${frontend.join(", ")}. Explicitly waived in the approved plan: ` +
+        `"${waiver.trim().slice(0, 300)}"`,
+    };
+  }
+  return {
+    name: "frontend runtime evidence",
+    status: "fail",
+    detail:
+      `Frontend change(s) have no deterministic runtime evidence: ${frontend.join(", ")}. ` +
+      `Typecheck/lint/test passing does not prove the UI bundles or renders. ` +
+      `Add a build script (build/build:app/build:web/…), enable the startup smoke check, ` +
+      `add a browser assertion, or add a command assertion that builds/renders the UI — or state an explicit ` +
+      `frontend-evidence waiver in the plan acceptance criteria for the reviewer to approve. ` +
+      `Without one of these this change cannot be marked verified.`,
+  };
+}
+
+/** Find an explicit frontend-evidence waiver among acceptance criteria. */
+export function frontendEvidenceWaiver(criteria: readonly string[]): string | undefined {
+  return criteria.find(
+    (criterion) =>
+      /(waiv|豁免)/i.test(criterion) &&
+      /(frontend|ui|runtime evidence|前端|界面|运行证据)/i.test(criterion),
+  );
+}
+
+/**
+ * UI tasks (frontend files) with no executable assertion. Prose acceptance
+ * for a UI change cannot be machine-checked and the model acceptance review
+ * cannot see the rendered result, so the planner names these in its
+ * warnings and the session approval guard blocks on them.
+ */
+export function uiTasksMissingAssertions(
+  tasks: ReadonlyArray<{
+    title: string;
+    files?: readonly string[];
+    assertions?: readonly unknown[];
+    browserAssertions?: readonly unknown[];
+  }>,
+): string[] {
+  return tasks
+    .filter(
+      (task) =>
+        (task.files ?? []).some(isFrontendPath) &&
+        !(task.assertions && task.assertions.length > 0) &&
+        !(task.browserAssertions && task.browserAssertions.length > 0),
+    )
+    .map((task) => task.title);
+}
+
 export function toRetainedEdits(edits: readonly StagedFileEdit[]): RetainedStagedEdit[] {
   return edits.map((edit) => ({
     path: edit.path,
@@ -107,7 +216,19 @@ export function formatFailureEvidence(retained: RetainedImplementation): string 
   if (failing.length > 0) {
     lines.push(
       `Failing project checks:\n${failing
-        .map((check) => `${check.name}:\n${truncateEvidence(check.detail, 4_000).text}`)
+        .map((check) => {
+          const artifacts = parseCheckArtifacts(check.artifacts);
+          const artifactLines =
+            artifacts.length > 0
+              ? `\nevidence artifacts:\n${artifacts
+                  .map(
+                    (artifact) =>
+                      `  - ${artifact.kind}${artifact.label ? ` (${artifact.label})` : ""}: ${artifact.path} (sha256 ${artifact.hash})`,
+                  )
+                  .join("\n")}`
+              : "";
+          return `${check.name}:\n${truncateEvidence(check.detail, 4_000).text}${artifactLines}`;
+        })
         .join("\n\n")}`,
     );
   }

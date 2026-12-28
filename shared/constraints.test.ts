@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   describeAssertion,
+  describeBrowserAssertion,
   intentAssertions,
+  parseBrowserAssertion,
+  parseBrowserAssertions,
   parseConstraintProposal,
   parseConstraintRule,
   parseDeterministicAssertion,
   parseDeterministicAssertions,
+  validateBrowserAssertion,
 } from "./constraints";
 
 describe("parseDeterministicAssertion", () => {
@@ -121,5 +125,128 @@ describe("parseConstraintRule / proposal", () => {
       createdAt: base.createdAt,
     });
     expect(proposal?.rule.enabled).toBe(false);
+  });
+});
+
+describe("browser assertion DSL", () => {
+  it("parses route/viewport/click/fill/expect steps", () => {
+    expect(
+      parseBrowserAssertion({
+        kind: "browser",
+        route: "/settings?tab=api",
+        viewport: { width: 390, height: 844 },
+        steps: [
+          { action: "fill", selector: "#name", value: "jin" },
+          { action: "click", selector: "form > button[type=submit]" },
+          { action: "expect-text", text: "Saved", selector: ".toast" },
+          { action: "expect-url", url: "/settings" },
+        ],
+        name: "settings save",
+      }),
+    ).toEqual({
+      kind: "browser",
+      route: "/settings?tab=api",
+      viewport: { width: 390, height: 844 },
+      steps: [
+        { action: "fill", selector: "#name", value: "jin" },
+        { action: "click", selector: "form > button[type=submit]" },
+        { action: "expect-text", text: "Saved", selector: ".toast" },
+        { action: "expect-url", url: "/settings" },
+      ],
+      name: "settings save",
+    });
+    expect(parseBrowserAssertion({ kind: "browser", route: "/#/dashboard" })).toEqual({
+      kind: "browser",
+      route: "/#/dashboard",
+    });
+    expect(
+      describeBrowserAssertion({
+        kind: "browser",
+        route: "/",
+        steps: [{ action: "expect-text", text: "Hi" }],
+      }),
+    ).toContain("browser /");
+  });
+
+  it("rejects external routes, script fields, and malformed steps", () => {
+    // External / smuggled origins.
+    expect(parseBrowserAssertion({ kind: "browser", route: "https://evil.example/" })).toBeNull();
+    expect(parseBrowserAssertion({ kind: "browser", route: "//evil.example/" })).toBeNull();
+    expect(parseBrowserAssertion({ kind: "browser", route: "/\\evil.example" })).toBeNull();
+    expect(parseBrowserAssertion({ kind: "browser", route: "javascript:alert(1)" })).toBeNull();
+    expect(parseBrowserAssertion({ kind: "browser", route: "settings" })).toBeNull();
+    // No script escape hatch, at assertion or step level.
+    expect(parseBrowserAssertion({ kind: "browser", route: "/", script: "alert(1)" })).toBeNull();
+    expect(
+      parseBrowserAssertion({
+        kind: "browser",
+        route: "/",
+        steps: [{ action: "click", selector: "#a", evaluate: "alert(1)" }],
+      }),
+    ).toBeNull();
+    // Unknown actions and malformed steps drop the whole assertion.
+    expect(
+      parseBrowserAssertion({
+        kind: "browser",
+        route: "/",
+        steps: [{ action: "eval", code: "x" }],
+      }),
+    ).toBeNull();
+    expect(
+      parseBrowserAssertion({ kind: "browser", route: "/", steps: [{ action: "click" }] }),
+    ).toBeNull();
+    expect(
+      parseBrowserAssertion({
+        kind: "browser",
+        route: "/",
+        steps: [{ action: "click", selector: "<script>" }],
+      }),
+    ).toBeNull();
+    expect(
+      parseBrowserAssertion({
+        kind: "browser",
+        route: "/",
+        steps: [{ action: "expect-url", url: "https://evil.example/" }],
+      }),
+    ).toBeNull();
+    expect(
+      parseBrowserAssertion({ kind: "browser", route: "/", viewport: { width: 10, height: 800 } }),
+    ).toBeNull();
+    expect(
+      parseBrowserAssertion({
+        kind: "browser",
+        route: "/",
+        steps: Array.from({ length: 21 }, () => ({ action: "click", selector: "#a" })),
+      }),
+    ).toBeNull();
+  });
+
+  it("is not a deterministic assertion kind until the executor routes it", () => {
+    // Fail-closed pin: the assertion executor has no browser route, so the
+    // planner parser must not accept browser assertions into that union
+    // (they would be silently skipped and count as acceptance).
+    expect(parseDeterministicAssertion({ kind: "browser", route: "/" })).toBeNull();
+  });
+
+  it("counts drops in a list and validates hand-built assertions", () => {
+    const { assertions, dropped } = parseBrowserAssertions([
+      { kind: "browser", route: "/" },
+      { kind: "browser", route: "https://evil.example/" },
+      42,
+    ]);
+    expect(assertions).toHaveLength(1);
+    expect(dropped).toBe(2);
+    expect(parseBrowserAssertions(undefined)).toEqual({ assertions: [], dropped: 0 });
+    expect(validateBrowserAssertion({ kind: "browser", route: "/" })).toBeNull();
+    expect(validateBrowserAssertion({ kind: "browser", route: "//evil.example" })).toContain(
+      "same-origin",
+    );
+    expect(
+      validateBrowserAssertion({
+        kind: "browser",
+        route: "/",
+        steps: [{ action: "expect-url", url: "https://evil.example/" }],
+      }),
+    ).toContain("invalid browser step");
   });
 });

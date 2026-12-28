@@ -62,7 +62,7 @@ export function independentImplementationTasks(
     tasks.some(
       (task) =>
         !task.files?.length ||
-        (!task.acceptance.length && !task.assertions?.length) ||
+        (!task.acceptance.length && !task.assertions?.length && !task.browserAssertions?.length) ||
         task.dependsOn.length > 0,
     )
   ) {
