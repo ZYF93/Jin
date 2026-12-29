@@ -2449,12 +2449,21 @@ function createWindow(): BrowserWindow {
   while (usedSlots.has(slot)) slot += 1;
   nextWindowSlot = Math.max(nextWindowSlot, slot + 1);
   const displays = screen.getAllDisplays().map((d) => d.workArea);
-  const bounds = boundsStore?.get(slot, displays) ?? { x: 80, y: 60, width: 1480, height: 920 };
+  // Smoke/e2e captures must not depend on the host display: the default
+  // 1480x920 window is clamped to the work area, so a 1280-wide xvfb
+  // locally and a smaller CI display produced different screenshot
+  // sizes and the pixel diff degenerated to ratio=1. Fixed content
+  // size (fits a 1024x768 xvfb) in smoke mode only.
+  const smoke = process.env.JIN_SMOKE_TEST === "1";
+  const bounds = smoke
+    ? { x: 0, y: 0, width: 1000, height: 700, maximized: false }
+    : (boundsStore?.get(slot, displays) ?? { x: 80, y: 60, width: 1480, height: 920 });
   const win = new BrowserWindow({
     x: bounds.x,
     y: bounds.y,
     width: bounds.width,
     height: bounds.height,
+    useContentSize: smoke,
     minWidth: 920,
     minHeight: 640,
     show: false,
@@ -2468,11 +2477,11 @@ function createWindow(): BrowserWindow {
     // D14: sandboxed renderer (preload uses only contextBridge/ipcRenderer/webUtils).
     webPreferences: rendererWebPreferences(join(__dirname, "preload.cjs")),
   });
-  if (bounds.maximized) win.maximize();
+  if (bounds.maximized && !smoke) win.maximize();
   windows.set(win.id, win);
   windowSlots.set(win.id, slot);
   const persistBounds = (): void => {
-    if (win.isDestroyed()) return;
+    if (smoke || win.isDestroyed()) return;
     const normal = win.getNormalBounds();
     boundsStore?.set(slot, { ...normal, maximized: win.isMaximized() });
   };
@@ -2558,6 +2567,25 @@ function runPackagedSmoke(win: BrowserWindow): void {
         let screenshotNote = "";
         const screenshotPath = process.env.JIN_SCREENSHOT_PATH;
         if (screenshotPath) {
+          // Deterministic capture across machines: the UI font stack
+          // falls back to whatever system font the host has (Noto
+          // locally, DejaVu/Liberation on CI), so pin every element to
+          // the bundled Maple Mono, kill animations/transitions, and
+          // wait for fonts + two frames before capturing.
+          await win.webContents.executeJavaScript(`(async () => {
+            const style = document.createElement("style");
+            style.textContent =
+              "*{font-family:'Maple Mono NL NF CN',monospace !important;" +
+              "animation:none !important;transition:none !important;" +
+              "caret-color:transparent !important}";
+            document.head.appendChild(style);
+            await Promise.all([
+              document.fonts.load("400 13px 'Maple Mono NL NF CN'"),
+              document.fonts.load("700 13px 'Maple Mono NL NF CN'"),
+            ]);
+            await document.fonts.ready;
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          })()`);
           const image = await win.webContents.capturePage();
           mkdirSync(dirname(resolve(screenshotPath)), { recursive: true });
           writeFileSync(resolve(screenshotPath), image.toPNG());

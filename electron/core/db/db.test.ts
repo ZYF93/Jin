@@ -178,7 +178,7 @@ describe("JinIndex", () => {
         index.close();
       }
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });
@@ -216,7 +216,7 @@ describe("app database", () => {
       expect(getSetting(app, "missing")).toBeNull();
     } finally {
       closeAppDatabase(app);
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -242,7 +242,7 @@ describe("app database", () => {
       } catch {
         /* already closed */
       }
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });
@@ -268,7 +268,7 @@ describe("corrupt database recovery (dead-end audit batch 2)", () => {
         closeAppDatabase(app);
       }
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -281,7 +281,7 @@ describe("corrupt database recovery (dead-end audit batch 2)", () => {
       expect(() => openAppDatabase(path)).toThrow(/directory|目录/);
       expect(existsSync(path)).toBe(true);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -307,7 +307,7 @@ describe("corrupt database recovery (dead-end audit batch 2)", () => {
         index.close();
       }
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -320,7 +320,7 @@ describe("corrupt database recovery (dead-end audit batch 2)", () => {
       expect(() => openJinIndex(root)).toThrow(path);
       expect(existsSync(path)).toBe(true);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });
@@ -344,7 +344,7 @@ describe("schema version + recent removal (P2)", () => {
         closeAppDatabase(reopened);
       }
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -376,7 +376,7 @@ describe("schema version + recent removal (P2)", () => {
         fourth.db.close();
       }
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -390,7 +390,7 @@ describe("schema version + recent removal (P2)", () => {
       expect(listRecentProjects(app).map((r) => r.path)).toEqual(["/here"]);
     } finally {
       closeAppDatabase(app);
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });

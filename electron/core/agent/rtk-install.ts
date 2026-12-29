@@ -181,7 +181,7 @@ export async function installRtk(): Promise<RtkStatus> {
     }
     chmodSync(destination, 0o755);
   } finally {
-    rmSync(work, { recursive: true, force: true });
+    rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
   const status = rtkStatus();
   if (!status.installed) throw new Error("RTK was downloaded but did not run");

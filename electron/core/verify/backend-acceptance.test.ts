@@ -140,7 +140,7 @@ describe("backend acceptance pipeline entry (H7)", () => {
       writeFileSync(join(root, ".jin", "backend-acceptance.json"), "not json");
       expect(backendAcceptanceChecksForProject(root)[0]?.status).toBe("fail");
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });

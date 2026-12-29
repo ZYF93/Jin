@@ -232,7 +232,7 @@ LSP-based symbol discovery depends on language servers installed on the user's m
 
 `pnpm verify:electron` launches the repo's Electron binary (under `xvfb-run` when there is no display) and runs the actual hidden-window frontend verification — screenshots, DOM/console/network capture, auth injection, pixel-baseline record + compare — against a fixture project, or against a real project with `--project <root>`. Pixel baselines live in `.jin/frontend-verify-baselines/` by default and are only (re)written on explicit update (`JIN_UPDATE_PIXEL_BASELINES=1` or `--update-baselines`), never auto-created by a verify run.
 
-By the numbers: ~94,000 lines of TypeScript across the Electron main process, React renderer, and shared IPC layer; 152 test files, 1367 tests; three-platform desktop builds (Windows / macOS / Linux).
+By the numbers: ~94,000 lines of TypeScript across the Electron main process, React renderer, and shared IPC layer; 152 test files, 1368 tests; three-platform desktop builds (Windows / macOS / Linux).
 
 ## Releases
 

@@ -36,7 +36,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  rmSync(root, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 describe("evaluateAssertions", () => {
@@ -98,7 +98,7 @@ describe("evaluateAssertions", () => {
         "linked/secret.txt",
       );
     } finally {
-      rmSync(outside, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 

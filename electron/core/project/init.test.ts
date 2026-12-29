@@ -48,7 +48,7 @@ describe("project init", () => {
         initialized: true,
       });
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -65,7 +65,7 @@ describe("project init", () => {
       expect(readFileSync(walPath(root), "utf8")).toBe("sentinel\n");
       expect(readConfig(root).project.name).toBe("Forced");
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -95,7 +95,7 @@ describe("project init", () => {
       expect(result.config.project.name).toBeTruthy();
       expect(readFileSync(walPath(root), "utf8")).toBe("sentinel\n");
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -119,7 +119,7 @@ describe("project init", () => {
       // Reopening the healed project is a no-op, not a re-init.
       expect(initProject(root).created).toBe(false);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -134,7 +134,7 @@ describe("project init", () => {
       expect(() => ensureConfig(root)).toThrow(/not valid YAML/);
       expect(readFileSync(configPath(root), "utf8")).toBe(corrupt);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });
@@ -158,7 +158,7 @@ describe("locateProject boundaries (P2)", () => {
         initialized: true,
       });
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -175,7 +175,7 @@ describe("locateProject boundaries (P2)", () => {
       });
     } finally {
       rmSync(link, { force: true });
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -191,7 +191,7 @@ describe("locateProject boundaries (P2)", () => {
       // A valid config must not be reset through this path.
       expect(() => resetCorruptConfig(root)).toThrow(/not corrupt/i);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });
@@ -219,7 +219,7 @@ describe("project path preflight (dead-end audit batch 2)", () => {
       expect(() => initProject(root)).toThrow(jinDir(root));
       expect(readFileSync(jinDir(root), "utf8")).toBe("oops");
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -229,12 +229,12 @@ describe("project path preflight (dead-end audit batch 2)", () => {
       mkdirSync(configPath(root), { recursive: true });
       expectShapeError(root, configPath(root), /file|文件/);
       expect(() => ensureConfig(root)).toThrow(configPath(root));
-      rmSync(configPath(root), { recursive: true, force: true });
+      rmSync(configPath(root), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       mkdirSync(walPath(root), { recursive: true });
       expectShapeError(root, walPath(root), /file|文件/);
       expect(() => initProject(root)).toThrow(walPath(root));
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -245,7 +245,7 @@ describe("project path preflight (dead-end audit batch 2)", () => {
       writeFileSync(cachePath(root), "oops", "utf8");
       expectShapeError(root, cachePath(root), /directory|目录/);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -256,7 +256,7 @@ describe("project path preflight (dead-end audit batch 2)", () => {
       initProject(root);
       expect(() => preflightProjectPaths(root)).not.toThrow();
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });
@@ -274,7 +274,7 @@ describe("empty project root detection", () => {
       writeFileSync(join(root, "README.md"), "# hi\n");
       expect(isEmptyProjectRoot(root)).toBe(false);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });

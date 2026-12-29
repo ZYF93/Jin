@@ -164,7 +164,8 @@ function main() {
       console.error(`[smoke] FAIL (exit ${code}): ${detail}`);
       if (output.trim()) console.error(output.trim());
     }
-    const cleanup = () => rmSync(smokeUserData, { recursive: true, force: true });
+    const cleanup = () =>
+      rmSync(smokeUserData, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     const exitAfterCleanup = () => {
       cleanup();
       setTimeout(() => process.exit(success ? 0 : 1), 150);

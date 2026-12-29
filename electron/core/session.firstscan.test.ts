@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { tmpdir } from "node:os";
 import { mkdirSync, rmSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ProjectSession } from "./session";
@@ -96,7 +97,7 @@ function makeDesigner(
 let tmpDir: string;
 
 beforeEach(() => {
-  tmpDir = join("/tmp", `jin-first-scan-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  tmpDir = join(tmpdir(), `jin-first-scan-${Date.now()}-${Math.random().toString(16).slice(2)}`);
   mkdirSync(join(tmpDir, ".jin"), { recursive: true });
   mkdirSync(join(tmpDir, "src"), { recursive: true });
   writeFileSync(
@@ -107,7 +108,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (existsSync(tmpDir)) rmSync(tmpDir, { recursive: true, force: true });
+  if (existsSync(tmpDir))
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   vi.restoreAllMocks();
 });
 
@@ -321,7 +323,7 @@ describe("empty project (new-project flow)", () => {
   it(
     "initialize on an empty directory scans nothing, calls no model, and unlocks chat",
     async () => {
-      rmSync(join(tmpDir, "src"), { recursive: true, force: true });
+      rmSync(join(tmpDir, "src"), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       let designerCalls = 0;
       const counting = makeDesigner(true);
       const session = makeSession(async (input) => {
@@ -347,7 +349,7 @@ describe("empty project (new-project flow)", () => {
   it(
     "manual scan with zero files makes zero model calls and states the exits",
     async () => {
-      rmSync(join(tmpDir, "src"), { recursive: true, force: true });
+      rmSync(join(tmpDir, "src"), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       let designerCalls = 0;
       const counting = makeDesigner(true);
       const session = makeSession(async (input) => {
@@ -370,7 +372,7 @@ describe("empty project (new-project flow)", () => {
   it(
     "empty-project unlock persists across restart even after files are added",
     async () => {
-      rmSync(join(tmpDir, "src"), { recursive: true, force: true });
+      rmSync(join(tmpDir, "src"), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       const session = makeSession(makeDesigner(true));
       await session.initialize();
       expect(

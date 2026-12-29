@@ -46,7 +46,7 @@ describe("commitFileTransaction", () => {
       assert.equal(readFileSync(first, "utf8"), "before first");
       assert.equal(readFileSync(second, "utf8"), "before second");
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });

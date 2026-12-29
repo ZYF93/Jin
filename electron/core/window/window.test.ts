@@ -83,7 +83,7 @@ describe("D15 window bounds + argv", () => {
       const reloaded = new WindowBoundsStore(path);
       expect(reloaded.get(0)).toMatchObject({ x: 10, y: 20, width: 1300, maximized: true });
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
   it("wraps high slots, prunes legacy files, and writes atomically", () => {
@@ -110,7 +110,7 @@ describe("D15 window bounds + argv", () => {
       writeFileSync(path, "{not json");
       expect(new WindowBoundsStore(path).get(0).width).toBe(1480);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
   it("rejects corrupt bounds", () => {

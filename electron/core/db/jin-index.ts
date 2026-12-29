@@ -70,7 +70,7 @@ export class JinIndex {
         )
       : [];
     for (const name of names) {
-      rmSync(join(dir, name), { recursive: true, force: true });
+      rmSync(join(dir, name), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       removed.push(name);
     }
     this.db = openSqliteWithRecovery(this.path).db;

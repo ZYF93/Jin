@@ -30,7 +30,7 @@ describe("runProjectChecks cancellation", () => {
       // Far below the script's 5s runtime and the 180s check timeout.
       expect(Date.now() - started).toBeLessThan(4_000);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -43,7 +43,7 @@ describe("runProjectChecks cancellation", () => {
       await expect(runProjectChecks(root, controller.signal)).rejects.toThrow(/cancel/i);
       expect(Date.now() - started).toBeLessThan(1_000);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });
@@ -72,7 +72,7 @@ describe("runProjectChecks sandbox mode", () => {
       expect(plain[0]?.detail).toContain("sk-should-not-leak");
     } finally {
       delete process.env.JIN_TEST_API_KEY;
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }, 30_000);
 });
@@ -178,7 +178,7 @@ describe("build gate selection (frontend acceptance batch 1)", () => {
         ["build", "fail"],
       ]);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }, 30_000);
 });
@@ -235,7 +235,7 @@ describe("monorepo affected packages", () => {
       // Unknown scope: root only (legacy).
       expect(affectedPackages(root).map((p) => p.dir)).toEqual([""]);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -264,7 +264,7 @@ describe("monorepo affected packages", () => {
         "packages/other",
       );
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -279,7 +279,7 @@ describe("monorepo affected packages", () => {
         ["packages/ui: build", "pass"],
       ]);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }, 30_000);
 });
@@ -336,7 +336,7 @@ describe("test-impact + coverage wiring (items 4/11)", () => {
       expect(impact?.detail).toContain("shadow");
       expect(impact?.detail).toContain("1/2");
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }, 30_000);
 
@@ -349,7 +349,7 @@ describe("test-impact + coverage wiring (items 4/11)", () => {
       expect(test?.status).toBe("pass");
       expect(impact?.detail).toContain("selected");
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }, 30_000);
 
@@ -363,7 +363,7 @@ describe("test-impact + coverage wiring (items 4/11)", () => {
       const impact = checks.find((check) => check.name === "test impact");
       expect(impact?.detail).toContain("test:coverage");
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }, 30_000);
 });
@@ -392,7 +392,7 @@ describe("non-JS checks + no-checks verdict (H7)", () => {
         ]).verified,
       ).toBe(false);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -410,8 +410,8 @@ describe("non-JS checks + no-checks verdict (H7)", () => {
       expect(checks).toEqual([expect.objectContaining({ name: "cargo test", status: "pass" })]);
     } finally {
       process.env.PATH = oldPath;
-      rmSync(root, { recursive: true, force: true });
-      rmSync(bin, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      rmSync(bin, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }, 30_000);
 
@@ -435,7 +435,7 @@ describe("non-JS checks + no-checks verdict (H7)", () => {
         noScripts.some((c) => c.status === "fail" && c.detail.includes("NO_PROJECT_CHECKS")),
       ).toBe(true);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }, 30_000);
 
@@ -459,7 +459,7 @@ describe("non-JS checks + no-checks verdict (H7)", () => {
       const checks = await runProjectChecks(root);
       expect(checks.find((c) => c.name === "backend migrations reversible")?.status).toBe("fail");
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }, 30_000);
 });

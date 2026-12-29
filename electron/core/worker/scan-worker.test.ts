@@ -46,8 +46,8 @@ beforeAll(() => {
 });
 
 afterAll(() => {
-  rmSync(root, { recursive: true, force: true });
-  rmSync(bundleDir, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  rmSync(bundleDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 describe("scan worker", () => {

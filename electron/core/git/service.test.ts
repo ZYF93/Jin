@@ -46,6 +46,7 @@ function git(cwd: string, args: string[]): string {
 function initRepo(root: string): void {
   mkdirSync(root, { recursive: true });
   git(root, ["init"]);
+  git(root, ["config", "core.autocrlf", "false"]);
   git(root, ["config", "user.name", "Jin Test"]);
   git(root, ["config", "user.email", "jin@example.test"]);
   git(root, ["config", "commit.gpgsign", "false"]);
@@ -57,7 +58,8 @@ function commitFile(root: string, message: string): void {
 }
 
 afterAll(() => {
-  for (const root of roots) rmSync(root, { recursive: true, force: true });
+  for (const root of roots)
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 describe("gitStatus", () => {

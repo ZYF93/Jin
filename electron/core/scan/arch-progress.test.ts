@@ -56,7 +56,7 @@ describe("arch progress checkpoint", () => {
     writeArchProgress(d, "/proj", [l0Node]);
     expect(existsSync(joinPath(d, "arch-progress.json"))).toBe(true);
     expect(readdirSync(d).filter((name) => name.includes(".tmp-"))).toEqual([]);
-    rmSync(d, { recursive: true, force: true });
+    rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   it("round-trips nodes and filters by root", () => {
@@ -72,7 +72,7 @@ describe("arch progress checkpoint", () => {
     expect(back.attempted.l1Files).toEqual({ "src/billing/charge.ts": "1:2" });
     // Different root yields nothing (avoid resuming another project's design).
     expect(readArchProgress(d, "/other").nodes).toEqual([]);
-    rmSync(d, { recursive: true, force: true });
+    rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   it("refuses to persist nodes that fail WAL validation, keeping the prior checkpoint", () => {
@@ -86,7 +86,7 @@ describe("arch progress checkpoint", () => {
     expect(() => writeArchProgress(d, "/proj", [badLevel])).toThrow(/level is invalid/);
     // Prior checkpoint untouched by the refused writes.
     expect(readArchProgress(d, "/proj").nodes.map((n) => n.name)).toEqual(["billing"]);
-    rmSync(d, { recursive: true, force: true });
+    rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   it("discards a checkpoint whose nodes fail WAL validation on read", () => {
@@ -100,7 +100,7 @@ describe("arch progress checkpoint", () => {
     expect(read.state.nodes).toEqual([]);
     expect(read.discarded?.reason).toBe("invalid-shape");
     expect(read.discarded?.detail).toContain("kind is invalid");
-    rmSync(d, { recursive: true, force: true });
+    rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   it("clear removes the checkpoint", () => {
@@ -108,7 +108,7 @@ describe("arch progress checkpoint", () => {
     writeArchProgress(d, "/proj", [l0Node]);
     clearArchProgress(d);
     expect(readArchProgress(d, "/proj").nodes).toEqual([]);
-    rmSync(d, { recursive: true, force: true });
+    rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   it("tolerates missing/corrupt files", () => {
@@ -116,7 +116,7 @@ describe("arch progress checkpoint", () => {
     expect(readArchProgress(d, "/proj").nodes).toEqual([]);
     writeFileSync(joinPath(d, "arch-progress.json"), "{not json", "utf8");
     expect(readArchProgress(d, "/proj").nodes).toEqual([]);
-    rmSync(d, { recursive: true, force: true });
+    rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 });
 
@@ -131,6 +131,6 @@ describe("arch progress discard reporting", () => {
     expect(mismatch.state.nodes).toEqual([]);
     writeFileSync(joinPath(d, "arch-progress.json"), JSON.stringify({ root: "/proj" }), "utf8");
     expect(readArchProgressWithStatus(d, "/proj").discarded?.reason).toBe("invalid-shape");
-    rmSync(d, { recursive: true, force: true });
+    rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 });

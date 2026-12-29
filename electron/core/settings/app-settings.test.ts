@@ -15,7 +15,8 @@ function store(): { settings: SettingsStore; app: ReturnType<typeof openAppDatab
 }
 
 afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0))
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 describe("agent smokeTest/sandbox settings", () => {

@@ -242,7 +242,7 @@ export async function createCheckpoint(
   } catch {
     return null;
   } finally {
-    rmSync(indexDir, { recursive: true, force: true });
+    rmSync(indexDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 
@@ -572,7 +572,7 @@ export async function restoreCheckpoint(root: string, hash: string): Promise<Res
       try {
         const stat = lstatSync(absolute);
         if (stat.isDirectory() && !stat.isSymbolicLink()) {
-          rmSync(absolute, { recursive: true, force: true });
+          rmSync(absolute, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
           warnings.push(
             `Replaced directory ${path} with the checkpoint file (ignored files inside it were removed).`,
           );

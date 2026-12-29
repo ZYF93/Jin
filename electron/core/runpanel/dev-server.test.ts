@@ -38,7 +38,7 @@ describe("D39 dev server run panel", () => {
       await manager.stop();
       expect(manager.getState().status).toBe("stopped");
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });
@@ -82,7 +82,7 @@ describe("M14 runpanel hardening", () => {
       expect(manager.getState().status).toBe("running");
       await manager.stop();
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });

@@ -39,7 +39,8 @@ function tempRoot(prefix = "jin-batch3-"): string {
 }
 
 afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0))
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 function corruptBackups(dir: string, base: string): string[] {
@@ -312,7 +313,12 @@ describe("batch 3 #12: corrupt hooks.json + sandbox symlink", () => {
   it("refuses a symlinked .jin/cache that escapes the workspace", () => {
     const root = projectRoot();
     const outside = tempRoot("jin-batch3-outside-");
-    rmSync(join(root, ".jin", "cache"), { recursive: true, force: true });
+    rmSync(join(root, ".jin", "cache"), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    });
     symlinkSync(outside, join(root, ".jin", "cache"));
     expect(() =>
       buildSandboxEnv(root, { PATH: "/usr/bin" } as unknown as NodeJS.ProcessEnv),

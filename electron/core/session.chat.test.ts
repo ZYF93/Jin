@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { tmpdir } from "node:os";
 import { rmSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -136,12 +137,12 @@ function internals(session: ProjectSession): SessionInternals {
 let tmpDir: string;
 
 beforeEach(() => {
-  tmpDir = join("/tmp", `jin-session-test-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  tmpDir = join(tmpdir(), `jin-session-test-${Date.now()}-${Math.random().toString(16).slice(2)}`);
   mkdirSync(join(tmpDir, ".jin"), { recursive: true });
 });
 
 afterEach(() => {
-  rmSync(tmpDir, { recursive: true, force: true });
+  rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 describe("ProjectSession.deleteMessage (recall)", () => {

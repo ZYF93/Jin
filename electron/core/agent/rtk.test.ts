@@ -21,7 +21,8 @@ function tempDir(prefix: string): string {
 
 afterEach(() => {
   process.env.PATH = savedPath;
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const dir of dirs.splice(0))
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   // Drop any cached lookups so PATH changes in the next test are honored.
   resolveRtkBinary(true);
 });

@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 import {
@@ -19,7 +20,7 @@ function entry(versionId: string, createdAt = new Date().toISOString()): Checkpo
 
 beforeEach(() => {
   cacheDir = join(
-    "/tmp",
+    tmpdir(),
     `jin-checkpoint-store-${Date.now()}-${Math.random().toString(16).slice(2)}`,
     "cache",
   );
@@ -27,7 +28,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  rmSync(join(cacheDir, ".."), { recursive: true, force: true });
+  rmSync(join(cacheDir, ".."), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 describe("checkpoint store", () => {

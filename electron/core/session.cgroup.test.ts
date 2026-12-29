@@ -11,7 +11,8 @@ process.env.JIN_QUIET = "1";
 
 const roots: string[] = [];
 afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0))
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 function deps(profile: UserProfileStore): SessionDeps {

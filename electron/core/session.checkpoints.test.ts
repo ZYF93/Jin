@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -35,13 +36,14 @@ function git(root: string, args: string[]): string {
 /** Git repo with src/a.ts committed at v1, plus an empty .jin/cache. */
 function makeRoot(): string {
   const root = join(
-    "/tmp",
+    tmpdir(),
     `jin-checkpoint-session-${Date.now()}-${Math.random().toString(16).slice(2)}`,
   );
   mkdirSync(join(root, ".jin", "cache"), { recursive: true });
   mkdirSync(join(root, "src"), { recursive: true });
   writeFileSync(join(root, "src", "a.ts"), "export const a = 1;\n", "utf8");
   git(root, ["init", "-q"]);
+  git(root, ["config", "core.autocrlf", "false"]);
   git(root, ["config", "user.email", "test@example.com"]);
   git(root, ["config", "user.name", "tester"]);
   git(root, ["add", "src/a.ts"]);
@@ -186,7 +188,8 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const root of roots) {
-    if (existsSync(root)) rmSync(root, { recursive: true, force: true });
+    if (existsSync(root))
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
   vi.restoreAllMocks();
 });

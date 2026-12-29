@@ -99,7 +99,11 @@ function makeFixture(): { root: string; workspace: string; cleanup: () => void }
       2,
     ),
   );
-  return { root, workspace, cleanup: () => rmSync(base, { recursive: true, force: true }) };
+  return {
+    root,
+    workspace,
+    cleanup: () => rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }),
+  };
 }
 
 interface RunSummary {

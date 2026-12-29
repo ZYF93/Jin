@@ -1,4 +1,5 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import {
@@ -23,8 +24,8 @@ describe("bge", () => {
   });
 
   describe("bgeModelStatus (header-only classification)", () => {
-    const dir = join("/tmp", `jin-bge-status-${process.pid}`);
-    afterEach(() => rmSync(dir, { recursive: true, force: true }));
+    const dir = join(tmpdir(), `jin-bge-status-${process.pid}`);
+    afterEach(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     function asset(name: string, content: string | Buffer): string {
       mkdirSync(dir, { recursive: true });

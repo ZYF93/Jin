@@ -41,7 +41,7 @@ describe("D27 golden tasks", () => {
       expect(problems.join(" ")).toMatch(/passRate/);
       expect(problems.join(" ")).toMatch(/regressed/);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });

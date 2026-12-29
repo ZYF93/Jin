@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { Actor, Intent } from "../../shared/ledger/types";
@@ -142,7 +143,7 @@ const ekoEdits = {
 };
 
 beforeEach(() => {
-  tmpDir = join("/tmp", `jin-recovery-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  tmpDir = join(tmpdir(), `jin-recovery-${Date.now()}-${Math.random().toString(16).slice(2)}`);
   mkdirSync(join(tmpDir, ".jin", "cache"), { recursive: true });
   mkdirSync(join(tmpDir, "src"), { recursive: true });
   writeFileSync(join(tmpDir, "src", "a.ts"), "export const a = 1;\n", "utf8");
@@ -150,7 +151,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (existsSync(tmpDir)) rmSync(tmpDir, { recursive: true, force: true });
+  if (existsSync(tmpDir))
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   vi.restoreAllMocks();
 });
 

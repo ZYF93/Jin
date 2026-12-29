@@ -251,10 +251,10 @@ export function installSkill(
   }
   mkdirSync(targetRoot, { recursive: true });
   const staging = join(targetRoot, `.staging-${name}-${process.pid}`);
-  rmSync(staging, { recursive: true, force: true });
+  rmSync(staging, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   cpSync(sourceDir, staging, { recursive: true });
   const backup = `${target}.bak`;
-  rmSync(backup, { recursive: true, force: true });
+  rmSync(backup, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   if (existsSync(target)) renameSync(target, backup);
   try {
     renameSync(staging, target);
@@ -288,7 +288,7 @@ export function rollbackSkill(targetRoot: string, name: string): string | null {
   const backup = `${target}.bak`;
   if (!existsSync(backup)) return null;
   const swap = join(targetRoot, `.rollback-${name}-${process.pid}`);
-  rmSync(swap, { recursive: true, force: true });
+  rmSync(swap, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   if (existsSync(target)) renameSync(target, swap);
   renameSync(backup, target);
   if (existsSync(swap)) renameSync(swap, backup);

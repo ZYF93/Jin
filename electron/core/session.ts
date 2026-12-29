@@ -8012,7 +8012,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
     for (const name of ["arch-progress.json", "scan-manifest.json"]) {
       const path = join(dir, name);
       if (existsSync(path)) {
-        rmSync(path, { recursive: true, force: true });
+        rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
         removed.push(name);
       }
     }

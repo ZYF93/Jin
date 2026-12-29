@@ -219,7 +219,8 @@ describe("acceptance-only re-run", () => {
 describe("materializeStagedEdits", () => {
   const roots: string[] = [];
   afterEach(() => {
-    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+    for (const root of roots.splice(0))
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   it("writes new code (and deletions) into the isolated workspace for checks", () => {

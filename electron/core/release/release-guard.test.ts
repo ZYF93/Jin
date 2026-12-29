@@ -27,7 +27,7 @@ describe("D21 release guard", () => {
       writeFileSync(join(dir, "Jin-Linux-0.3.0.AppImage"), "tampered");
       expect(verifyChecksums(dir).some((f) => f.level === "error")).toBe(true);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
   it("strict fails on missing certificates, default only warns", () => {
@@ -55,7 +55,7 @@ describe("D21 release guard", () => {
       });
       expect(strict.ok).toBe(false);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
   it("missing updater yml is an error", () => {
@@ -67,7 +67,7 @@ describe("D21 release guard", () => {
       expect(report.ok).toBe(false);
       expect(report.findings.some((f) => f.message.includes("latest.yml"))).toBe(true);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });

@@ -15,7 +15,7 @@ const dirs: string[] = [];
 
 afterEach(() => {
   for (const dir of dirs.splice(0)) {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -49,7 +49,7 @@ describe("llm log", () => {
   it("keeps writing when the directory disappears mid-run", () => {
     const dir = tempLogDir();
     initLlmLog(dir);
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     expect(() => logLlm({ event: "http", url: "https://x.test/v1" })).not.toThrow();
   });
 

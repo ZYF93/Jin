@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 import type { ChatMessage } from "../../../shared/ipc";
@@ -11,15 +12,15 @@ import {
   storeChatImage,
 } from "./chat-input";
 
-const root = join("/tmp", `jin-chat-input-${process.pid}`);
+const root = join(tmpdir(), `jin-chat-input-${process.pid}`);
 const cacheDir = join(root, ".jin", "cache");
 const pngDataUrl = `data:image/png;base64,${Buffer.from("fake-png-bytes").toString("base64")}`;
 
 beforeEach(() => {
-  rmSync(root, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   mkdirSync(join(root, "src"), { recursive: true });
 });
-afterEach(() => rmSync(root, { recursive: true, force: true }));
+afterEach(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
 describe("chat image storage", () => {
   it("stores a data URL as a file and returns only a ref", () => {

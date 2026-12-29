@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { ProjectSession, type SessionDeps } from "./session";
@@ -13,14 +14,15 @@ const SESSION_TEST_TIMEOUT_MS = 15_000;
 let tmpDir: string;
 
 beforeEach(() => {
-  tmpDir = join("/tmp", `jin-deadends-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  tmpDir = join(tmpdir(), `jin-deadends-${Date.now()}-${Math.random().toString(16).slice(2)}`);
   mkdirSync(join(tmpDir, ".jin", "cache"), { recursive: true });
   mkdirSync(join(tmpDir, "src"), { recursive: true });
   writeFileSync(join(tmpDir, "src", "index.ts"), "export const x = 1;\n", "utf8");
 });
 
 afterEach(() => {
-  if (existsSync(tmpDir)) rmSync(tmpDir, { recursive: true, force: true });
+  if (existsSync(tmpDir))
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   vi.restoreAllMocks();
 });
 
@@ -126,7 +128,12 @@ describe("dead-end audit batch 2 (session level)", () => {
   it(
     ".jin shape anomaly fails session construction with path and remedy",
     () => {
-      rmSync(join(tmpDir, ".jin"), { recursive: true, force: true });
+      rmSync(join(tmpDir, ".jin"), {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 100,
+      });
       writeFileSync(join(tmpDir, ".jin"), "oops", "utf8");
       expect(() => makeSession()).toThrow(join(tmpDir, ".jin"));
       expect(readFileSync(join(tmpDir, ".jin"), "utf8")).toBe("oops");

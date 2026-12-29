@@ -30,7 +30,7 @@ describe("D22 generic feed validation", () => {
       expect(bad.ok).toBe(false);
       expect(bad.problems.join(" ")).toMatch(/sha512|size/);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
   it("missing yml / version are problems, parser keeps entries", () => {

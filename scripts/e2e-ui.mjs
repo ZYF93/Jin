@@ -194,6 +194,11 @@ const shotPath = join(workDir, "welcome.png");
 try {
   const electronArgs = [
     ...(process.platform === "linux" ? ["--no-sandbox", "--disable-gpu"] : []),
+    // Pin scale + text rasterization so HiDPI/fontconfig differences
+    // between a dev box and CI do not move every glyph.
+    "--force-device-scale-factor=1",
+    "--disable-lcd-text",
+    "--font-render-hinting=none",
     repoRoot,
   ];
   const command = needsXvfb ? "xvfb-run" : electron;
@@ -206,6 +211,9 @@ try {
         JIN_SMOKE_TEST: "1",
         JIN_SCREENSHOT_PATH: shotPath,
         XDG_CONFIG_HOME: join(workDir, "config"),
+        LANG: "C.UTF-8",
+        LC_ALL: "C.UTF-8",
+        TZ: "UTC",
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -248,13 +256,25 @@ try {
     );
     process.exit(1);
   }
-  const ratio = pngDiffRatio(decodePng(baseline), decodePng(shot));
-  console.log(`e2e-ui screenshot diff ratio=${ratio.toFixed(4)} threshold=${threshold}`);
+  const baselineImg = decodePng(baseline);
+  const shotImg = decodePng(shot);
+  if (baselineImg.width !== shotImg.width || baselineImg.height !== shotImg.height) {
+    console.error(
+      `e2e-ui FAIL: screenshot size ${shotImg.width}x${shotImg.height} != baseline ` +
+        `${baselineImg.width}x${baselineImg.height} (display/window size drift, not a UI diff); ` +
+        `re-record with --update-baseline only after eyeballing the UI`,
+    );
+    process.exit(1);
+  }
+  const ratio = pngDiffRatio(baselineImg, shotImg);
+  console.log(
+    `e2e-ui screenshot ${shotImg.width}x${shotImg.height} diff ratio=${ratio.toFixed(4)} threshold=${threshold}`,
+  );
   if (ratio > threshold) {
     console.error("e2e-ui FAIL: UI diverged from baseline");
     process.exit(1);
   }
   console.log("e2e-ui PASS");
 } finally {
-  rmSync(workDir, { recursive: true, force: true });
+  rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

@@ -857,13 +857,18 @@ export class LspMarketplace {
       const previous = old.find((record) => record.id.toLowerCase() === id.toLowerCase());
       if (previous) {
         try {
-          rmSync(previous.directory, { recursive: true, force: true });
+          rmSync(previous.directory, {
+            recursive: true,
+            force: true,
+            maxRetries: 5,
+            retryDelay: 100,
+          });
         } catch {
           // A stale directory is harmless; the new record points elsewhere.
         }
       }
       const directory = join(this.root, `${safeId(id)}-${safeId(version.version)}`);
-      rmSync(directory, { recursive: true, force: true });
+      rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       mkdirSync(dirname(directory), { recursive: true });
       renameSync(extensionRoot, directory);
       const entryAbsolute = join(directory, server.entry);
@@ -907,7 +912,7 @@ export class LspMarketplace {
       if (!marketplace) throw new Error("The installed extension metadata is incomplete.");
       return { record, extension: marketplace };
     } finally {
-      rmSync(tempRoot, { recursive: true, force: true });
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }
 
@@ -916,7 +921,7 @@ export class LspMarketplace {
     const records = this.records();
     const record = records.find((candidate) => candidate.id.toLowerCase() === id.toLowerCase());
     if (!record) return null;
-    rmSync(record.directory, { recursive: true, force: true });
+    rmSync(record.directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     this.writeRecords(
       records.filter((candidate) => candidate.id.toLowerCase() !== id.toLowerCase()),
     );

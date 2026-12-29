@@ -55,7 +55,7 @@ describe("D35 skill install/signature/sandbox", () => {
       writeFileSync(join(src, "run.mjs"), "console.log('tampered');");
       expect(() => installSkill(src, target)).toThrow(/refused/);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
   it("unsigned bundle installs under default approval, labelled unsigned", () => {
@@ -68,7 +68,7 @@ describe("D35 skill install/signature/sandbox", () => {
         verified: false,
       });
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
   it("runs skill script through sandbox wrap; escape refused", async () => {
@@ -84,7 +84,7 @@ describe("D35 skill install/signature/sandbox", () => {
         runSkillScript({ skillDir: src, script: "../outside.mjs", projectRoot: root }),
       ).rejects.toThrow(/escapes/);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });
@@ -109,7 +109,7 @@ describe("skill downgrade/takeover gates (audit H5)", () => {
       writeFileSync(join(src, "skill.json"), JSON.stringify(manifest));
       expect(() => installSkill(src, join(root, "c"))).toThrow(/signature\/publicKey/);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -129,7 +129,7 @@ describe("skill downgrade/takeover gates (audit H5)", () => {
       expect(rollbackSkill(target, "demo")).toBe("2.0.0");
       expect(rollbackSkill(target, "../etc")).toBeNull();
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -148,7 +148,7 @@ describe("skill downgrade/takeover gates (audit H5)", () => {
         runSkillScript({ skillDir: src, script: "link.mjs", projectRoot: root }),
       ).rejects.toThrow(/escapes|verification/);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });

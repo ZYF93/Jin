@@ -47,7 +47,7 @@ describe("D20 BGE download plan", () => {
       expect(result.sha256).toBe(createHash("sha256").update(payload).digest("hex"));
       expect(readFileSync(dest).byteLength).toBe(2_000_000);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
   it("states a pointer plainly", () => {
@@ -61,7 +61,7 @@ describe("D20 BGE download plan", () => {
       expect(describeBgeAsset(path)).toContain("UNPULLED GIT LFS POINTER");
       expect(describeBgeAsset(path)).toContain("NOT proven");
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });

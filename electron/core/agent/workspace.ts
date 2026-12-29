@@ -94,7 +94,9 @@ export async function createImplementationWorkspace(
     await linkPackageNodeModules(source, workspace, signal);
     return workspace;
   } catch (error) {
-    await rm(parent, { recursive: true, force: true }).catch(() => undefined);
+    await rm(parent, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(
+      () => undefined,
+    );
     throw error;
   }
 }
@@ -144,7 +146,7 @@ async function linkPackageNodeModules(
 
 /** Async for the same reason: deleting a whole tree must not block main. */
 export async function disposeImplementationWorkspace(workspace: string): Promise<void> {
-  await rm(join(workspace, ".."), { recursive: true, force: true });
+  await rm(join(workspace, ".."), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
 function wait(ms: number, signal?: AbortSignal): Promise<void> {

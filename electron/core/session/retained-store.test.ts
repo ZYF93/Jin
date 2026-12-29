@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 import type { RetainedImplementation } from "../agent/implementation-pipeline";
@@ -14,12 +15,13 @@ import {
 let cacheDir: string;
 
 beforeEach(() => {
-  cacheDir = join("/tmp", `jin-retained-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  cacheDir = join(tmpdir(), `jin-retained-${Date.now()}-${Math.random().toString(16).slice(2)}`);
   mkdirSync(cacheDir, { recursive: true });
 });
 
 afterEach(() => {
-  if (existsSync(cacheDir)) rmSync(cacheDir, { recursive: true, force: true });
+  if (existsSync(cacheDir))
+    rmSync(cacheDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 function entry(overrides: Partial<RetainedImplementation> = {}): RetainedImplementation {

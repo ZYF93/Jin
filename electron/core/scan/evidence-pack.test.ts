@@ -40,7 +40,7 @@ describe("D26 scan evidence packs", () => {
       expect(replay.violations).toEqual([]);
       expect(replay.modelCalls).toBeGreaterThan(0);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });

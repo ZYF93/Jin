@@ -32,7 +32,8 @@ const CONFIG: JinConfig = {
 };
 
 afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0))
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 function archNode(id: string, name: string, path: string, responsibility: string): ArchNode {

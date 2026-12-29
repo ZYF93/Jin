@@ -52,5 +52,5 @@ try {
   for (const check of failed) console.error(`bench budget FAIL: ${check.detail}`);
   if (failed.length > 0) process.exit(1);
 } finally {
-  if (!keep) rmSync(root, { recursive: true, force: true });
+  if (!keep) rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

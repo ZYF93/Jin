@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { Actor, Intent } from "../../shared/ledger/types";
@@ -31,7 +32,7 @@ function nextHlc(): string {
 
 function makeRoot(): string {
   const root = join(
-    "/tmp",
+    tmpdir(),
     `jin-retained-session-${Date.now()}-${Math.random().toString(16).slice(2)}`,
   );
   mkdirSync(join(root, ".jin", "cache"), { recursive: true });
@@ -164,7 +165,8 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const root of roots) {
-    if (existsSync(root)) rmSync(root, { recursive: true, force: true });
+    if (existsSync(root))
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
   vi.restoreAllMocks();
 });

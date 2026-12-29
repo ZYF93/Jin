@@ -41,7 +41,7 @@ describe("loadCustomCommands", () => {
       expect(commands[0]?.description).toBe("Explain a file");
       expect(expandArguments(commands[0]?.body ?? "", "src/app.ts")).toBe("Explain src/app.ts");
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -50,7 +50,7 @@ describe("loadCustomCommands", () => {
     try {
       expect(loadCustomCommands(root)).toEqual([]);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });
@@ -74,7 +74,7 @@ describe("runHooks", () => {
       const passed = await runHooks({ root, event: "preToolUse", tool: "read_file", args: {} });
       expect(passed.blocked).toBe(false);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });
@@ -110,7 +110,7 @@ describe("runHooks cancellation", () => {
       expect(result.blocked).toBe(true);
       expect(result.message).toMatch(/cancel/i);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -134,7 +134,7 @@ describe("runHooks cancellation", () => {
       expect(result.ran).toEqual([]);
       expect(result.blocked).toBe(true);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });

@@ -662,7 +662,7 @@ describe("WAL IO", () => {
       expect(rewritten.errors).toEqual([]);
       expect(rewritten.records).toHaveLength(3);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -688,7 +688,7 @@ describe("WAL IO", () => {
       expect(() => appendRecords(badPath, [intentRec, invalid])).toThrow(/invalid WAL record/);
       expect(existsSync(badPath)).toBe(false);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -732,7 +732,7 @@ describe("WAL IO", () => {
       expect(loaded.errors).toEqual([]);
       expect(loaded.records).toHaveLength(3);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -753,7 +753,7 @@ describe("WAL IO", () => {
       expect(loaded.errors).toEqual([]);
       expect(loaded.records).toHaveLength(2);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });

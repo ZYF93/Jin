@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
+import { tmpdir } from "node:os";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Intent } from "../../../shared/ledger/types";
@@ -16,13 +17,13 @@ import {
 let root: string;
 
 beforeEach(() => {
-  root = join("/tmp", `jin-proposal-store-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  root = join(tmpdir(), `jin-proposal-store-${Date.now()}-${Math.random().toString(16).slice(2)}`);
   mkdirSync(join(root, "src"), { recursive: true });
   writeFileSync(join(root, "src", "a.ts"), "export const a = 1;\n", "utf8");
 });
 
 afterEach(() => {
-  rmSync(root, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 describe("code baseline drift detection", () => {

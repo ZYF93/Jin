@@ -67,7 +67,7 @@ describe("evaluateBundleBudget", () => {
 
 describe("scanBuildOutput", () => {
   const dir = mkdtempSync(join(tmpdir(), "jin-bundle-"));
-  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+  afterAll(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
   it("walks recursively, skips source maps, sorts paths, computes gzip", () => {
     mkdirSync(join(dir, "assets"), { recursive: true });

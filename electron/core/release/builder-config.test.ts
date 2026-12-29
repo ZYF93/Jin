@@ -150,7 +150,7 @@ describe("check-native-arch guard (M25)", () => {
       expect(matching.status).toBe(0);
       expect(matching.output).toContain("jin-sandbox-helper.exe PE machine is arm64");
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -173,7 +173,7 @@ describe("check-native-arch guard (M25)", () => {
       expect(result.status).toBe(1);
       expect(result.output).toContain("header arch is x64, expected arm64");
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -216,7 +216,7 @@ describe("check-native-arch guard (M25)", () => {
       expect(missing.status).toBe(1);
       expect(missing.output).toContain("FAIL linux/x64");
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });

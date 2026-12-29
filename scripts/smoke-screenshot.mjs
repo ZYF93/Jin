@@ -85,7 +85,7 @@ async function launchAndCheckScreenshot(appPath) {
     console.error(`app did not report JIN_SMOKE_OK; output tail:\n${output.buffer.slice(-2000)}`);
     return 1;
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 

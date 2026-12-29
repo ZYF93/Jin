@@ -8,6 +8,7 @@ function gitRepo(): string {
   const root = mkdtempSync(join(tmpdir(), "jin-bid-"));
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" });
   git("init", "-q");
+  git("config", "core.autocrlf", "false");
   git("config", "user.email", "t@t");
   git("config", "user.name", "t");
   writeFileSync(join(root, "a.txt"), "base\n");
@@ -54,7 +55,7 @@ describe("D36 multi-proposal bidding", () => {
       expect(worktrees).toContain("fix-thing-a");
       expect(worktrees).not.toContain("fix-thing-b");
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });
@@ -76,7 +77,7 @@ describe("M15 bidding guards", () => {
         }),
       ).rejects.toThrow(/duplicate bid candidate id/);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -106,7 +107,7 @@ describe("M15 bidding guards", () => {
       expect(again.failed).toEqual([]);
       expect(again.winner.candidate.id).toBe("a");
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });

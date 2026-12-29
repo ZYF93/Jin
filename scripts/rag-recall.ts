@@ -41,5 +41,5 @@ try {
   console.log(formatRecallReport(report));
   if (report.meanRecallAtK < 0.9 || report.meanReciprocalRank < 0.8) process.exit(1);
 } finally {
-  rmSync(root, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

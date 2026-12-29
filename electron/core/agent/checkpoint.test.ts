@@ -26,6 +26,7 @@ function makeRepo(): string {
   writeFileSync(join(root, ".gitignore"), "*.log\n", "utf8");
   writeFileSync(join(root, "src", "a.ts"), "export const a = 1;\n", "utf8");
   git(root, ["init", "-q"]);
+  git(root, ["config", "core.autocrlf", "false"]);
   git(root, ["config", "user.email", "test@example.com"]);
   git(root, ["config", "user.name", "tester"]);
   git(root, ["add", "src/a.ts", ".gitignore"]);
@@ -34,7 +35,8 @@ function makeRepo(): string {
 }
 
 afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0))
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 // Git-heavy tests: tier the timeout like session.checkpoints.test.ts.

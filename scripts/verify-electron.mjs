@@ -151,7 +151,7 @@ async function main() {
     );
     return 1;
   } finally {
-    rmSync(workDir, { recursive: true, force: true });
+    rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { tmpdir } from "node:os";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ProjectSession } from "./session";
@@ -13,7 +14,7 @@ let tmpDir: string;
 let designer: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
-  tmpDir = join("/tmp", `jin-wal-repair-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  tmpDir = join(tmpdir(), `jin-wal-repair-${Date.now()}-${Math.random().toString(16).slice(2)}`);
   mkdirSync(join(tmpDir, ".jin"), { recursive: true });
   mkdirSync(join(tmpDir, "src"), { recursive: true });
   writeFileSync(join(tmpDir, "src", "index.ts"), "export const x = 1;\n", "utf8");
@@ -23,7 +24,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (existsSync(tmpDir)) rmSync(tmpDir, { recursive: true, force: true });
+  if (existsSync(tmpDir))
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   vi.restoreAllMocks();
 });
 
