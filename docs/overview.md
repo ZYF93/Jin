@@ -62,6 +62,18 @@ The short version: Codex/OpenCode/Claude Code answer _"can it do the work?"_; Ji
 - **Very messy legacy monoliths.** The architecture ledger is only as good as the scan; if L0/L1 boundaries come out wrong, review the scan first.
 - **You must be willing to run a local LSP** for the languages you care about. Without an LSP server, symbol-level context and diagnostics are reduced (scanning still works).
 
+## Platform / architecture notes
+
+Builds target x64 and arm64 on Windows, macOS, and Linux, and
+`pnpm check:native-arch` verifies the native binaries in each target
+(onnxruntime binding + Windows sandbox helper) really match its arch.
+One known exception: onnxruntime-node no longer ships a macOS x64
+(Intel) prebuild, so the Intel Mac artifact runs retrieval on
+feature-hash vectors instead of BGE embeddings. That degradation is
+explicit — the guard prints it, and Settings shows the degraded
+vectorizer — not a silent fallback. Apple Silicon and both Windows /
+Linux arches use BGE as normal.
+
 ## Design values, briefly
 
 - **Determinism where it counts.** The ledger, scope whitelist, and conformance check make "did it do what was approved?" answerable, not vibes.

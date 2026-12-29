@@ -43,6 +43,8 @@ describe("UsageLedger", () => {
       pricedCalls: 1,
       cachedPromptTokens: 0,
       cacheWriteTokens: 0,
+      cacheHitRate: 0,
+      cacheSavingsUsd: 0,
     });
 
     const reloaded = new UsageLedger(root);
@@ -133,5 +135,59 @@ describe("prompt-cache accounting", () => {
         { inputPerMillion: 10, outputPerMillion: 0, cacheReadPerMillion: 1 },
       ),
     ).toBeCloseTo(0.0001, 8);
+  });
+});
+
+describe("cache hit rate + recorded savings (A batch)", () => {
+  it("totals report hit rate and savings summed at record-time rates", () => {
+    const root = tempRoot();
+    const ledger = new UsageLedger(root);
+    ledger.record(
+      "implement",
+      "model-a",
+      { promptTokens: 1_000_000, completionTokens: 0, cachedPromptTokens: 800_000 },
+      { inputPerMillion: 5, outputPerMillion: 25, cacheReadPerMillion: 0.5 },
+    );
+    ledger.record(
+      "plan",
+      "model-a",
+      { promptTokens: 1_000_000, completionTokens: 0, cachedPromptTokens: 200_000 },
+      { inputPerMillion: 5, outputPerMillion: 25 },
+    );
+    const totals = ledger.totals();
+    expect(totals.cacheHitRate).toBeCloseTo(0.5, 8);
+    // Only the priced call contributes savings; the unconfigured one
+    // must not invent a discount retroactively.
+    expect(totals.cacheSavingsUsd).toBeCloseTo(3.6, 8);
+    expect(new UsageLedger(root).totals().cacheSavingsUsd).toBeCloseTo(3.6, 8);
+  });
+
+  it("hit rate is null with no prompt tokens", () => {
+    expect(new UsageLedger(tempRoot()).totals().cacheHitRate).toBeNull();
+  });
+});
+
+describe("M19 atomic ledger + corrupt backup", () => {
+  it("corrupt ledger is backed up, not silently zeroed", () => {
+    const root = tempRoot();
+    mkdirSync(cachePath(root), { recursive: true });
+    writeFileSync(join(cachePath(root), "usage.json"), "{broken", "utf8");
+    const ledger = new UsageLedger(root);
+    expect(ledger.totals().calls).toBe(0);
+    expect(ledger.corruptBackup).toBeTruthy();
+    expect(existsSync(ledger.corruptBackup!)).toBe(true);
+  });
+
+  it("persist leaves no temp file behind and reloads cleanly", () => {
+    const root = tempRoot();
+    const ledger = new UsageLedger(root);
+    ledger.record(
+      "plan",
+      "m",
+      { promptTokens: 10, completionTokens: 5 },
+      { inputPerMillion: 1, outputPerMillion: 1 },
+    );
+    expect(existsSync(join(cachePath(root), "usage.json.tmp"))).toBe(false);
+    expect(new UsageLedger(root).totals().calls).toBe(1);
   });
 });

@@ -21,6 +21,7 @@ import {
   TOOL_HIERARCHY_RULES,
   architectureSummary,
   ekoLlmConfig,
+  ekoUsageOf,
   MAX_STAGED_BYTES,
   normalizeProjectPath,
   runEkoCoder,
@@ -81,6 +82,28 @@ describe("StagedWorkspace", () => {
       { path: "src/new.ts", content: "export const added = true;\n" },
       { path: "src/old.ts", delete: true },
     ]);
+  });
+
+  it("seed does not fire onChange; write/delete fire full snapshots (H11)", () => {
+    const root = fixture();
+    const snapshots: Array<Array<{ path: string; content?: string; delete?: boolean }>> = [];
+    const workspace = new StagedWorkspace(root, MAX_STAGED_BYTES, undefined, (edits) => {
+      snapshots.push(edits.map((edit) => ({ ...edit })));
+    });
+    workspace.seed([{ path: "src/counter.ts", content: "export const count = 1;\n" }]);
+    // H11: seeding retained edits must not re-persist (and downgrade) them.
+    expect(snapshots).toHaveLength(0);
+    workspace.stageWrite("src/new.ts", "export const added = true;\n");
+    workspace.stageDelete("src/counter.ts");
+    expect(snapshots).toHaveLength(2);
+    expect(snapshots[0]).toHaveLength(2);
+    expect(snapshots[1]).toContainEqual({ path: "src/counter.ts", delete: true });
+    // A throwing persistence callback must never fail staging.
+    const fragile = new StagedWorkspace(root, MAX_STAGED_BYTES, undefined, () => {
+      throw new Error("disk full");
+    });
+    expect(() => fragile.stageWrite("src/ok.ts", "export const ok = 1;\n")).not.toThrow();
+    expect(fragile.size).toBe(1);
   });
 
   it("rejects ledger, toolchain, escape and absolute paths", () => {
@@ -1070,10 +1093,11 @@ describe("implementation tool priority", () => {
       { load: async () => fakeModule as unknown as EkoModule },
     );
     const names = captured.map((tool) => tool.name);
-    expect(names.slice(0, 4)).toEqual([
+    expect(names.slice(0, 5)).toEqual([
       "architecture",
       "lsp_symbols",
       "lsp_diagnostics",
+      "lsp_rename",
       "search_code",
     ]);
     expect(names.indexOf("grep")).toBeGreaterThan(names.indexOf("read_file"));
@@ -1270,5 +1294,46 @@ describe("runEkoCoder read-only mode", () => {
     expect(() =>
       workspace.stagePatch("--- a/src/counter.ts\n+++ b/src/counter.ts\n@@ -1 +1 @@\n-a\n+b\n"),
     ).toThrow();
+  });
+});
+
+describe("eko cache usage + snapshot errors (M9/M18)", () => {
+  it("extracts cache read/write tokens from gateway usage shapes", () => {
+    expect(
+      ekoUsageOf({
+        promptTokens: 1000,
+        completionTokens: 50,
+        prompt_tokens_details: { cached_tokens: 800 },
+        cache_creation_input_tokens: 100,
+      }),
+    ).toEqual({
+      promptTokens: 1000,
+      completionTokens: 50,
+      cachedPromptTokens: 800,
+      cacheWriteTokens: 100,
+    });
+    expect(ekoUsageOf({ promptTokens: 10, completionTokens: 2 })).toEqual({
+      promptTokens: 10,
+      completionTokens: 2,
+    });
+    expect(ekoUsageOf(null)).toBeNull();
+  });
+
+  it("snapshot persistence failure is reported, staging still succeeds", () => {
+    const root = fixture();
+    const errors: string[] = [];
+    const workspace = new StagedWorkspace(
+      root,
+      MAX_STAGED_BYTES,
+      undefined,
+      () => {
+        throw new Error("disk full");
+      },
+      (message) => errors.push(message),
+    );
+    workspace.stageWrite("src/ok.ts", "export const ok = 1;\n");
+    expect(workspace.size).toBe(1);
+    expect(errors).toEqual(["disk full"]);
+    expect(workspace.snapshotError).toBe("disk full");
   });
 });

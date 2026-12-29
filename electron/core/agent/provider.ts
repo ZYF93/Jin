@@ -46,8 +46,20 @@ export interface CompletionOptions {
   onActivity?: () => void;
   /** Call-site label used by the LLM diagnostics log, e.g. `plan` or `implement`. */
   phase?: string;
-  /** Best-effort token telemetry from the provider response. */
-  onUsage?: (usage: ProviderTokenUsage) => void;
+  /**
+   * Token telemetry from the provider response. Fired for EVERY billed
+   * attempt — including empty-stream/empty-body retries and calls that
+   * ultimately fail or are aborted after usage arrived (M10) — with the
+   * model that actually served the attempt (fallback-aware).
+   */
+  onUsage?: (usage: ProviderTokenUsage, model?: string) => void;
+  /**
+   * Escalating fallback models (M17, from phase routing): on a
+   * provider-side failure (429/404/5xx/empty/network) before any delta
+   * reached the caller, retry the same request on the next model.
+   * Never on abort, truncation, or a 400 config rejection.
+   */
+  fallbackModels?: readonly string[];
   /** Fired when completeJson spends an extra model call repairing JSON. */
   onJsonRepair?: () => void;
   /** Reasoning ("thinking") deltas for providers that stream them separately. */
@@ -861,6 +873,9 @@ const ANTHROPIC_THINKING_BUDGET: Record<string, number> = {
   high: 16_384,
 };
 
+/** ~1024 tokens at ~4 chars/token: Anthropic's minimum cacheable prefix. */
+const ANTHROPIC_CACHE_MIN_CHARS = 4_096;
+
 const ANTHROPIC_JSON_INSTRUCTION =
   "Respond with exactly one valid JSON object and no text before or after it.";
 
@@ -973,7 +988,24 @@ function protocolBody(
     if (json) {
       systemText = `${systemText ? `${systemText}\n\n` : ""}${ANTHROPIC_JSON_INSTRUCTION}`;
     }
-    if (systemText) body.system = systemText;
+    if (systemText) {
+      // Prompt caching: the system prompt is the stable prefix every call
+      // in a phase re-sends, so mark it cacheable (ephemeral). Short
+      // prompts stay plain strings — below Anthropic's minimum cacheable
+      // length a breakpoint only risks gateway incompatibility. A 400
+      // from a gateway that rejects cache_control retries with the plain
+      // string (see protocolOptionalFields "system.cache_control").
+      body.system =
+        systemText.length >= ANTHROPIC_CACHE_MIN_CHARS
+          ? [
+              {
+                type: "text",
+                text: systemText,
+                cache_control: { type: "ephemeral" },
+              },
+            ]
+          : systemText;
+    }
     body.stream = streaming;
     // Extended thinking requires temperature to be unset (defaults to 1).
     if (!budget) body.temperature = temperature;
@@ -1040,6 +1072,22 @@ function protocolBody(
 
 /** Optional fields that some endpoints reject with HTTP 400 and can be dropped. */
 function deleteBodyField(body: Record<string, unknown>, field: string): void {
+  if (field === "system.cache_control") {
+    // Degrade cached system blocks back to the plain string form; the
+    // prompt itself must never be dropped with the cache breakpoint.
+    if (Array.isArray(body.system)) {
+      body.system = body.system
+        .map((block) =>
+          typeof block === "object" && block !== null && "text" in block
+            ? typeof (block as { text: unknown }).text === "string"
+              ? (block as { text: string }).text
+              : ""
+            : "",
+        )
+        .join("\n\n");
+    }
+    return;
+  }
   const dot = field.indexOf(".");
   if (dot < 0) {
     delete body[field];
@@ -1073,7 +1121,10 @@ function protocolOptionalFields(
     ];
   }
   if (protocol === "anthropic") {
-    return body.thinking ? ["thinking"] : [];
+    return [
+      ...(Array.isArray(body.system) ? ["system.cache_control"] : []),
+      ...(body.thinking ? ["thinking"] : []),
+    ];
   }
   return [
     ...(json && body.response_format ? ["response_format"] : []),
@@ -1731,7 +1782,83 @@ function previewMessages(messages: LlmMessage[]): string {
     .slice(0, 4_000);
 }
 
+/**
+ * Gateway optional-field downgrades remembered per endpoint+model (M9):
+ * a gateway that 400s on cache_control/thinking used to re-earn that
+ * 400 + retry on every single call. Once a field is dropped for an
+ * endpoint, later calls omit it up front.
+ */
+const gatewayDroppedFields = new Map<string, Set<string>>();
+
+function gatewayKey(config: ProviderConfig): string {
+  return `${config.kind}|${config.baseUrl}|${config.model}`;
+}
+
+/** Test hook: forget remembered gateway downgrades. */
+export function resetGatewayDowngrades(): void {
+  gatewayDroppedFields.clear();
+}
+
 async function request(
+  config: ProviderConfig,
+  messages: LlmMessage[],
+  options: CompletionOptions,
+  json: boolean,
+): Promise<string> {
+  const models = [
+    config.model,
+    ...(options.fallbackModels ?? []).filter(
+      (model, index, all) => model && model !== config.model && all.indexOf(model) === index,
+    ),
+  ];
+  let deltaSeen = false;
+  const watched: CompletionOptions = {
+    ...options,
+    onDelta: options.onDelta
+      ? (delta) => {
+          deltaSeen = true;
+          options.onDelta?.(delta);
+        }
+      : undefined,
+  };
+  let lastError: unknown = null;
+  for (let index = 0; index < models.length; index += 1) {
+    try {
+      return await requestOnce(
+        models[index] === config.model ? config : { ...config, model: models[index]! },
+        messages,
+        watched,
+        json,
+      );
+    } catch (error) {
+      lastError = error;
+      const status = error instanceof ProviderError ? error.status : undefined;
+      const retryable =
+        !options.signal?.aborted &&
+        !deltaSeen &&
+        index + 1 < models.length &&
+        !isOutputTruncatedError(error) &&
+        (status === undefined ||
+          status === 404 ||
+          status === 429 ||
+          status >= 500 ||
+          (error instanceof ProviderError && error.code === "empty-stream"));
+      if (!retryable) throw error;
+      logLlm({
+        event: "http",
+        phase: options.phase ?? "llm",
+        provider: config.kind,
+        model: models[index],
+        error: `falling back to ${models[index + 1]} after: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      });
+    }
+  }
+  throw lastError instanceof Error ? lastError : new ProviderError(String(lastError));
+}
+
+async function requestOnce(
   config: ProviderConfig,
   messages: LlmMessage[],
   options: CompletionOptions,
@@ -1761,10 +1888,14 @@ async function request(
     model: config.model,
     url: sanitizeUrl(url),
   };
-  // Capture telemetry for the log without disturbing the caller's callbacks:
-  // usage is forwarded to the caller exactly once, after a successful call,
-  // so retried attempts never double-count tokens.
+  // Capture telemetry without disturbing the caller's callbacks. Usage
+  // is cumulative WITHIN one attempt (streaming merges), so each attempt
+  // forwards exactly its final cumulative figure — but every attempt
+  // forwards, success or failure (M10): an empty-stream retry, a Stop
+  // mid-stream, or a budget abort already billed those tokens, and the
+  // ledger/budget must see them or retries burn invisibly.
   let lastUsage: ProviderTokenUsage | null = null;
+  let loggedUsage: ProviderTokenUsage | null = null;
   const loggedOptions: CompletionOptions = {
     ...options,
     onUsage: (usage) => {
@@ -1790,16 +1921,22 @@ async function request(
     options.onRetryWait?.(wait);
   };
   const forwardUsage = (): void => {
-    if (!lastUsage || !options.onUsage) return;
+    if (!lastUsage) return;
+    const usage = lastUsage;
+    loggedUsage = usage;
+    lastUsage = null;
+    if (!options.onUsage) return;
     try {
-      options.onUsage(lastUsage);
+      options.onUsage(usage, config.model);
     } catch {
       // Telemetry must never break the model call.
     }
   };
+  /** Close out one billed attempt (before a retry replaces its usage). */
+  const settleAttemptUsage = forwardUsage;
   // Read through a closure: TypeScript does not track assignments made inside
   // callbacks, so a direct read would be wrongly narrowed to `null`.
-  const usageOf = (): ProviderTokenUsage | null => lastUsage;
+  const usageOf = (): ProviderTokenUsage | null => lastUsage ?? loggedUsage;
   logLlm({
     event: "request",
     ...callBase,
@@ -1822,18 +1959,38 @@ async function request(
       body: JSON.stringify(body),
       signal,
     });
+    // Omit fields this endpoint already rejected once (M9 memory).
+    const remembered = gatewayDroppedFields.get(gatewayKey(config));
+    if (remembered) {
+      for (const field of remembered) {
+        deleteBodyField(body, field);
+        droppedFields = [...droppedFields, field];
+      }
+    }
     let response = await resilientFetch(url, fetchBody(), signal, undefined, onRetryWait);
     idle.touch();
     // Some endpoints reject optional fields (response_format, reasoning,
-    // temperature, thinking). Retry once per field; the caller still validates
-    // JSON, so dropping them is safe.
-    const optionalFields = protocolOptionalFields(protocol, body, json, streaming);
+    // temperature, thinking, cache_control) with 400 — some gateways use
+    // 422. Retry once per field and remember the downgrade for this
+    // endpoint+model; the caller still validates JSON, so dropping is safe.
+    const optionalFields = protocolOptionalFields(protocol, body, json, streaming).filter(
+      (field) => !remembered?.has(field),
+    );
     for (const field of optionalFields) {
-      if (response.ok || response.status !== 400) break;
+      if (response.ok || (response.status !== 400 && response.status !== 422)) break;
+      const status = response.status;
       await response.text().catch(() => "");
       deleteBodyField(body, field);
       droppedFields = [...droppedFields, field];
-      logLlm({ event: "http", ...callBase, status: 400, error: `retrying without ${field}` });
+      const set = gatewayDroppedFields.get(gatewayKey(config)) ?? new Set<string>();
+      set.add(field);
+      gatewayDroppedFields.set(gatewayKey(config), set);
+      logLlm({
+        event: "http",
+        ...callBase,
+        status,
+        error: `retrying without ${field} (remembered for this endpoint)`,
+      });
       response = await resilientFetch(url, fetchBody(), signal, undefined, onRetryWait);
     }
     if (!response.ok) {
@@ -1849,6 +2006,7 @@ async function request(
         () => resilientFetch(url, fetchBody(), signal, undefined, onRetryWait),
         diagnostics,
         protocol,
+        settleAttemptUsage,
       );
       forwardUsage();
       logLlm({
@@ -1880,7 +2038,10 @@ async function request(
         );
       }
       const parsed = parseResponseValue(protocol, value, rawBody);
-      if (parsed.usage) lastUsage = parsed.usage;
+      if (parsed.usage) {
+        settleAttemptUsage();
+        lastUsage = parsed.usage;
+      }
       if (parsed.finishReason) options.onFinishReason?.(parsed.finishReason);
       const text = parsed.text;
       if (text) {
@@ -1911,6 +2072,8 @@ async function request(
     }
     throw new ProviderError("Provider response contained no text");
   } catch (error) {
+    // Billed tokens from a failed/aborted attempt still count (M10).
+    forwardUsage();
     if (!(error instanceof ProviderError) || error.code !== "empty-stream") {
       // The empty-stream error is already logged inside readStream.
       logLlm({
@@ -1953,6 +2116,7 @@ async function streamWithEmptyRetry(
   refetch: () => Promise<Response>,
   sink?: StreamDiagnostics,
   protocol: Protocol = "chat",
+  onAttemptSettled?: () => void,
 ): Promise<string> {
   let forwarded = false;
   const watched: CompletionOptions = options.onDelta
@@ -1988,6 +2152,8 @@ async function streamWithEmptyRetry(
         throw error;
       }
       // First empty stream with nothing shown yet: transparently refetch.
+      // The empty attempt may still have billed usage — settle it first.
+      onAttemptSettled?.();
       if (sink) Object.assign(sink, attemptDiagnostics);
       logLlm({
         event: "http",

@@ -12,7 +12,7 @@ import {
   type FSWatcher,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, extname, join, resolve, sep } from "node:path";
 import type { ArchDiff, RiskHint } from "../../shared/arch/diff";
 import { hasFailedDrift, latestImplementation } from "../../shared/arch/conformance";
 import { translate, type MessageKey, type TranslationParams } from "../../shared/i18n";
@@ -54,6 +54,7 @@ import type {
   VersionReplay,
   WalInfo,
   AppSettings,
+  ArchitectureDriftBanner,
   ArchitectureNodeDetail,
   ConstraintPreview,
   ConstraintRuleDraft,
@@ -99,6 +100,8 @@ import { draftConstraintRule, heuristicConstraintDraft } from "./constraints/pro
 import { draftInvariantTest, type InvariantTarget } from "./constraints/invariant";
 import {
   applyIntent,
+  hashEdgeForWrite,
+  hashNodeForWrite,
   applyTouch,
   cloneSnapshot,
   diffHashForChanges,
@@ -111,7 +114,8 @@ import { previewOps } from "./arch/preview";
 import { openJinIndex, type JinIndex } from "./db/jin-index";
 import { buildFileTree, readProjectFile, resolveProjectFile } from "./files/tree";
 import { ulid } from "./ids/ulid";
-import { detectLanguageServers } from "./lsp/registry";
+import { detectLanguageServers, languageServerSpecFor } from "./lsp/registry";
+import { LspClient } from "./lsp/client";
 import { collectDiagnosticsForFiles, collectLspFacts } from "./lsp/facts";
 import { diagnosticGate } from "./lsp/semantic";
 import { LspMarketplace } from "./lsp/marketplace";
@@ -133,11 +137,8 @@ import { ensureConfigWithWarnings, walPath, cachePath, type JinConfig } from "./
 import { isEmptyProjectRoot } from "./project/init";
 import { backupCorruptFile } from "./corrupt-backup";
 import { loadHooksState } from "./agent/hooks";
-import {
-  readArchProgressWithStatus,
-  writeArchProgress,
-  type ArchProgressState,
-} from "./scan/arch-progress";
+import type { ArchProgressState } from "./scan/arch-progress";
+import { SessionCacheService } from "./session/cache-service";
 import { loadWal, appendRecord, appendRecords } from "./wal/io";
 import { foldWal } from "./wal/fold";
 import { replayVersion as replayWalVersion } from "./wal/replay";
@@ -201,12 +202,25 @@ import {
 } from "./agent/operation";
 import { SkillManager } from "./skills/manager";
 import { McpManager } from "./mcp/manager";
+import { mcpOAuthSecretName, oauthOrigin } from "./mcp/oauth";
 import { diffScanToOps, scanNodeIntents } from "./scan/import";
 import type { ScanResult } from "./scan/scanner";
 import { listSourceFilesInWorker, scanProjectInWorker } from "./worker/scan-worker";
 import { readScanManifest, writeScanManifest } from "./scan/manifest";
 import { assessArchitectureDrift, type ArchitectureDrift } from "./scan/drift";
-import { TokenBudget } from "./agent/token-budget";
+import { TokenBudget, TokenBudgetExceededError } from "./agent/token-budget";
+import {
+  modelRoutingConfigured,
+  normalizeModelTiers,
+  resolvePhaseModel,
+  type PhaseModelResolution,
+} from "./agent/phase-routing";
+import type { RoutedTaskKind } from "./agent/model-router";
+import {
+  BurnTracker,
+  estimateImplementationCost,
+  type ImplementationCostEstimate,
+} from "./agent/cost-estimate";
 import {
   changedLineNumbers,
   coverageGateCheck,
@@ -214,9 +228,15 @@ import {
   loadCoverageArtifact,
 } from "./verify/coverage-gate";
 import { estimateArchitectureDesign, runArchitectureDesignAgent } from "./scan/arch-agent";
-import { gitState, runProjectChecks, verifyArchitecture } from "./verify/verify";
+import {
+  gitState,
+  loadJinVerifyConfig,
+  runProjectChecks,
+  verifyArchitecture,
+} from "./verify/verify";
 import { runSmokeCheck } from "./verify/smoke";
 import { runFrontendVerify } from "./verify/frontend-verify";
+import { withOneShotPixelUpdate } from "./verify/pixel-baseline";
 import { createProviderVisionJudge } from "./verify/vision-judge";
 import { presetFor } from "../../shared/model-presets";
 import { installMergeDriver, mergeInstructions } from "./git/merge-driver";
@@ -289,6 +309,34 @@ import {
   type CheckpointDropReason,
 } from "./session/checkpoint-store";
 import { diffProposalRevision, type ProposalRevisionDiff } from "../../shared/plan-revision-diff";
+import {
+  describeArchEdits,
+  parseArchEditSet,
+  validateArchEdits,
+  type ArchEditSet,
+} from "../../shared/arch-edit";
+import {
+  archHealthTrend,
+  computeArchHealth,
+  type ArchHealth,
+  type ArchHealthTrendPoint,
+} from "../../shared/arch-health";
+import { collectGitChurn } from "./metrics/arch-health";
+import { binaryDocumentKind, extractBinaryDocument } from "./documents/extract";
+import {
+  buildDocumentHealth,
+  parseGlossary,
+  type DocumentFacts,
+  type DocumentHealthReport,
+} from "./documents/checks";
+import { safeRepoPath, type IntentDraft } from "./git/import";
+import { stableIds } from "./ids/stable";
+import {
+  preferencePromptBlock,
+  type CrossProjectHit,
+  type LearnedPreference,
+  type UserProfileStore,
+} from "./user-profile/profile";
 
 import {
   committedCancellationKey,
@@ -327,6 +375,8 @@ export interface SessionDeps {
   emit: (event: JinEvent) => void;
   /** Global AGENTS.md rules content, read fresh per turn. */
   globalRules?: () => string;
+  /** Cross-project user profile (item 37): user constraints/preferences/index. */
+  userProfile?: UserProfileStore;
   /** Shared app-level VS Code Marketplace store, when available. */
   marketplace?: LspMarketplace;
   /**
@@ -400,9 +450,11 @@ export class ProjectSession {
    */
   private walRepair: { details: string[]; unknownType: boolean } | null = null;
   private walRepairAnnounced = false;
-  private archProgressNotices = new Set<string>();
+  private cacheServiceInstance: SessionCacheService | null = null;
   /** Persist-failure warnings already announced (per cache file). */
   private persistFailureNotices = new Set<string>();
+  /** Dedup for corrupt-store warnings (constraints/usage). */
+  private readonly storeWarningNotices = new Set<string>();
   /** Config values replaced with defaults at open (announced in chat). */
   private configWarnings: string[] = [];
   /**
@@ -422,6 +474,12 @@ export class ProjectSession {
   private lspStore: LspStore;
   private lastLspFacts: LspFacts | null = null;
   private scanResult: ScanResult | null = null;
+  /** Manifest from before the latest refresh (document outline diff base). */
+  private previousManifest: ScanResult["manifest"] | null = null;
+  private archHealthCache: {
+    key: string;
+    value: { health: ArchHealth; trend: ArchHealthTrendPoint[]; warning: string | null };
+  } | null = null;
   /** Latest architecture-vs-code drift verdict from the structural scan. */
   private lastArchitectureDrift: ArchitectureDrift | null = null;
   private rag: RagClient;
@@ -576,6 +634,7 @@ export class ProjectSession {
         "code.search",
         "lsp.symbols",
         "lsp.diagnostics",
+        "lsp.rename",
         "shell.run",
         "test.run",
         "git.status",
@@ -608,6 +667,13 @@ export class ProjectSession {
         "system",
         "text",
         this.t("config.fallbackWarning", { details: this.configWarnings.join("; ") }),
+      );
+    }
+    if (this.usage.corruptBackup) {
+      this.addMessage(
+        "system",
+        "text",
+        `Usage ledger was corrupt and has been reset; the original was backed up to ${this.usage.corruptBackup}. Historical token/cost totals start from zero.`,
       );
     }
     const hooksState = loadHooksState(this.root);
@@ -710,7 +776,6 @@ export class ProjectSession {
     state.warnings = [];
     state.walRepair = null;
     state.walRepairAnnounced = false;
-    state.archProgressNotices = new Set();
     state.persistFailureNotices = new Set();
     state.configWarnings = [];
     state.chatPersistBlocked = false;
@@ -983,13 +1048,45 @@ export class ProjectSession {
     };
   }
 
+  /**
+   * Rates for a model, one口径 for ledger, burn and estimates (M9):
+   * main model = user-configured rates INCLUDING cache prices (burn
+   * used to omit them, so it disagreed with the ledger and stopped
+   * early); routed tier = preset prices; unknown = null (unpriced,
+   * never invented, never silently zero).
+   */
+  private ratesForModel(model: string): {
+    inputPerMillion: number;
+    outputPerMillion: number;
+    cacheReadPerMillion?: number;
+    cacheWritePerMillion?: number;
+  } | null {
+    const provider = this.deps.settings.get().provider;
+    if (model === provider.model) {
+      const input = provider.inputPricePerMillion ?? 0;
+      const output = provider.outputPricePerMillion ?? 0;
+      return input > 0 && output > 0
+        ? {
+            inputPerMillion: input,
+            outputPerMillion: output,
+            cacheReadPerMillion: provider.cacheReadPricePerMillion,
+            cacheWritePerMillion: provider.cacheWritePricePerMillion,
+          }
+        : null;
+    }
+    const preset = presetFor(model);
+    return preset?.inputPricePerMillion && preset?.outputPricePerMillion
+      ? {
+          inputPerMillion: preset.inputPricePerMillion,
+          outputPerMillion: preset.outputPricePerMillion,
+        }
+      : null;
+  }
+
   /** Record provider tokens against the prices configured at call time. */
   private recordUsage(source: UsageSource, model: string, usage: ProviderTokenUsage): void {
-    const provider = this.deps.settings.get().provider;
-    this.usage.record(source, model, usage, {
-      inputPerMillion: provider.inputPricePerMillion ?? 0,
-      outputPerMillion: provider.outputPricePerMillion ?? 0,
-    });
+    const rates = this.ratesForModel(model);
+    this.usage.record(source, model, usage, rates ?? { inputPerMillion: 0, outputPerMillion: 0 });
     this.lastContext = {
       promptTokens: usage.promptTokens,
       completionTokens: usage.completionTokens,
@@ -1002,6 +1099,106 @@ export class ProjectSession {
   /** Cumulative provider tokens; delivery events record deltas of this. */
   private usageTokensTotal(): number {
     return this.usage.totals().totalTokens;
+  }
+
+  /**
+   * Phase model routing (batch B item 3): resolve the provider for one
+   * phase from the tier mapping. Unconfigured tiers resolve to the main
+   * model, so behaviour is identical until the user names tier models.
+   * Over-budget estimates are surfaced by callers, never downgraded.
+   */
+  private routedProvider(
+    provider: ProviderConfig,
+    kind: RoutedTaskKind,
+    estimate?: {
+      promptTokens?: number;
+      completionTokens?: number;
+      remainingTokens?: number;
+      remainingBudgetUsd?: number;
+    },
+  ): PhaseModelResolution {
+    const settings = this.deps.settings.get();
+    return resolvePhaseModel(provider, normalizeModelTiers(settings.agent.modelTiers), {
+      kind,
+      ...(estimate?.promptTokens !== undefined
+        ? { estimatedPromptTokens: estimate.promptTokens }
+        : {}),
+      ...(estimate?.completionTokens !== undefined
+        ? { estimatedCompletionTokens: estimate.completionTokens }
+        : {}),
+      ...(estimate?.remainingTokens !== undefined
+        ? { remainingTokens: estimate.remainingTokens }
+        : {}),
+      ...(estimate?.remainingBudgetUsd !== undefined
+        ? { remainingBudgetUsd: estimate.remainingBudgetUsd }
+        : {}),
+    });
+  }
+
+  /** Renderer drift banner from the latest verdict (item 5). */
+  private driftBanner(): ArchitectureDriftBanner | null {
+    // H13 banner exit: while a sync proposal is in review, the review
+    // IS the exit — re-offering incremental rescan (which a pending
+    // proposal blocks) was a dead loop.
+    if (this.proposal) return null;
+    const drift = this.lastArchitectureDrift;
+    if (!drift || drift.severity === "fresh" || !drift.warning) return null;
+    return {
+      severity: drift.severity,
+      recommendation: drift.recommendation === "full" ? "full" : "incremental",
+      warning: drift.warning,
+      orphanedNodes: drift.orphanedNodes.length,
+      missingSymbols: drift.missingSymbols.length,
+      uncoveredFiles: drift.uncoveredFiles.length,
+      changedFiles:
+        drift.manifest.addedFiles.length +
+        drift.manifest.removedFiles.length +
+        drift.manifest.changedFiles.length,
+      scopeFiles: drift.incrementalScope.files.slice(0, 200),
+      scopeNodeIds: drift.incrementalScope.nodeIds.slice(0, 200),
+      scopeModuleIds: drift.incrementalScope.moduleIds.slice(0, 100),
+    };
+  }
+
+  /**
+   * Pre-implementation cost estimate (item 33) for a proposal: scope
+   * size + task/criteria counts, blended with recorded history when
+   * enough tasks back it, judged against the configured budgets.
+   */
+  private proposalCostEstimate(
+    proposal: InternalProposal,
+    authorizedPaths: readonly string[],
+  ): ImplementationCostEstimate {
+    const settings = this.deps.settings.get();
+    const provider = this.deps.settings.providerConfig();
+    const delivery = this.taskMetrics.summary();
+    const workers =
+      settings.agent.maxWorkers === 1 ? 1 : Math.min(3, Math.max(1, proposal.intent.tasks.length));
+    // M16: price each phase at its routed tier model's rates, with the
+    // ledger's observed cache hit rate — not everything at strong rates.
+    const implementModel = this.routedProvider(provider as ProviderConfig, "implement").provider
+      .model;
+    const repairModel = this.routedProvider(provider as ProviderConfig, "repair").provider.model;
+    const acceptanceModel = this.routedProvider(provider as ProviderConfig, "acceptance").provider
+      .model;
+    return estimateImplementationCost({
+      scopeFiles: authorizedPaths.length,
+      tasks: proposal.intent.tasks.length,
+      acceptanceCriteria: acceptanceCriteria(proposal.intent).length,
+      workers,
+      repairRounds: settings.agent.repairRounds ?? 2,
+      rates: this.ratesForModel(implementModel),
+      tierRates: {
+        implement: this.ratesForModel(implementModel),
+        repair: this.ratesForModel(repairModel),
+        acceptance: this.ratesForModel(acceptanceModel),
+      },
+      expectedCacheHitRatio: this.usage.totals().cacheHitRate ?? 0,
+      historyAverageTokens: delivery.averageTokensPerTask,
+      historySamples: delivery.completed,
+      tokenBudget: settings.agent.implementationTokenBudget ?? 2_000_000,
+      budgetUsd: settings.agent.implementationBudgetUsd ?? 0,
+    });
   }
 
   /** Best-effort delivery-event recording; metrics never break the flow. */
@@ -1050,46 +1247,40 @@ export class ProjectSession {
     );
   }
 
-  /** Marker that this project was unlocked as an empty project. */
-  private emptyProjectMarkerPath(): string {
-    return join(cachePath(this.root), "empty-project.json");
+  /** D41: cache persistence lives in SessionCacheService; session delegates. */
+  private cacheService(): SessionCacheService {
+    if (!this.cacheServiceInstance) {
+      this.cacheServiceInstance = new SessionCacheService(this.root, (notice) => {
+        if (notice.kind === "empty-project-persist-failed") {
+          this.addMessage(
+            "system",
+            "text",
+            this.t("session.emptyProjectPersistFailed", { message: notice.message }),
+          );
+        } else if (notice.kind === "arch-progress-discarded") {
+          this.addMessage(
+            "system",
+            "error",
+            this.t("scan.archProgressDiscarded", { reason: notice.reason, detail: notice.detail }),
+          );
+        } else {
+          this.addMessage(
+            "system",
+            "error",
+            this.t("scan.archProgressWriteFailed", { message: notice.message }),
+          );
+        }
+      });
+    }
+    return this.cacheServiceInstance;
   }
 
   private hasEmptyProjectMarker(): boolean {
-    try {
-      return existsSync(this.emptyProjectMarkerPath());
-    } catch {
-      return false;
-    }
+    return this.cacheService().hasEmptyProjectMarker();
   }
 
-  /**
-   * Persist the empty-project unlock so a restart (possibly after the
-   * user added files, before any WAL version exists) does not re-lock
-   * chat behind a first scan. Failure is announced, never silent: the
-   * in-memory unlock still applies for this session.
-   */
   private persistEmptyProjectMarker(): void {
-    if (this.hasEmptyProjectMarker()) return;
-    try {
-      mkdirSync(cachePath(this.root), { recursive: true });
-      const target = this.emptyProjectMarkerPath();
-      const temp = `${target}.${process.pid}.tmp`;
-      writeFileSync(
-        temp,
-        `${JSON.stringify({ version: 1, unlockedAt: nowIso() }, null, 2)}\n`,
-        "utf8",
-      );
-      renameSync(temp, target);
-    } catch (error) {
-      this.addMessage(
-        "system",
-        "text",
-        this.t("session.emptyProjectPersistFailed", {
-          message: error instanceof Error ? error.message : String(error),
-        }),
-      );
-    }
+    this.cacheService().persistEmptyProjectMarker();
   }
 
   private announceWalRepair(): void {
@@ -1104,41 +1295,15 @@ export class ProjectSession {
     }
   }
 
-  /** Checkpoint read that surfaces a discarded resume state instead of silence. */
   private readCheckpoint(): ArchProgressState {
-    const read = readArchProgressWithStatus(cachePath(this.root), this.root);
-    if (read.discarded) {
-      const key = `${read.discarded.reason}:${read.discarded.detail}`;
-      if (!this.archProgressNotices.has(key)) {
-        this.archProgressNotices.add(key);
-        this.addMessage(
-          "system",
-          "error",
-          this.t("scan.archProgressDiscarded", {
-            reason: read.discarded.reason,
-            detail: read.discarded.detail,
-          }),
-        );
-      }
-    }
-    return read.state;
+    return this.cacheService().readCheckpoint();
   }
 
-  /** Checkpoint write that degrades to a warning instead of killing the design. */
   private writeCheckpoint(
-    nodes: Parameters<typeof writeArchProgress>[2],
-    extra: Parameters<typeof writeArchProgress>[3],
+    nodes: Parameters<SessionCacheService["writeCheckpoint"]>[0],
+    extra: Parameters<SessionCacheService["writeCheckpoint"]>[1],
   ): void {
-    try {
-      writeArchProgress(cachePath(this.root), this.root, nodes, extra);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const key = `write:${message}`;
-      if (!this.archProgressNotices.has(key)) {
-        this.archProgressNotices.add(key);
-        this.addMessage("system", "error", this.t("scan.archProgressWriteFailed", { message }));
-      }
-    }
+    this.cacheService().writeCheckpoint(nodes, extra);
   }
 
   /**
@@ -2228,6 +2393,18 @@ export class ProjectSession {
 
   private proposalView(): ProposalView | null {
     if (!this.proposal) return null;
+    const authorizedPaths = [
+      ...implementationScopePaths(
+        this.proposal.intent,
+        this.proposal.ops,
+        this.proposal.touches,
+        this.proposal.targetSnapshot,
+        this.proposal.baseSnapshot,
+      ),
+    ].sort();
+    const architectureOnly = Boolean(
+      this.proposal.architectureOnly || this.proposal.intent.mode === "architecture",
+    );
     return {
       id: this.proposal.id,
       intent: this.proposal.intent,
@@ -2244,24 +2421,19 @@ export class ProjectSession {
       reusePlan: this.proposal.reusePlan,
       createdAt: this.proposal.createdAt,
       status: this.proposalStatus(),
-      architectureOnly: Boolean(
-        this.proposal.architectureOnly || this.proposal.intent.mode === "architecture",
-      ),
+      architectureOnly,
       ...(this.proposal.revisionDiff ? { revisionDiff: this.proposal.revisionDiff } : {}),
       ...(this.proposal.staleReason ? { staleReason: this.proposal.staleReason } : {}),
       ...(this.proposal.driftedPaths?.length ? { driftedPaths: this.proposal.driftedPaths } : {}),
       // Exact authorization, from the same scope function implementation
       // enforces (task files + ops + touches + node intents + test
       // companions) — the review whitelist must match what approval grants.
-      authorizedPaths: [
-        ...implementationScopePaths(
-          this.proposal.intent,
-          this.proposal.ops,
-          this.proposal.touches,
-          this.proposal.targetSnapshot,
-          this.proposal.baseSnapshot,
-        ),
-      ].sort(),
+      authorizedPaths,
+      // Pre-implementation estimate at review time (item 33); graph-only
+      // proposals implement nothing, so they carry no estimate.
+      costEstimate: architectureOnly
+        ? null
+        : this.proposalCostEstimate(this.proposal, authorizedPaths),
       // One ordinal source for every surface: the proposal's base snapshot.
       ordinal:
         Math.max(
@@ -2370,6 +2542,7 @@ export class ProjectSession {
     });
     this.emitState();
     const previousManifest = readScanManifest(cachePath(this.root));
+    this.previousManifest = previousManifest;
     const scanOutcome = await scanProjectInWorker(this.root, this.config, {
       signal,
       lspFacts: lspByPath,
@@ -2383,6 +2556,7 @@ export class ProjectSession {
       scan.warnings.push(this.t("scan.workerFallback", { message: fallbackReason }));
     }
     this.scanResult = scan;
+    this.recordCrossProjectIndex();
     // Architecture drift: compare the approved graph against the fresh
     // structural scan. Major/stale drift surfaces as a scan warning with an
     // incremental rescan scope; minor drift is recorded silently so the
@@ -2439,6 +2613,9 @@ export class ProjectSession {
       semanticRetryPending: this.scanStatus.semanticRetryPending,
       firstScanComplete: this.scanStatus.firstScanComplete,
       architectureIncomplete: this.scanStatus.architectureIncomplete,
+      // Drift banner (item 5): minor drift is visible too now, with the
+      // incremental scope; fresh clears it.
+      drift: this.driftBanner(),
     };
     this.emitState();
     return scan;
@@ -2700,7 +2877,14 @@ export class ProjectSession {
         // earliest decisions into the new summary instead of replacing them.
         // The operation signal makes the (up to 90s) summary cancellable.
         summary = clipSummary(
-          await summarizeConversation(provider, older, { signal, previousSummary }),
+          await summarizeConversation(
+            this.routedProvider(provider, "summary", {
+              promptTokens: before,
+              completionTokens: 2000,
+            }).provider,
+            older,
+            { signal, previousSummary },
+          ),
         );
       } catch (error) {
         // A user Stop during compaction deletes nothing and writes nothing:
@@ -2922,12 +3106,13 @@ export class ProjectSession {
       let streamed = "";
       let reasoning = "";
       this.startStream(this.t("chat.streamReadonly"));
+      const readonlyProvider = this.routedProvider(provider as ProviderConfig, "readonly");
       try {
         const result = await runEkoCoder({
           root: this.root,
           readOnly: true,
           allowedPaths: [],
-          provider: provider as ProviderConfig,
+          provider: readonlyProvider.provider,
           system,
           task,
           temperature: settings.agent.temperature,
@@ -2960,7 +3145,7 @@ export class ProjectSession {
             this.setAgentWait("retry-wait", this.retryWaitMessage(wait.waitMs));
             this.emitState();
           },
-          onUsage: (usage) => this.recordUsage("readonly", provider.model, usage),
+          onUsage: (usage) => this.recordUsage("readonly", readonlyProvider.provider.model, usage),
           onThinking: (thinking) => {
             if (signal.aborted) return;
             reasoning = thinking;
@@ -3215,7 +3400,8 @@ export class ProjectSession {
         let raw = "";
         let reasoning = "";
         try {
-          plan = await planWithProvider(provider as ProviderConfig, request, {
+          const planProvider = this.routedProvider(provider as ProviderConfig, "plan");
+          plan = await planWithProvider(planProvider.provider, request, {
             snapshot: this.snapshot,
             skills: this.skills.promptFor(request),
             rules: this.agentRules(),
@@ -3245,7 +3431,7 @@ export class ProjectSession {
               this.setAgentWait("retry-wait", this.retryWaitMessage(wait.waitMs));
               this.emitState();
             },
-            onUsage: (usage) => this.recordUsage("plan", provider.model, usage),
+            onUsage: (usage) => this.recordUsage("plan", planProvider.provider.model, usage),
             onReasoning: (delta) => {
               if (signal.aborted) return;
               reasoning += delta;
@@ -3599,6 +3785,8 @@ export class ProjectSession {
     // Count the request itself: the user asked for a revision, whether or
     // not the planner then succeeds in producing one.
     this.recordTaskMetric({ kind: "request-changes", versionId: proposal.id });
+    // Preference learning (item 37): pending only, user confirms in UI.
+    this.learnPreferenceFromCorrection(requested);
     const drifted =
       proposal.staleReason === "code"
         ? this.proposalCodeDrift(true)
@@ -3673,7 +3861,9 @@ export class ProjectSession {
     this.emitState();
   }
 
-  async scan(options: { amendmentOf?: string; within?: OperationHandle } = {}): Promise<AppState> {
+  async scan(
+    options: { amendmentOf?: string; within?: OperationHandle; incremental?: boolean } = {},
+  ): Promise<AppState> {
     this.assertWalWritable();
     // A stale proposal blocks rescanning too: scan must not silently
     // overwrite it. Re-plan or reject it first.
@@ -3741,6 +3931,12 @@ export class ProjectSession {
           provider as ProviderConfig,
           settings,
           operation.signal,
+          // Incremental rescan (item 5): drift scope from the structural
+          // refresh that just ran. No drift / empty scope = ordinary
+          // resume scan; the L0 hard gate applies either way.
+          options.incremental && this.lastArchitectureDrift
+            ? this.lastArchitectureDrift.incrementalScope.files
+            : undefined,
         );
         scan = design.scan;
         semanticWarnings = design.warnings;
@@ -3927,6 +4123,10 @@ export class ProjectSession {
       }
       const importResult = diffScanToOps(this.snapshot, scan);
       if (importResult.ops.length === 0) {
+        // In sync: the drift banner exits instead of re-offering a
+        // rescan that would find nothing (H13).
+        this.lastArchitectureDrift = null;
+        this.scanStatus = { ...this.scanStatus, drift: null };
         const summary = `${this.scanStatusSummary(scan)}${
           semanticSummary ? ` ${semanticSummary}` : ""
         }`;
@@ -4101,6 +4301,7 @@ export class ProjectSession {
     provider: ProviderConfig,
     settings: AppSettings,
     signal: AbortSignal,
+    incrementalScopeFiles?: readonly string[],
   ): Promise<{
     scan: ScanResult;
     summary: string;
@@ -4195,9 +4396,39 @@ export class ProjectSession {
         }),
       );
     }
+    const l0Provider = this.routedProvider(provider, "scan-l0", {
+      promptTokens: estimate.l0EstimatedTokens,
+      completionTokens: Math.min(settings.agent.maxTokens, 16000),
+      remainingTokens: settings.agent.scanTokenBudget ?? 200_000,
+    });
+    const l1Provider = this.routedProvider(provider, "scan-l1", {
+      remainingTokens: settings.agent.scanTokenBudget ?? 200_000,
+    });
+    const facetProvider = this.routedProvider(provider, "scan-facet", {
+      remainingTokens: settings.agent.scanTokenBudget ?? 200_000,
+    });
+    if (l0Provider.overTokenBudget || l0Provider.decision.overBudget) {
+      this.addMessage(
+        "assistant",
+        "scan",
+        `Model routing: ${l0Provider.summary}. The scan token budget still hard-stops the pass; ` +
+          "the L0 floor was not lowered to fit.",
+      );
+    }
     const result = await runner({
       root: this.root,
-      provider,
+      provider: l0Provider.provider,
+      providers: {
+        l0: l0Provider.provider,
+        l1: l1Provider.provider,
+        facet: facetProvider.provider,
+      },
+      fallbackModels: {
+        l0: l0Provider.fallbackProviders.map((entry) => entry.model),
+        l1: l1Provider.fallbackProviders.map((entry) => entry.model),
+        facet: facetProvider.fallbackProviders.map((entry) => entry.model),
+      },
+      ...(incrementalScopeFiles?.length ? { incrementalScopeFiles } : {}),
       scan: base,
       lspFacts: this.lastLspFacts ?? undefined,
       rules: this.agentRules(),
@@ -4207,7 +4438,7 @@ export class ProjectSession {
       l0InputStrategy: settings.agent.l0InputStrategy ?? "full",
       l0MaxAttempts: settings.agent.l0MaxAttempts ?? 3,
       signal,
-      onUsage: (usage) => this.recordUsage("semantic", provider.model, usage),
+      onUsage: (usage, model) => this.recordUsage("semantic", model ?? provider.model, usage),
       onRetryWait: (wait) => {
         if (signal.aborted) return;
         this.setScanWait("retry-wait", this.retryWaitMessage(wait.waitMs));
@@ -4995,6 +5226,51 @@ export class ProjectSession {
    * the global user-level file (via deps), read fresh every turn. Empty when
    * neither file exists so callers can skip the prompt section entirely.
    */
+  /**
+   * Enabled standing constraints: project rules plus user-level rules
+   * (item 37, enforced in every project). Project wins on id collision.
+   */
+  private enabledConstraintRules(): ConstraintRule[] {
+    const loaded = loadConstraints(this.root);
+    if (loaded.error && !this.storeWarningNotices.has(loaded.error)) {
+      // M13: corrupt constraints must be announced, not silently
+      // treated as "no rules" in prompts/planning.
+      this.storeWarningNotices.add(loaded.error);
+      this.addMessage("system", "error", loaded.error);
+    }
+    const project = loaded.file.rules.filter((rule) => rule.enabled);
+    const ids = new Set(project.map((rule) => rule.id));
+    const user = (this.deps.userProfile?.enabledUserConstraints() ?? []).filter(
+      (rule) => !ids.has(rule.id),
+    );
+    return [...project, ...user];
+  }
+
+  /** Publish architecture metadata to the cross-project index (no code by default). */
+  private recordCrossProjectIndex(): void {
+    const profile = this.deps.userProfile;
+    if (!profile) return;
+    try {
+      profile.recordProject({
+        root: this.root,
+        name: this.config.project.name,
+        constraintNames: loadConstraints(this.root).file.rules.map((rule) => rule.name),
+        nodes: Object.values(this.snapshot.nodes)
+          .filter((node) => node.level !== "facet")
+          .map((node) => ({
+            name: node.name,
+            level: node.level,
+            kind: node.kind,
+            responsibility: node.responsibility,
+            ...(node.file ? { file: node.file } : {}),
+            ...(node.symbol ? { symbol: node.symbol } : {}),
+          })),
+      });
+    } catch {
+      // Cross-project index is best-effort metadata; never break a scan.
+    }
+  }
+
   private agentRules(): string {
     const sections: string[] = [];
     try {
@@ -5013,7 +5289,7 @@ export class ProjectSession {
     // implementation; planning (and implementing) against them up front
     // beats discovering them in the repair loop.
     try {
-      const enabled = loadConstraints(this.root).file.rules.filter((rule) => rule.enabled);
+      const enabled = this.enabledConstraintRules();
       if (enabled.length > 0) {
         sections.push(
           `STANDING CONSTRAINTS (deterministic checks, enforced by code):\n${enabled
@@ -5021,6 +5297,8 @@ export class ProjectSession {
             .join("\n")}`,
         );
       }
+      const preferences = preferencePromptBlock(this.deps.userProfile?.preferences() ?? []);
+      if (preferences) sections.push(preferences);
     } catch {
       // A broken constraints file is surfaced in state; prompt building
       // must not fail because of it.
@@ -5186,11 +5464,68 @@ export class ProjectSession {
     // spend unbounded tokens under the step cap. A budget stop is NOT a
     // user cancellation: it is recorded as a failure and the staged edits
     // are retained for retry (the budget message promises exactly that).
-    const implementBudget = new TokenBudget();
+    const implementSettings = this.deps.settings.get();
+    const tokenBudgetLimit = implementSettings.agent.implementationTokenBudget ?? 2_000_000;
+    const budgetUsdLimit = implementSettings.agent.implementationBudgetUsd ?? 0;
+    const implementBudget = new TokenBudget(tokenBudgetLimit);
+    const burn = new BurnTracker(tokenBudgetLimit, budgetUsdLimit);
+    // Phase routing (item 3): implement strong, repair/acceptance cheap.
+    const implementProvider = this.routedProvider(provider as ProviderConfig, "implement", {
+      remainingTokens: tokenBudgetLimit,
+      ...(budgetUsdLimit > 0 ? { remainingBudgetUsd: budgetUsdLimit } : {}),
+    });
+    // Repair/acceptance routing also sees the remaining budget (H14:
+    // they used to route blind and start over-budget).
+    const repairProvider = this.routedProvider(provider as ProviderConfig, "repair", {
+      remainingTokens: tokenBudgetLimit,
+      ...(budgetUsdLimit > 0 ? { remainingBudgetUsd: budgetUsdLimit } : {}),
+    });
+    const acceptanceProvider = this.routedProvider(provider as ProviderConfig, "acceptance", {
+      remainingTokens: tokenBudgetLimit,
+      ...(budgetUsdLimit > 0 ? { remainingBudgetUsd: budgetUsdLimit } : {}),
+    });
     let budgetExceeded: { usedTokens: number; limitTokens: number } | null = null;
-    const onImplementUsage = (source: UsageSource, usage: ProviderTokenUsage): void => {
-      this.recordUsage(source, provider.model, usage);
+    let usdBudgetExceeded: { usedUsd: number; limitUsd: number } | null = null;
+    let unpricedBurnWarned = false;
+    const onImplementUsage = (
+      source: UsageSource,
+      usage: ProviderTokenUsage,
+      model: string = implementProvider.provider.model,
+    ): void => {
+      this.recordUsage(source, model, usage);
       const snapshot = implementBudget.record(usage);
+      const burnSnapshot = burn.record(usage, this.ratesForModel(model));
+      if (
+        budgetUsdLimit > 0 &&
+        burnSnapshot.pricePartial &&
+        !unpricedBurnWarned &&
+        !signal.aborted
+      ) {
+        // H15: part of the burn has unknown prices, so the USD budget
+        // is a floor, not a hard stop — say so while it matters.
+        unpricedBurnWarned = true;
+        this.addMessage(
+          "assistant",
+          "text",
+          `USD budget note: ${burnSnapshot.unpricedCalls} call(s) so far ran on a model ` +
+            "with unknown prices and are not counted toward the USD budget; the USD " +
+            "hard stop can only enforce the priced part. The token budget still applies.",
+          { proposalId: proposal.id },
+        );
+        this.emitState();
+      }
+      // Live burn warning at 80% (item 33): while reacting is still
+      // possible, not only at the hard stop.
+      if (burnSnapshot.justCrossed.includes("warn") && !signal.aborted) {
+        this.addMessage(
+          "assistant",
+          "text",
+          `Budget warning: ${burnSnapshot.summary}. The run continues; ` +
+            "Stop retains the staged edits so far.",
+          { proposalId: proposal.id },
+        );
+        this.emitState();
+      }
       if (snapshot.justExceeded && !signal.aborted) {
         budgetExceeded = {
           usedTokens: snapshot.usedTokens,
@@ -5206,7 +5541,199 @@ export class ProjectSession {
           { proposalId: proposal.id },
         );
         operation.controller.abort();
+        return;
       }
+      if (
+        budgetUsdLimit > 0 &&
+        burnSnapshot.usedCostUsd !== null &&
+        burnSnapshot.usedCostUsd >= budgetUsdLimit &&
+        !usdBudgetExceeded &&
+        !signal.aborted
+      ) {
+        usdBudgetExceeded = { usedUsd: burnSnapshot.usedCostUsd, limitUsd: budgetUsdLimit };
+        this.addMessage(
+          "assistant",
+          "error",
+          `Implementation USD budget exceeded: $${burnSnapshot.usedCostUsd.toFixed(2)} burned, ` +
+            `limit $${budgetUsdLimit.toFixed(2)}. The run was stopped before spending more; ` +
+            "staged edits are retained for retry. The model floor was not lowered to fit.",
+          { proposalId: proposal.id },
+        );
+        operation.controller.abort();
+      }
+    };
+    // Pre-implementation estimate (item 33), announced before any model
+    // spend when it is large or already over budget; the full estimate
+    // is also on the review card (proposalView.costEstimate).
+    if (!reacceptOnly) {
+      const authorized = [
+        ...implementationScopePaths(
+          proposal.intent,
+          proposal.ops,
+          proposal.touches,
+          proposal.targetSnapshot,
+          proposal.baseSnapshot,
+        ),
+      ];
+      const estimate = this.proposalCostEstimate(proposal, authorized);
+      // H14/H15 pre-flight: when even the optimistic end of the range
+      // exceeds a configured budget, refuse before any model spend
+      // instead of starting a run that must hard-stop mid-flight.
+      // (Point estimate over budget still runs: the range is wide and
+      // the in-run hard stops + retention bound the loss.)
+      const usdLowEstimate =
+        estimate.estimatedCostUsd !== null && estimate.estimatedTokens > 0
+          ? (estimate.estimatedCostUsd * estimate.lowTokens) / estimate.estimatedTokens
+          : null;
+      if (
+        estimate.lowTokens > tokenBudgetLimit ||
+        (budgetUsdLimit > 0 && usdLowEstimate !== null && usdLowEstimate > budgetUsdLimit)
+      ) {
+        operation.release();
+        this.agentStatus = {
+          phase: "error",
+          message: `Cost estimate ${estimate.summary} exceeds the configured budget even at its optimistic end; implementation not started. Raise the budget in Settings or split the proposal.`,
+          versionId: proposal.id,
+        };
+        this.addMessage("assistant", "error", this.agentStatus.message, {
+          proposalId: proposal.id,
+        });
+        this.emitState();
+        return;
+      }
+      if (budgetUsdLimit > 0 && !estimate.priceKnown) {
+        this.addMessage(
+          "assistant",
+          "text",
+          "USD budget note: some phase models have unknown prices, so the USD budget " +
+            "cannot hard-stop the unpriced part of this run; the token budget still applies. " +
+            `Basis: ${estimate.basis.join("; ")}.`,
+          { proposalId: proposal.id },
+        );
+      }
+      if (
+        estimate.estimatedTokens > 250_000 ||
+        estimate.overTokenBudget ||
+        estimate.overUsdBudget
+      ) {
+        this.addMessage(
+          "assistant",
+          "text",
+          `Cost estimate before implementation: ${estimate.summary}. ` +
+            `Basis: ${estimate.basis.join("; ")}. ` +
+            `Routing: ${implementProvider.summary}; repair ${repairProvider.provider.model}, ` +
+            `acceptance ${acceptanceProvider.provider.model}.`,
+          { proposalId: proposal.id },
+        );
+      } else if (
+        modelRoutingConfigured(
+          provider as ProviderConfig,
+          normalizeModelTiers(implementSettings.agent.modelTiers),
+        )
+      ) {
+        logLlm({
+          event: "checkpoint",
+          phase: "implement",
+          model: implementProvider.provider.model,
+          responsePreview: `${implementProvider.summary}; repair=${repairProvider.provider.model}; acceptance=${acceptanceProvider.provider.model}; estimate=${estimate.summary}`,
+        });
+      }
+    }
+    // Incremental staged snapshot (item 12, H11/M18): edits from EVERY
+    // worker (and repair) merge into one retained record as they land,
+    // so Stop/crash/budget abort retains partial work. The old code
+    // only snapshotted a single worker and repair merged over an empty
+    // base, so a crash mid-repair lost the main implementation.
+    type IncrementalEdit = { path: string; content?: string; delete?: boolean };
+    const incrementalByPath = new Map<string, IncrementalEdit>();
+    // Seed the merge base with the previous attempt's retained edits,
+    // including scope-out edits no worker owns this round.
+    for (const edit of retained?.edits ?? []) {
+      incrementalByPath.set(
+        edit.path,
+        edit.content === null
+          ? { path: edit.path, delete: true }
+          : { path: edit.path, content: edit.content },
+      );
+    }
+    let incrementalStaged: IncrementalEdit[] = [...incrementalByPath.values()];
+    // Baselines captured at run start (M18): reading originalContent at
+    // snapshot time absorbed hand edits made during the run into the
+    // baseline, defeating drift detection and silently overwriting them.
+    const incrementalBaselines = new Map<string, { exists: boolean; content: string }>();
+    for (const edit of retained?.edits ?? []) {
+      incrementalBaselines.set(edit.path, {
+        exists: edit.originalExists,
+        content: edit.originalContent,
+      });
+    }
+    for (const path of implementationScopePaths(
+      proposal.intent,
+      proposal.ops,
+      proposal.touches,
+      proposal.targetSnapshot,
+      proposal.baseSnapshot,
+    )) {
+      if (incrementalBaselines.has(path)) continue;
+      const absolute = join(this.root, path);
+      const exists = existsSync(absolute);
+      incrementalBaselines.set(path, {
+        exists,
+        content: exists ? readFileSync(absolute, "utf8") : "",
+      });
+    }
+    const baselineFor = (path: string): { exists: boolean; content: string } => {
+      let baseline = incrementalBaselines.get(path);
+      if (!baseline) {
+        const absolute = join(this.root, path);
+        const exists = existsSync(absolute);
+        baseline = { exists, content: exists ? readFileSync(absolute, "utf8") : "" };
+        incrementalBaselines.set(path, baseline);
+      }
+      return baseline;
+    };
+    const persistIncrementalStaged = (edits: IncrementalEdit[]): void => {
+      // Merge, never replace: a parallel worker's snapshot only knows
+      // its own scope, repair only its fix — absence is not deletion.
+      for (const edit of edits) incrementalByPath.set(edit.path, edit);
+      incrementalStaged = [...incrementalByPath.values()];
+      if (incrementalStaged.length === 0) return;
+      const retainedEdits = incrementalStaged.map((edit) => {
+        const baseline = baselineFor(edit.path);
+        return {
+          path: edit.path,
+          content: edit.delete ? null : (edit.content ?? ""),
+          originalExists: baseline.exists,
+          originalContent: baseline.content,
+        };
+      });
+      const prior = this.retainedImplementations.get(proposal.id);
+      this.retainedImplementations.set(proposal.id, {
+        versionId: proposal.id,
+        // Preserve the previous failure's stage/evidence until this run
+        // produces its own verdict (H11 seed-degradation).
+        stage: prior && prior.stage !== "worker" ? prior.stage : "worker",
+        reason:
+          retained && prior?.reason
+            ? prior.reason
+            : "Incremental staged snapshot (run in progress or interrupted).",
+        projectChecks: latestProjectChecks.length
+          ? latestProjectChecks
+          : (prior?.projectChecks ?? []),
+        edits: retainedEdits,
+        summary: attemptSummary || prior?.summary || "",
+        notes: attemptNotes.length ? attemptNotes : (prior?.notes ?? []),
+        warnings: attemptWarnings,
+        reacceptOnly: false,
+        retainedAt: nowIso(),
+      });
+      // M18: a failed write must be announced (deduped), not ignored
+      // while the UI promises Stop retains staging.
+      this.announcePersistFailure("retained", this.persistRetained().ok);
+    };
+    const onStagedSnapshotError = (message: string): void => {
+      this.announcePersistFailure("retained", false);
+      logLlm({ event: "error", phase: "implement", error: `staged snapshot failed: ${message}` });
     };
     let latestAcceptanceCheck: ImplementationCheck | null = null;
     let latestConstraintRules: ConstraintRule[] = [];
@@ -5230,7 +5757,7 @@ export class ProjectSession {
       let rules = latestConstraintRules;
       if (rules.length === 0) {
         try {
-          rules = loadConstraints(this.root).file.rules.filter((rule) => rule.enabled);
+          rules = this.enabledConstraintRules();
         } catch {
           rules = [];
         }
@@ -5279,6 +5806,10 @@ export class ProjectSession {
         checksFailed: checks.filter((check) => check.status === "fail").length,
         acceptance: metricAcceptance,
         tokens: Math.max(0, this.usageTokensTotal() - metricTokensAtStart),
+        model: implementProvider.provider.model,
+        ...(burn.snapshot().usedCostUsd !== null
+          ? { costUsd: burn.snapshot().usedCostUsd as number }
+          : {}),
       });
     };
     try {
@@ -5487,9 +6018,28 @@ ${TOOL_HIERARCHY_RULES}
                 assignedTasks.length === 1
                   ? workspace
                   : await createImplementationWorkspace(workspace, signal);
+              // H14 in-flight reservation: parallel workers reserve an
+              // estimated first call against the shared budget before
+              // starting; released when real usage first lands.
+              let releaseReservation: (() => void) | null = null;
+              try {
+                releaseReservation = implementBudget.reserve(
+                  Math.ceil(worker.text.length / 4) +
+                    Math.min(settings.agent.maxTokens ?? 8000, 8000),
+                );
+              } catch (error) {
+                if (error instanceof TokenBudgetExceededError) {
+                  budgetExceeded = {
+                    usedTokens: error.usedTokens,
+                    limitTokens: error.limitTokens,
+                  };
+                }
+                throw error;
+              }
               try {
                 const eko = await runEkoCoder({
                   root: workerWorkspace,
+                  lspRename: (renameInput) => this.lspRename(renameInput),
                   allowedPaths: [...worker.scope],
                   // Seed the previous attempt's retained edits (this worker's
                   // share) so the retry fixes them in place.
@@ -5500,7 +6050,12 @@ ${TOOL_HIERARCHY_RULES}
                         ? { path: edit.path, delete: true as const }
                         : { path: edit.path, content: edit.content },
                     ),
-                  provider: provider as ProviderConfig,
+                  provider: implementProvider.provider,
+                  // Every worker snapshots incrementally (H11): snapshots
+                  // merge by path, so parallel scopes cannot overwrite
+                  // each other or the retained base.
+                  onStagedSnapshot: persistIncrementalStaged,
+                  onStagedSnapshotError,
                   system: systemPrompt,
                   task: `${worker.text}\n\nImplement only the assigned task using the staging tools. Finish with a short summary.`,
                   temperature: settings.agent.temperature,
@@ -5554,7 +6109,11 @@ ${TOOL_HIERARCHY_RULES}
                     };
                     this.emitState();
                   },
-                  onUsage: (usage) => onImplementUsage("eko", usage),
+                  onUsage: (usage) => {
+                    releaseReservation?.();
+                    releaseReservation = null;
+                    onImplementUsage("eko", usage, implementProvider.provider.model);
+                  },
                   onThinking: (text) => {
                     if (signal.aborted) return;
                     workerSections = upsertWorkerSection(workerSections, workerLabel, workerLabel, {
@@ -5600,6 +6159,7 @@ ${TOOL_HIERARCHY_RULES}
                 }
                 return { worker, eko };
               } finally {
+                releaseReservation?.();
                 if (workerWorkspace !== workspace) {
                   await disposeImplementationWorkspace(workerWorkspace).catch(() => undefined);
                 }
@@ -5892,11 +6452,19 @@ ${TOOL_HIERARCHY_RULES}
                 // touch (nearest package.json + workspace dependents),
                 // including each affected package's build gate.
                 changedFiles: currentChanged().map((edit) => edit.path),
+                // Test-impact selection graph (item 4): scan manifest
+                // imports + known files; shadow by default, opt-in
+                // "selected" via jin.verify.testImpact in package.json.
+                scanManifest: this.scanResult?.manifest,
+                knownFiles: this.scanResult?.files.map((file) => file.path),
                 // Project checks (typecheck/lint/test/build) historically
                 // ran with a 180s cap; the command-timeout setting
                 // (default 120s) must not silently tighten that. It can
                 // only raise it.
                 timeoutMs: Math.max(settings.agent.commandTimeoutSeconds ?? 120, 180) * 1000,
+                ...(currentChanged().every((edit) => /\.(md|mdx|txt|rst|adoc)$/i.test(edit.path))
+                  ? { allowNoChecks: "docs-only change" }
+                  : {}),
               },
             );
             // Deterministic stage: plan assertions + enabled standing
@@ -5908,7 +6476,7 @@ ${TOOL_HIERARCHY_RULES}
             // root — the isolated workspace deliberately has no .jin/.
             const assertions = intentAssertions(proposal.intent);
             const loaded = loadConstraints(this.root);
-            const enabledRules = loaded.file.rules.filter((rule) => rule.enabled);
+            const enabledRules = this.enabledConstraintRules();
             latestConstraintRules = enabledRules;
             if (loaded.error) {
               checks.push({
@@ -5974,9 +6542,14 @@ ${TOOL_HIERARCHY_RULES}
                 });
               }
             }
-            // Changed-line coverage gate: only when the project's own test
-            // run produced a coverage artifact in the workspace. No
-            // artifact = no check at all (never a fabricated pass).
+            // Changed-line coverage gate (item 11). Opt-in via
+            // jin.verify.coverage: runProjectChecks already made the
+            // test run produce the artifact (coverage flags / coverage
+            // script). Without opt-in, an artifact that happens to
+            // exist is still graded; no artifact = no check (never a
+            // fabricated pass). With opt-in, a missing artifact is an
+            // explicit skip (auto) or failure (required).
+            const coverageConfig = loadJinVerifyConfig(this.root).coverage;
             const coverageArtifact = loadCoverageArtifact(workspace, {
               notBeforeMs: workspaceCreatedAtMs,
             });
@@ -5992,9 +6565,26 @@ ${TOOL_HIERARCHY_RULES}
                     coverage: coverageArtifact.coverage,
                     changedLines,
                     artifactPath: coverageArtifact.path,
+                    ...(coverageConfig.threshold !== undefined
+                      ? { threshold: coverageConfig.threshold }
+                      : {}),
                   }),
                 ),
               );
+            } else if (coverageConfig.enabled) {
+              checks.push({
+                name: "changed-line coverage",
+                status: coverageConfig.mode === "required" ? "fail" : "skip",
+                detail:
+                  "jin.verify.coverage is enabled and the test run was asked to produce a " +
+                  "coverage artifact, but none appeared in the workspace " +
+                  "(coverage/lcov.info or coverage-final.json). " +
+                  (coverageConfig.mode === "required"
+                    ? "Required mode: this fails the gate instead of passing silently. " +
+                      "Install the runner's coverage provider or set jin.verify.coverage.script."
+                    : "Auto mode: gate skipped explicitly, not passed. " +
+                      "Install the runner's coverage provider or set jin.verify.coverage.script."),
+              });
             }
             // Startup smoke check (opt-in, default off): briefly launch the
             // start/dev script in the isolated workspace. It joins the
@@ -6016,27 +6606,54 @@ ${TOOL_HIERARCHY_RULES}
             const browserAssertions = intentBrowserAssertions(proposal.intent);
             if (frontendPaths(changedPathsNow).length > 0 || browserAssertions.length > 0) {
               checks.push(
-                ...(await runFrontendVerify({
-                  projectRoot: this.root,
-                  workspaceRoot: workspace,
-                  changedPaths: changedPathsNow,
-                  browserAssertions,
-                  artifactDir: join(
-                    cachePath(this.root),
-                    "frontend-verify",
-                    `${proposal.id}-${Date.now()}`,
-                  ),
-                  signal,
-                  sandbox: sandboxOn,
-                  ...(presetFor(provider.model)?.vision
-                    ? {
-                        visionJudge: createProviderVisionJudge({
-                          provider: provider as ProviderConfig,
-                        }),
-                        visionCriteria: acceptanceCriteria(proposal.intent),
-                      }
-                    : {}),
-                })),
+                ...(await withOneShotPixelUpdate(
+                  settings.agent.pixelUpdateBaselines === true,
+                  () => {
+                    try {
+                      this.deps.settings.save({ agentPixelUpdateBaselines: false });
+                    } catch {
+                      // Toggle stays visibly armed in Settings.
+                    }
+                  },
+                  () =>
+                    runFrontendVerify({
+                      projectChecks: checks,
+                      projectRoot: this.root,
+                      workspaceRoot: workspace,
+                      changedPaths: changedPathsNow,
+                      browserAssertions,
+                      artifactDir: join(
+                        cachePath(this.root),
+                        "frontend-verify",
+                        `${proposal.id}-${Date.now()}`,
+                      ),
+                      signal,
+                      sandbox: sandboxOn,
+                      // Pixel baselines from Settings (project config
+                      // pixelDiff.mode still wins inside runFrontendVerify);
+                      // update is the one-shot armed from Settings.
+                      pixelBaseline: {
+                        mode: settings.agent.pixelDiffMode ?? "warn",
+                        update: settings.agent.pixelUpdateBaselines === true,
+                      },
+                      // Vision judging: "off" never sends screenshots, "on"
+                      // forces it for unknown vision models, "auto" follows
+                      // the preset's vision flag.
+                      ...((settings.agent.visionVerify ?? "auto") === "on" ||
+                      ((settings.agent.visionVerify ?? "auto") === "auto" &&
+                        presetFor(provider.model)?.vision)
+                        ? {
+                            visionJudge: createProviderVisionJudge({
+                              provider: provider as ProviderConfig,
+                              // H15: vision calls count toward ledger + budgets.
+                              onUsage: (usage, model) =>
+                                onImplementUsage("implement", usage, model ?? provider.model),
+                            }),
+                            visionCriteria: acceptanceCriteria(proposal.intent),
+                          }
+                        : {}),
+                    }),
+                )),
               );
             }
             // Frontend evidence gate: a UI change with no passing build /
@@ -6069,92 +6686,110 @@ ${TOOL_HIERARCHY_RULES}
               detail: `Project checks failed (${failing.map((check) => check.name).join(", ")}); asking the agent to fix them (round ${round}).`,
             });
             const repairFeedback = repairFeedbackFromChecks(failing);
-            const repair = await runEkoCoder({
-              root: workspace,
-              allowedPaths: [...allowedPaths],
-              provider: provider as ProviderConfig,
-              system: systemPrompt,
-              task: `Your previous implementation of the approved architecture failed project checks. The staged implementation is materialized in this workspace, so the files you read already contain the new code. Fix the code so every check passes. Keep the change within these approved paths: ${[...allowedPaths].join(", ")}\n\nCheck failures:\n${repairFeedback}`,
-              temperature: settings.agent.temperature,
-              maxTokens: settings.agent.maxTokens,
-              signal,
-              snapshot: this.snapshot,
-              intent: proposal.intent,
-              ops: proposal.ops,
-              reusePlan,
-              searchCode: (query, limit) => this.rag.search(query, limit ?? 8),
-              lspSymbols: (path, query, limit) => this.lspSymbolsFor(path, query, limit),
-              lspDiagnostics: (path, severity, limit) =>
-                this.lspDiagnosticsFor(path, severity, limit),
-              mcpTools: this.mcp.agentTools(signal),
-              images: this.lastUserImages,
-              rtk: settings.agent.rtkCompression,
-              sandbox: settings.agent.sandbox === true,
-              maxSteps: settings.agent.maxSteps ?? 32,
-              commandTimeoutSeconds: settings.agent.commandTimeoutSeconds ?? 120,
-              worker: `repair ${round}`,
-              onActivity: (entry) => {
-                if (signal.aborted) return;
-                this.pushActivity(entry);
-              },
-              onThinking: (text) => {
-                if (signal.aborted) return;
-                workerSections = upsertWorkerSection(
-                  workerSections,
-                  `repair-${round}`,
-                  `repair ${round}`,
-                  { reasoning: text },
-                );
-                publishWorkerStream(
-                  this.t("wait.repair", {
-                    current: round,
-                    total: settings.agent.repairRounds ?? 2,
-                  }),
-                );
-              },
-              onStep: (step, total) => {
-                if (signal.aborted) return;
-                this.setAgentWait(
-                  "repair",
-                  this.t("wait.repair", {
-                    current: round,
-                    total: settings.agent.repairRounds ?? 2,
-                  }),
-                  {
-                    current: step,
-                    total,
-                    detail: `repair ${round}`,
-                  },
-                );
-                this.emitState();
-              },
-              onText: (text) => {
-                if (signal.aborted) return;
-                workerSections = upsertWorkerSection(
-                  workerSections,
-                  `repair-${round}`,
-                  `repair ${round}`,
-                  { content: text },
-                );
-                publishWorkerStream(
-                  this.t("wait.repair", {
-                    current: round,
-                    total: settings.agent.repairRounds ?? 2,
-                  }),
-                );
-              },
-              onRetryWait: (wait) => {
-                if (signal.aborted) return;
-                this.agentStatus = {
-                  phase: "verifying",
-                  message: this.retryWaitMessage(wait.waitMs),
-                  versionId: proposal.id,
-                };
-                this.setAgentWait("retry-wait", this.retryWaitMessage(wait.waitMs));
-                this.emitState();
-              },
-              onUsage: (usage) => onImplementUsage("eko", usage),
-            });
+            // H14: pre-flight + reserve before repair spend.
+            let releaseRepairReservation: (() => void) | null = implementBudget.reserve(
+              Math.ceil(repairFeedback.length / 4) + 8_000,
+            );
+            let repair;
+            try {
+              repair = await runEkoCoder({
+                root: workspace,
+                lspRename: (renameInput) => this.lspRename(renameInput),
+                allowedPaths: [...allowedPaths],
+                provider: repairProvider.provider,
+                // Repair edits merge into the retained base (H11): the
+                // main implementation's staged edits survive a crash here.
+                onStagedSnapshot: persistIncrementalStaged,
+                onStagedSnapshotError,
+                system: systemPrompt,
+                task: `Your previous implementation of the approved architecture failed project checks. The staged implementation is materialized in this workspace, so the files you read already contain the new code. Fix the code so every check passes. Keep the change within these approved paths: ${[...allowedPaths].join(", ")}\n\nCheck failures:\n${repairFeedback}`,
+                temperature: settings.agent.temperature,
+                maxTokens: settings.agent.maxTokens,
+                signal,
+                snapshot: this.snapshot,
+                intent: proposal.intent,
+                ops: proposal.ops,
+                reusePlan,
+                searchCode: (query, limit) => this.rag.search(query, limit ?? 8),
+                lspSymbols: (path, query, limit) => this.lspSymbolsFor(path, query, limit),
+                lspDiagnostics: (path, severity, limit) =>
+                  this.lspDiagnosticsFor(path, severity, limit),
+                mcpTools: this.mcp.agentTools(signal),
+                images: this.lastUserImages,
+                rtk: settings.agent.rtkCompression,
+                sandbox: settings.agent.sandbox === true,
+                maxSteps: settings.agent.maxSteps ?? 32,
+                commandTimeoutSeconds: settings.agent.commandTimeoutSeconds ?? 120,
+                worker: `repair ${round}`,
+                onActivity: (entry) => {
+                  if (signal.aborted) return;
+                  this.pushActivity(entry);
+                },
+                onThinking: (text) => {
+                  if (signal.aborted) return;
+                  workerSections = upsertWorkerSection(
+                    workerSections,
+                    `repair-${round}`,
+                    `repair ${round}`,
+                    { reasoning: text },
+                  );
+                  publishWorkerStream(
+                    this.t("wait.repair", {
+                      current: round,
+                      total: settings.agent.repairRounds ?? 2,
+                    }),
+                  );
+                },
+                onStep: (step, total) => {
+                  if (signal.aborted) return;
+                  this.setAgentWait(
+                    "repair",
+                    this.t("wait.repair", {
+                      current: round,
+                      total: settings.agent.repairRounds ?? 2,
+                    }),
+                    {
+                      current: step,
+                      total,
+                      detail: `repair ${round}`,
+                    },
+                  );
+                  this.emitState();
+                },
+                onText: (text) => {
+                  if (signal.aborted) return;
+                  workerSections = upsertWorkerSection(
+                    workerSections,
+                    `repair-${round}`,
+                    `repair ${round}`,
+                    { content: text },
+                  );
+                  publishWorkerStream(
+                    this.t("wait.repair", {
+                      current: round,
+                      total: settings.agent.repairRounds ?? 2,
+                    }),
+                  );
+                },
+                onRetryWait: (wait) => {
+                  if (signal.aborted) return;
+                  this.agentStatus = {
+                    phase: "verifying",
+                    message: this.retryWaitMessage(wait.waitMs),
+                    versionId: proposal.id,
+                  };
+                  this.setAgentWait("retry-wait", this.retryWaitMessage(wait.waitMs));
+                  this.emitState();
+                },
+                onUsage: (usage) => {
+                  releaseRepairReservation?.();
+                  releaseRepairReservation = null;
+                  onImplementUsage("eko", usage, repairProvider.provider.model);
+                },
+              });
+            } finally {
+              releaseRepairReservation?.();
+            }
             return { edits: repair.edits, summary: repair.summary, warnings: repair.warnings };
           },
           mergeRepair: (edits) => {
@@ -6177,8 +6812,10 @@ ${TOOL_HIERARCHY_RULES}
             );
             this.emitState();
             this.emitStream();
+            // H14 pre-flight: never start acceptance spend over budget.
+            implementBudget.assertCanSpend(8_000);
             const check = await reviewProposalAcceptance({
-              provider: provider as ProviderConfig,
+              provider: acceptanceProvider.provider,
               intent: proposal.intent,
               ops: proposal.ops,
               snapshot: proposal.targetSnapshot,
@@ -6201,7 +6838,8 @@ ${TOOL_HIERARCHY_RULES}
                 this.setAgentWait("retry-wait", this.retryWaitMessage(wait.waitMs));
                 this.emitState();
               },
-              onUsage: (usage) => onImplementUsage("implement", usage),
+              onUsage: (usage) =>
+                onImplementUsage("implement", usage, acceptanceProvider.provider.model),
             });
             latestAcceptanceDetail = check.detail;
             latestAcceptanceCheck = check;
@@ -6413,7 +7051,8 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       // A budget stop aborts the same signal but is a failure.
       // Assigned from the usage callback closure; TS cannot see that flow.
       const budget = budgetExceeded as { usedTokens: number; limitTokens: number } | null;
-      const budgetStop = budget !== null;
+      const usdBudget = usdBudgetExceeded as { usedUsd: number; limitUsd: number } | null;
+      const budgetStop = budget !== null || usdBudget !== null;
       const cancelled = signal.aborted && !budgetStop;
       const pipelineError = error instanceof ImplementationPipelineError ? error : null;
       const stage: ImplementationFailureStage = pipelineError?.stage ?? failureStage;
@@ -6438,9 +7077,11 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
             used: budget.usedTokens.toLocaleString(),
             limit: budget.limitTokens.toLocaleString(),
           })
-        : cancelled
-          ? this.t("session.implementationCancelled")
-          : rawMessage;
+        : usdBudget
+          ? `Implementation USD budget exceeded: $${usdBudget.usedUsd.toFixed(2)} burned, limit $${usdBudget.limitUsd.toFixed(2)}. Staged edits retained.`
+          : cancelled
+            ? this.t("session.implementationCancelled")
+            : rawMessage;
       const message = toolsUnsupported
         ? this.t("error.toolsUnsupported", { model: provider.model })
         : this.errorMessage(error);
@@ -6456,6 +7097,21 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
         stagedNow = pipelineError ? pipelineError.staged : stagedSnapshot();
       } catch {
         stagedNow = latestChanged;
+      }
+      if (stagedNow.length === 0 && incrementalStaged.length > 0 && !committed) {
+        // Single-worker abort (item 12): the run threw before returning
+        // its edits, but the incremental snapshot persisted them.
+        stagedNow = incrementalStaged.map((edit) => {
+          const absolute = join(this.root, edit.path);
+          const originalExists = existsSync(absolute);
+          return {
+            path: edit.path,
+            absolute,
+            content: edit.delete ? null : (edit.content ?? ""),
+            originalExists,
+            originalContent: originalExists ? readFileSync(absolute, "utf8") : "",
+          };
+        });
       }
       if (cancelled && !committed && stagedNow.length === 0 && retained) {
         // Stopped before any new staging existed: the previous attempt's
@@ -7064,6 +7720,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
         }),
       );
     }
+    this.learnPreferenceFromCorrection(text);
     const stored = this.storeConstraintProposal(rule, text, source);
     if (!stored) {
       this.addMessage(
@@ -7408,6 +8065,362 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
     return entries.slice(-Math.max(1, Math.min(200, limit))).reverse();
   }
 
+  /**
+   * Item 7: turn a confirmed PR/issue import draft into a normal
+   * in-review proposal. Nothing is approved automatically; the user
+   * reviews scope/acceptance exactly like a planner proposal.
+   */
+  createImportedProposal(draft: IntentDraft): AppState {
+    this.assertWalWritable();
+    this.assertOperationIdle("planning");
+    if (this.proposal?.status === "in_review") {
+      throw new Error(this.t("error.proposalInReview"));
+    }
+    const files = [
+      ...new Set(
+        (draft.tasks[0]?.files ?? [])
+          .map((file) => safeRepoPath(file))
+          .filter((file): file is string => file !== null),
+      ),
+    ];
+    const plan: PlanDraft = {
+      kind: "plan",
+      nodeIntents: [],
+      ops: [],
+      reuseQuery: "",
+      assistantMessage: draft.source,
+      title: draft.title.slice(0, 300),
+      goal: draft.goal,
+      tasks: [
+        {
+          title: draft.tasks[0]?.title ?? draft.title,
+          acceptance: draft.acceptance.length
+            ? draft.acceptance
+            : [this.t("session.taskAcceptance")],
+          files,
+        },
+      ],
+    };
+    const intent = this.makeIntent(plan, ulid(), []);
+    const proposal = this.makeProposal(intent, [], [], null);
+    this.setProposal(proposal);
+    this.addMessage("assistant", "text", draft.source, { proposalId: proposal.id });
+    this.emitState();
+    return this.getState();
+  }
+
+  /**
+   * Item 29: canvas edits (reparent / add edge / remove edge) become an
+   * architecture-only proposal. The WAL is untouched until the user
+   * approves in the normal review flow.
+   */
+  proposeArchitectureEdit(rawEdits: unknown): AppState {
+    this.assertWalWritable();
+    this.assertOperationIdle("planning");
+    if (this.proposal?.status === "in_review") {
+      throw new Error(this.t("error.proposalInReview"));
+    }
+    const edits: ArchEditSet = parseArchEditSet(rawEdits);
+    const problems = validateArchEdits(this.snapshot, edits);
+    if (problems.length > 0) throw new Error(problems.join("\n"));
+    const ops: ArchOp[] = [];
+    const versionId = ulid();
+    for (const move of edits.reparent) {
+      const node = this.snapshot.nodes[move.nodeId]!;
+      ops.push({
+        op: "node.update",
+        id: node.id,
+        beforeHash: hashNodeForWrite(node),
+        patch: { parentId: move.newParentId },
+      });
+      // Keep contains edges in sync with parentId (canvas + fold agree).
+      const oldContains = Object.values(this.snapshot.edges).find(
+        (edge) => edge.kind === "contains" && edge.to === node.id,
+      );
+      if (oldContains) {
+        ops.push({
+          op: "edge.remove",
+          id: oldContains.id,
+          beforeHash: hashEdgeForWrite(oldContains),
+        });
+      }
+      if (move.newParentId) {
+        ops.push({
+          op: "edge.add",
+          edge: {
+            id: stableIds.edge(move.newParentId, "contains", node.id),
+            from: move.newParentId,
+            to: node.id,
+            kind: "contains",
+            metadata: {},
+          },
+        });
+      }
+    }
+    for (const add of edits.addEdges) {
+      ops.push({
+        op: "edge.add",
+        edge: {
+          id: stableIds.edge(add.from, add.kind, add.to),
+          from: add.from,
+          to: add.to,
+          kind: add.kind,
+          metadata: {},
+        },
+      });
+    }
+    for (const edgeId of edits.removeEdgeIds) {
+      const edge = this.snapshot.edges[edgeId]!;
+      ops.push({ op: "edge.remove", id: edge.id, beforeHash: hashEdgeForWrite(edge) });
+    }
+    const lines = describeArchEdits(this.snapshot, edits);
+    const intent: Intent = {
+      id: ulid(),
+      versionId,
+      title: this.t("session.archEditTitle"),
+      goal: lines.join("\n"),
+      tasks: [
+        {
+          id: ulid(),
+          title: this.t("session.archEditTitle"),
+          status: "pending",
+          dependsOn: [],
+          acceptance: lines,
+          files: [],
+        },
+      ],
+      nodeIntents: [],
+      author: this.currentActor(),
+      createdAt: nowIso(),
+      mode: "architecture",
+    };
+    const proposal = this.makeProposal(intent, ops, [], null);
+    proposal.architectureOnly = true;
+    this.setProposal(proposal);
+    this.emitState();
+    return this.getState();
+  }
+
+  /** Item 30: broken links / glossary / outline diff over project documents. */
+  async documentHealth(): Promise<DocumentHealthReport> {
+    const scan = this.scanResult;
+    const knownFiles = new Set<string>([
+      ...(scan?.files.map((file) => file.path) ?? []),
+      ...Object.keys(scan?.manifest ?? {}),
+    ]);
+    const facts: DocumentFacts[] = [];
+    const warnings: string[] = [];
+    const docPaths = [...knownFiles].filter((path) =>
+      [".md", ".markdown", ".txt", ".docx", ".pdf", ".epub"].includes(extname(path).toLowerCase()),
+    );
+    // L2: truncation / unscanned / unreadable must be explicit — a
+    // clean-looking "0 docs, 0 broken" report over unchecked files is
+    // a false green.
+    if (!scan) {
+      warnings.push(
+        "Project has not been scanned yet; document health covers no files. Run a scan first.",
+      );
+    }
+    if (docPaths.length > 200) {
+      warnings.push(
+        `Document health checked the first 200 of ${docPaths.length} documents; ` +
+          `${docPaths.length - 200} were not checked.`,
+      );
+    }
+    for (const path of docPaths.slice(0, 200)) {
+      const manifestEntry = scan?.manifest?.[path];
+      if (binaryDocumentKind(path)) {
+        try {
+          const extracted = extractBinaryDocument(path, readFileSync(join(this.root, path)));
+          warnings.push(...extracted.warnings.map((warning) => `${path}: ${warning}`));
+          facts.push({
+            path,
+            title: extracted.title || manifestEntry?.title || path,
+            text: extracted.text,
+            sections: extracted.sections,
+            links: extracted.links,
+          });
+        } catch (error) {
+          warnings.push(`${path}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        continue;
+      }
+      let text = "";
+      try {
+        text = readFileSync(join(this.root, path), "utf8");
+      } catch (error) {
+        warnings.push(
+          `${path}: could not be read (${error instanceof Error ? error.message : String(error)}); not checked.`,
+        );
+        continue;
+      }
+      const sections: DocumentFacts["sections"] = [];
+      const links: string[] = [];
+      text.split("\n").forEach((line, index) => {
+        const heading = /^(#{1,6})\s+(.+)$/.exec(line);
+        if (heading) {
+          sections.push({
+            level: heading[1]!.length,
+            title: heading[2]!.trim(),
+            line: index + 1,
+          });
+        }
+      });
+      for (const match of text.matchAll(/\[[^\]]*\]\(([^)\s]+)\)/g)) links.push(match[1]!);
+      facts.push({
+        path,
+        title: sections[0]?.title ?? manifestEntry?.title ?? path,
+        text,
+        sections,
+        links,
+      });
+    }
+    let glossary: ReturnType<typeof parseGlossary> = {};
+    const glossaryPath = join(this.root, ".jin", "glossary.json");
+    if (existsSync(glossaryPath)) {
+      try {
+        glossary = parseGlossary(JSON.parse(readFileSync(glossaryPath, "utf8")) as unknown);
+      } catch (error) {
+        warnings.push(
+          `.jin/glossary.json could not be parsed (${error instanceof Error ? error.message : String(error)}); glossary checks skipped.`,
+        );
+        glossary = {};
+      }
+    }
+    const previousOutlines = new Map<string, DocumentFacts["sections"]>();
+    for (const [path, entry] of Object.entries(this.previousManifest ?? {})) {
+      const sections = (entry.members ?? [])
+        .filter((member) => member.kind === "section")
+        .map((member) => ({ level: 2, title: member.name, line: member.line ?? 0 }));
+      if (sections.length) previousOutlines.set(path, sections);
+    }
+    return buildDocumentHealth({
+      documents: facts,
+      knownFiles,
+      glossary,
+      previousOutlines,
+      warnings,
+    });
+  }
+
+  /** Item 38: explainable architecture health + version trend. */
+  async archHealth(): Promise<{
+    health: ArchHealth;
+    trend: ArchHealthTrendPoint[];
+    warning: string | null;
+  }> {
+    const { churn, warning } = await collectGitChurn(this.root);
+    // L3: churn is part of the cache key — a new commit changes
+    // hotspots without any WAL movement.
+    const churnKey = churn
+      .map((entry) => `${entry.path}:${entry.commits}:${entry.additions}:${entry.deletions}`)
+      .join("|");
+    const cacheKey =
+      `${this.snapshot.lastRecordId ?? "none"}:${Object.keys(this.snapshot.nodes).length}:` +
+      `${churn.length}:${churnKey.length}:${churnKey.slice(0, 512)}`;
+    if (this.archHealthCache?.key === cacheKey) return this.archHealthCache.value;
+    const health = computeArchHealth(this.snapshot, churn);
+    const versions = Object.values(this.snapshot.versions)
+      .sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0))
+      .slice(-20);
+    const snapshots: Array<{
+      versionId: string;
+      ordinal: number | null;
+      title: string;
+      at: string;
+      snapshot: ArchSnapshot;
+    }> = [];
+    for (const version of versions) {
+      try {
+        snapshots.push({
+          versionId: version.id,
+          ordinal: version.ordinal,
+          title: this.snapshot.intents[version.intentId]?.title ?? "",
+          at: version.createdAt,
+          snapshot: replayWalVersion(this.records, version.id).targetSnapshot,
+        });
+      } catch {
+        // A version that cannot replay is skipped, not fatal to the report.
+      }
+    }
+    const value = { health, trend: archHealthTrend(snapshots, churn), warning };
+    this.archHealthCache = { key: cacheKey, value };
+    return value;
+  }
+
+  /** Item 37 accessors for main/IPC (store itself lives in userData). */
+  userProfileStore(): UserProfileStore | null {
+    return this.deps.userProfile ?? null;
+  }
+
+  crossProjectSearch(query: string): CrossProjectHit[] {
+    return this.deps.userProfile?.searchCrossProject(query, { excludeRoot: this.root }) ?? [];
+  }
+
+  learnPreferenceFromCorrection(text: string): LearnedPreference | null {
+    try {
+      return this.deps.userProfile?.learnFromCorrection(text) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Item 6: run the language server rename against the isolated
+   * workspace root and return full new contents for atomic staging.
+   * The server sees on-disk content; staged-but-unwritten edits are
+   * honoured through loadContent/expectedOldText, and a position that
+   * no longer holds the symbol fails loudly instead of renaming the
+   * wrong identifier.
+   */
+  async lspRename(input: {
+    root: string;
+    path: string;
+    line: number;
+    character: number;
+    newName: string;
+    contextFiles: string[];
+    loadContent: (path: string) => string | null;
+  }): Promise<{
+    oldName: string | null;
+    editCount: number;
+    contents: Array<{ path: string; content: string }>;
+  }> {
+    const extension = extname(input.path).toLowerCase();
+    const status = this.lsp.find(
+      (candidate) =>
+        candidate.status === "available" && (candidate.extensions ?? []).includes(extension),
+    );
+    if (!status) {
+      throw new Error(
+        `No available language server covers ${input.path}; semantic rename unavailable.`,
+      );
+    }
+    const spec = languageServerSpecFor(status, this.marketplace.specs());
+    if (!spec) {
+      throw new Error(`No language server is mapped for ${input.path}; rename unavailable.`);
+    }
+    const command =
+      status.source === "marketplace" ? spec.commands[0] : status.server || spec.commands[0];
+    if (!command) throw new Error(`Language server for ${input.path} has no command.`);
+    const client = await LspClient.start(input.root, spec, command, 10_000);
+    try {
+      const prepared = await client.prepareRename(input.path, input.line, input.character);
+      const plan = await client.rename(input.path, input.line, input.character, input.newName, {
+        contextFiles: input.contextFiles,
+        loadContent: input.loadContent,
+        ...(prepared?.name ? { expectedOldText: prepared.name } : {}),
+      });
+      return {
+        oldName: prepared?.name ?? null,
+        editCount: plan.editCount,
+        contents: plan.files.map((path) => ({ path, content: plan.contents.get(path)! })),
+      };
+    } finally {
+      client.close();
+    }
+  }
+
   /** Reconstruct a historical version from WAL ancestry without mutating the live fold. */
   replayVersion(versionId: string): VersionReplay {
     if (!this.snapshot.versions[versionId]) {
@@ -7468,10 +8481,16 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
   }
 
   async refreshTools(): Promise<ToolsInfo> {
-    const [skills, mcpServers] = await Promise.all([
+    const [skills, refreshed] = await Promise.all([
       Promise.resolve(this.skills.list()),
       this.mcp.refresh(),
     ]);
+    const mcpServers = refreshed.map((server) => ({
+      ...server,
+      oauthAuthorized: this.deps.settings.hasSecret(
+        mcpOAuthSecretName(server.name, oauthOrigin(server.target)),
+      ),
+    }));
     this.tools = {
       builtin: this.tools.builtin,
       skills,
@@ -7567,6 +8586,14 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
         this.snapshot,
         this.usage.totals(),
         this.taskMetrics ? this.taskMetrics.summary() : EMPTY_DELIVERY_METRICS,
+        {
+          events: this.taskMetrics ? this.taskMetrics.list() : [],
+          usageEntries: this.usage.list(),
+          implementationTokenBudget:
+            this.deps.settings.get().agent.implementationTokenBudget ?? 2_000_000,
+          scanTokenBudget: this.deps.settings.get().agent.scanTokenBudget ?? 200_000,
+          budgetUsd: this.deps.settings.get().agent.implementationBudgetUsd ?? 0,
+        },
       ),
       context: this.contextUsage(),
       agent: {
@@ -7579,6 +8606,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       },
       scan: {
         ...this.scanStatus,
+        drift: this.driftBanner(),
         progress: this.scanStatus.phase === "scanning" ? (this.scanStatus.progress ?? null) : null,
       },
       fold: { conflicts: this.openConflicts(), warnings: this.warnings },

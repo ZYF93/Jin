@@ -58,6 +58,14 @@ export interface DomSnapshot {
   /** <html lang> when collected. */
   lang?: string;
   nodes: DomNodeSnapshot[];
+  /**
+   * True when the collector hit its node cap and `nodes` is a prefix of
+   * the page: subset findings cover only part of the DOM and must say so.
+   * Absent on snapshots from older collectors (length heuristic applies).
+   */
+  truncated?: boolean;
+  /** Total element count before capping, when the collector reports it. */
+  totalNodeCount?: number;
 }
 
 export interface DomFinding {
@@ -68,7 +76,15 @@ export interface DomFinding {
 }
 
 export interface DomCheckResult {
-  status: "pass" | "fail";
+  /**
+   * "warn" = evidence incomplete (DOM truncated at the collector cap):
+   * the checked prefix had no errors, but the unchecked remainder was
+   * never evaluated, so this must not count as a pass (audit M2).
+   * Map onto ImplementationCheck as "skip" + WARN detail, never "pass".
+   */
+  status: "pass" | "fail" | "warn";
+  /** True when the snapshot was truncated and part of the page is unchecked. */
+  truncated: boolean;
   findings: DomFinding[];
   errorCount: number;
   warnCount: number;
@@ -482,19 +498,27 @@ export function checkAriaRules(snapshot: DomSnapshot): DomFinding[] {
 export const DOM_SNAPSHOT_NODE_CAP = 3_000;
 
 export function evaluateDomSnapshot(snapshot: DomSnapshot): DomCheckResult {
-  const findings: DomFinding[] =
-    snapshot.nodes.length >= DOM_SNAPSHOT_NODE_CAP
-      ? [
-          {
-            rule: "dom-snapshot/capped",
-            severity: "warn" as const,
-            selector: "html",
-            message:
-              `DOM snapshot hit the ${DOM_SNAPSHOT_NODE_CAP}-node collector cap; ` +
-              "nodes past the cap were not checked, so this subset pass covers only part of the page",
-          },
-        ]
-      : [];
+  // Explicit truncated flag wins: a page with exactly cap-many nodes is
+  // complete, not capped. The length heuristic only covers snapshots
+  // from collectors that do not report the flag.
+  const capped =
+    snapshot.truncated === true ||
+    (snapshot.truncated === undefined && snapshot.nodes.length >= DOM_SNAPSHOT_NODE_CAP);
+  const findings: DomFinding[] = capped
+    ? [
+        {
+          rule: "dom-snapshot/capped",
+          severity: "warn" as const,
+          selector: "html",
+          message:
+            `DOM snapshot truncated at the ${DOM_SNAPSHOT_NODE_CAP}-node collector cap` +
+            (snapshot.totalNodeCount !== undefined
+              ? ` (${snapshot.nodes.length} of ${snapshot.totalNodeCount} nodes collected)`
+              : "") +
+            "; nodes past the cap were not checked, so this subset pass covers only part of the page",
+        },
+      ]
+    : [];
   findings.push(
     ...checkHorizontalOverflow(snapshot),
     ...checkTextTruncation(snapshot),
@@ -503,7 +527,8 @@ export function evaluateDomSnapshot(snapshot: DomSnapshot): DomCheckResult {
   );
   const errorCount = findings.filter((f) => f.severity === "error").length;
   return {
-    status: errorCount > 0 ? "fail" : "pass",
+    status: errorCount > 0 ? "fail" : capped ? "warn" : "pass",
+    truncated: capped,
     findings,
     errorCount,
     warnCount: findings.length - errorCount,
@@ -527,6 +552,16 @@ export function domResultToCheck(
   result: DomCheckResult,
 ): ImplementationCheck {
   const name = `dom:${snapshot.viewport.name}:${snapshot.url}`;
+  if (result.status === "warn") {
+    return {
+      name,
+      status: "skip",
+      detail:
+        `WARN (not a pass): ${snapshot.url} @${snapshot.viewport.name}: responsive/a11y ` +
+        `evidence incomplete — DOM snapshot truncated, remainder unchecked:\n` +
+        summariseDomFindings(result),
+    };
+  }
   if (result.status === "pass") {
     return {
       name,

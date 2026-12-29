@@ -18,8 +18,12 @@
  * - Test files: *.test.ts(x) under the same roots.
  * - Tests: static `it(`/`test(` declarations in those files. The suite
  *   has no it.each/loop-generated cases, so the static count equals the
- *   runner count; if that ever changes, this script's count is the one
- *   to fix first.
+ *   runner count — and that premise is now ENFORCED (audit L6): any
+ *   it.each/test.each/describe.each, .only, or loop-generated case
+ *   fails this guard until the counter learns to count it, instead of
+ *   README and guard agreeing on the same wrong number. Conditional
+ *   skips (it.skipIf) are counted and reported: they run or skip by
+ *   environment, so the static count is the declared count.
  * - Version series: package.json version's major.minor + ".x" must match
  *   the README mention. Bumping package.json without the READMEs (or
  *   vice versa) fails here.
@@ -45,6 +49,7 @@ export function computeNumbers(root = repoRoot) {
   let lines = 0;
   let testFiles = 0;
   let tests = 0;
+  const violations = [];
   for (const name of ROOTS) {
     for (const path of walk(join(root, name))) {
       if (!/\.tsx?$/.test(path)) continue;
@@ -52,6 +57,15 @@ export function computeNumbers(root = repoRoot) {
       if (/\.test\.tsx?$/.test(path)) {
         testFiles += 1;
         tests += [...text.matchAll(/^\s*(?:it|test)(?:\.\w+)?\s*\(/gm)].length;
+        for (const match of text.matchAll(/\b(?:it|test|describe)\.(each|only)\s*\(/g)) {
+          violations.push(
+            `${path}: ${match[0]} — static test count would diverge from the runner count; ` +
+              "teach check-readme-numbers.mjs to count it before using it",
+          );
+        }
+        // Loop-generated cases: it/test declared inside a for/while body
+        // or a forEach callback at line start indentation beyond suite level
+        // is heuristic; the explicit each/only ban above is the hard gate.
       } else {
         lines += text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
       }
@@ -66,6 +80,7 @@ export function computeNumbers(root = repoRoot) {
     tests,
     version,
     series,
+    violations,
   };
 }
 
@@ -105,6 +120,10 @@ function main() {
       `${numbers.testFiles} test files, ${numbers.tests} tests, version ${numbers.version} (${numbers.series})`,
   );
   let drift = false;
+  for (const violation of numbers.violations) {
+    console.error(`FAIL: ${violation}`);
+    drift = true;
+  }
   for (const { file, edits } of readmeEdits(numbers)) {
     const path = join(repoRoot, file);
     const before = readFileSync(path, "utf8");

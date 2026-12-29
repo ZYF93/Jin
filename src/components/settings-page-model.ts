@@ -77,8 +77,8 @@ export const SETTINGS_ENTRIES: SettingsSearchEntry[] = [
     "model",
     "API 密钥",
     "API key",
-    "加密存本机，永不回显",
-    "Encrypted locally, never echoed",
+    "保存在本机，永不回显",
+    "Stored locally, never echoed",
     "key secret token",
   ),
   E(
@@ -206,6 +206,51 @@ export const SETTINGS_ENTRIES: SettingsSearchEntry[] = [
     "隔离区启动 start/dev 探活，固定 8 秒",
     "Briefly launch start/dev in isolation, fixed 8s probe",
     "smoke",
+  ),
+  E(
+    "pixelDiff",
+    "safety",
+    "像素基线对比 / 更新基线",
+    "Pixel baseline diff / update",
+    "截图与已提交基线逐像素对比，警告默认",
+    "Screenshot vs committed baseline, warn by default",
+    "pixel baseline screenshot diff",
+  ),
+  E(
+    "visionVerify",
+    "safety",
+    "视觉模型判图",
+    "Vision-model judging",
+    "自动/强制开/关，截图发给模型判读",
+    "Auto/on/off screenshot judging",
+    "vision judge screenshot",
+  ),
+  E(
+    "cachePrices",
+    "model",
+    "缓存价格",
+    "Cache prices",
+    "缓存读/写价格，命中率与节省统计",
+    "Cache read/write prices, hit rate and savings",
+    "cache price hit rate savings",
+  ),
+  E(
+    "diagnostics",
+    "data",
+    "诊断包预览/导出",
+    "Diagnostics preview/export",
+    "脱敏 JSON，先预览再导出",
+    "Redacted JSON, preview before export",
+    "diagnostics bundle crash",
+  ),
+  E(
+    "taskNotifications",
+    "look",
+    "长任务完成通知",
+    "Long-task notifications",
+    "系统通知与 Dock 角标",
+    "System notification and Dock badge",
+    "notification badge dock",
   ),
   E(
     "workers",
@@ -597,9 +642,9 @@ export const CATEGORY_META: Array<{
     id: "model",
     titleZh: "模型与 Provider",
     titleEn: "Model & Provider",
-    leadZh: "Jin 用哪个模型干活。密钥加密存本机，永不回显；改动即时生效。",
+    leadZh: "Jin 用哪个模型干活。密钥保存在本机，永不回显；改动即时生效。",
     leadEn:
-      "Which model Jin works with. Keys are encrypted locally and never echoed; changes apply instantly.",
+      "Which model Jin works with. Keys are stored locally and never echoed; changes apply instantly.",
   },
   {
     id: "safety",
@@ -698,6 +743,13 @@ export function settingsExportPayload(settings: AppSettings): Record<string, unk
       compactionMode: settings.provider.compactionMode ?? "auto",
       inputPricePerMillion: settings.provider.inputPricePerMillion ?? 0,
       outputPricePerMillion: settings.provider.outputPricePerMillion ?? 0,
+      // Absent stays absent: unconfigured cache prices must not import as 0.
+      ...(settings.provider.cacheReadPricePerMillion !== undefined
+        ? { cacheReadPricePerMillion: settings.provider.cacheReadPricePerMillion }
+        : {}),
+      ...(settings.provider.cacheWritePricePerMillion !== undefined
+        ? { cacheWritePricePerMillion: settings.provider.cacheWritePricePerMillion }
+        : {}),
       searchEndpoint: settings.provider.searchEndpoint ?? "",
       customHeaders: stripSecretHeaders(settings.provider.customHeaders),
     },
@@ -759,6 +811,12 @@ export function patchFromImportedConfig(raw: unknown): SettingsPatch | null {
     ...(num(provider.outputPricePerMillion) !== undefined
       ? { providerOutputPrice: num(provider.outputPricePerMillion) }
       : {}),
+    ...(num(provider.cacheReadPricePerMillion) !== undefined
+      ? { providerCacheReadPrice: num(provider.cacheReadPricePerMillion) }
+      : {}),
+    ...(num(provider.cacheWritePricePerMillion) !== undefined
+      ? { providerCacheWritePrice: num(provider.cacheWritePricePerMillion) }
+      : {}),
     ...(str(provider.searchEndpoint) !== undefined
       ? { providerSearchEndpoint: str(provider.searchEndpoint) }
       : {}),
@@ -783,6 +841,18 @@ export function patchFromImportedConfig(raw: unknown): SettingsPatch | null {
       ? { agentSmokeTest: agent.smokeTest }
       : {}),
     ...(bool(agent.sandbox) !== undefined ? { agentSandbox: bool(agent.sandbox) } : {}),
+    ...(agent.pixelDiffMode === "off" ||
+    agent.pixelDiffMode === "warn" ||
+    agent.pixelDiffMode === "hard"
+      ? { agentPixelDiffMode: agent.pixelDiffMode }
+      : {}),
+    // pixelUpdateBaselines is a one-shot action, never imported as armed.
+    ...(agent.visionVerify === "auto" || agent.visionVerify === "on" || agent.visionVerify === "off"
+      ? { agentVisionVerify: agent.visionVerify }
+      : {}),
+    ...(bool(ui.taskNotifications) !== undefined
+      ? { uiTaskNotifications: bool(ui.taskNotifications) }
+      : {}),
     ...(num(agent.maxSteps) !== undefined ? { agentMaxSteps: num(agent.maxSteps) } : {}),
     ...(num(agent.repairRounds) !== undefined
       ? { agentRepairRounds: num(agent.repairRounds) }
@@ -792,6 +862,27 @@ export function patchFromImportedConfig(raw: unknown): SettingsPatch | null {
       : {}),
     ...(num(agent.scanTokenBudget) !== undefined
       ? { agentScanTokenBudget: num(agent.scanTokenBudget) }
+      : {}),
+    ...(typeof agent.modelTiers === "object" && agent.modelTiers !== null
+      ? {
+          agentModelTiers: {
+            ...(str((agent.modelTiers as Record<string, unknown>).cheap) !== undefined
+              ? { cheap: str((agent.modelTiers as Record<string, unknown>).cheap) }
+              : {}),
+            ...(str((agent.modelTiers as Record<string, unknown>).standard) !== undefined
+              ? { standard: str((agent.modelTiers as Record<string, unknown>).standard) }
+              : {}),
+            ...(str((agent.modelTiers as Record<string, unknown>).strong) !== undefined
+              ? { strong: str((agent.modelTiers as Record<string, unknown>).strong) }
+              : {}),
+          },
+        }
+      : {}),
+    ...(num(agent.implementationTokenBudget) !== undefined
+      ? { agentImplementationTokenBudget: num(agent.implementationTokenBudget) }
+      : {}),
+    ...(num(agent.implementationBudgetUsd) !== undefined
+      ? { agentImplementationBudgetUsd: num(agent.implementationBudgetUsd) }
       : {}),
     ...(str(agent.l0InputStrategy)
       ? { agentL0InputStrategy: agent.l0InputStrategy as L0InputStrategy }

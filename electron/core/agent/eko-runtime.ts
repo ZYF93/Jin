@@ -23,6 +23,7 @@ import { createResilientProviderFetch, resilientProviderFetch } from "./provider
 import { formatSecretFindings, scanStagedContentForSecrets } from "./secret-scan";
 import { runShell, shellResultText } from "./shell";
 import { runProjectChecks } from "../verify/verify";
+import { readScanManifest } from "../scan/manifest";
 import { grepFiles, globFiles } from "./code-search";
 import { TodoList } from "./todo";
 import { fetchPage, searchWeb } from "./web";
@@ -48,7 +49,7 @@ export const MAX_EKO_STEPS = 32;
 export const TOOL_HIERARCHY_RULES = [
   "TOOL HIERARCHY — MANDATORY LOOKUP ORDER (not a preference). For every information need, walk the tiers in order and stop at the first tier that answers it:",
   "TIER 1 architecture facts: FIRST call architecture with a query (module name, file path, or symbol) before any other lookup. It answers: which module owns a file, module boundaries and responsibilities, parent/child structure, relations/dependencies, which symbol a node maps to, approved ops and scope. The injected graph summary counts as context, not as this call.",
-  "TIER 2 LSP: lsp_symbols answers what a file defines and the exact line of each symbol; lsp_diagnostics answers what is broken in a file. Use these before opening any file — never read a file to find out what it contains.",
+  "TIER 2 LSP: lsp_symbols answers what a file defines and the exact line of each symbol; lsp_diagnostics answers what is broken in a file. Use these before opening any file — never read a file to find out what it contains. To rename a symbol across files use lsp_rename (semantic, staged for review) — never text search-and-replace.",
   "TIER 3 search_code: only for 'how is X already implemented / what can I reuse' after tiers 1-2.",
   "TIER 4 read_file: ONLY exact lines you are about to patch or quote, always with startLine/endLine around the line LSP gave you. Whole-file reads to explore are forbidden.",
   "TIER 5 grep/glob: LAST RESORT for exact strings or genuinely unmapped files tiers 1-4 cannot answer. Every grep/glob call must carry a why argument stating what tiers 1-4 failed to answer, and grep must be scoped with path or glob.",
@@ -676,10 +677,38 @@ export class StagedWorkspace {
   /** Write-tool calls made during this run (seeding retained edits excluded). */
   private touchedCount = 0;
 
-  constructor(root: string, maxBytes = MAX_STAGED_BYTES, allowedPaths?: Iterable<string>) {
+  constructor(
+    root: string,
+    maxBytes = MAX_STAGED_BYTES,
+    allowedPaths?: Iterable<string>,
+    /**
+     * Fired after every staging mutation with the full staged snapshot
+     * (batch B item 12). The session persists it incrementally for a
+     * single worker, so an abort/crash mid-run retains the edits made
+     * so far instead of losing them with the thrown run.
+     */
+    private readonly onChange?: (edits: StagedEdit[]) => void,
+    private readonly onSnapshotError?: (message: string) => void,
+  ) {
     this.root = root;
     this.maxBytes = maxBytes;
     this.allowedPaths = allowedPaths === undefined ? null : normalizeScopePaths(allowedPaths);
+  }
+
+  /** Last snapshot-callback failure, for the caller to surface (M18). */
+  snapshotError: string | null = null;
+
+  private notifyChange(): void {
+    try {
+      this.onChange?.(this.toEdits());
+      this.snapshotError = null;
+    } catch (error) {
+      // Snapshot persistence must never fail staging, but swallowing it
+      // silently let the UI promise "Stop retains staged" while nothing
+      // was landing on disk. Record it; the session announces it.
+      this.snapshotError = error instanceof Error ? error.message : String(error);
+      this.onSnapshotError?.(this.snapshotError);
+    }
   }
 
   /**
@@ -747,6 +776,11 @@ export class StagedWorkspace {
       }
       this.diskWrites.add(relative);
     }
+    // No notifyChange on seed (H11): seeding retained edits must not
+    // immediately overwrite retained.json with a degraded
+    // "incremental snapshot" record (losing stage/reason/evidence)
+    // before the worker has done anything. The first real staging
+    // mutation notifies with the full seeded+new snapshot.
   }
 
   /**
@@ -879,7 +913,47 @@ export class StagedWorkspace {
     this.staged.set(relative, { content });
     this.diskWrites.add(relative);
     this.touchedCount += 1;
+    this.notifyChange();
     return { path: relative, bytes };
+  }
+
+  /**
+   * Stage several files atomically: every path is scope/size/secret
+   * checked before any is staged, so a multi-file edit (LSP rename)
+   * with one out-of-scope file stages nothing instead of half a rename.
+   */
+  stageWritesAtomic(entries: ReadonlyArray<{ path: string; content: string }>): string[] {
+    const normalized = entries.map((entry) => ({
+      path: normalizeProjectPath(entry.path),
+      content: entry.content,
+    }));
+    for (const entry of normalized) {
+      this.assertInScope(entry.path);
+      if (Buffer.byteLength(entry.content, "utf8") > this.maxBytes) {
+        throw new Error(
+          `Content exceeds the ${Math.round(this.maxBytes / 1024)} KB edit limit: ${entry.path}`,
+        );
+      }
+    }
+    // stageWrite re-checks secrets per file; pre-scan so a secret in the
+    // last file cannot leave earlier files staged.
+    for (const entry of normalized) {
+      let original: string | null = null;
+      try {
+        original = this.read(entry.path);
+      } catch {
+        original = null;
+      }
+      const findings = scanStagedContentForSecrets(entry.path, entry.content, original);
+      if (findings.length > 0) {
+        throw new Error(
+          `Refusing to stage ${entry.path}: added lines look like secrets ` +
+            `(${formatSecretFindings(findings)}).`,
+        );
+      }
+    }
+    for (const entry of normalized) this.stageWrite(entry.path, entry.content);
+    return normalized.map((entry) => entry.path);
   }
 
   stageDelete(path: string): { path: string; existed: boolean } {
@@ -891,6 +965,7 @@ export class StagedWorkspace {
     this.staged.set(relative, { content: null });
     this.diskWrites.add(relative);
     this.touchedCount += 1;
+    this.notifyChange();
     return { path: relative, existed };
   }
 
@@ -1141,6 +1216,26 @@ export interface EkoCoderInput {
     query: string,
     limit: number,
   ) => Array<{ name: string; kind: string; line?: number; detail: string }>;
+  /**
+   * Semantic rename for the `lsp_rename` tool (item 6). The session runs
+   * the language server against `root` (the isolated workspace) and
+   * returns full new contents; the tool stages them atomically inside
+   * the approved scope, so the rename rides the normal review flow.
+   * `loadContent` reads the staged view, never raw disk alone.
+   */
+  lspRename?: (input: {
+    root: string;
+    path: string;
+    line: number;
+    character: number;
+    newName: string;
+    contextFiles: string[];
+    loadContent: (path: string) => string | null;
+  }) => Promise<{
+    oldName: string | null;
+    editCount: number;
+    contents: Array<{ path: string; content: string }>;
+  }>;
   /** LSP diagnostics lookup for the `lsp_diagnostics` tool. */
   lspDiagnostics?: (
     path?: string,
@@ -1173,6 +1268,15 @@ export interface EkoCoderInput {
   maxSteps?: number;
   /** Per-command timeout seconds (settings agent.commandTimeoutSeconds; default 120). */
   commandTimeoutSeconds?: number;
+  /**
+   * Scan manifest + known files for test-impact selection in
+   * run_checks (audit M6: without them selection relied on naming
+   * convention alone). Session wiring: pass scanResult.manifest and
+   * scanResult.files paths, as the formal pipeline does. When absent,
+   * run_checks falls back to .jin/cache/scan-manifest.json under root.
+   */
+  scanManifest?: Readonly<Record<string, { imports: readonly string[] }>>;
+  knownFiles?: readonly string[];
   onProgress?: (message: string) => void;
   /** Tool-step progress within the 32-step budget (resets on continuation). */
   onStep?: (step: number, total: number) => void;
@@ -1192,8 +1296,26 @@ export interface EkoCoderInput {
   onActivity?: (entry: ToolActivityInput) => void;
   /** Todo list snapshot, emitted whenever the agent rewrites it. */
   onTodos?: (summary: string, list: string) => void;
-  /** Per-LLM-call token telemetry from Eko's stream finish events. */
-  onUsage?: (usage: { promptTokens: number; completionTokens: number }) => void;
+  /**
+   * Per-LLM-call token telemetry from Eko's stream finish events,
+   * including prompt-cache subsets when Eko/the gateway reports them
+   * (M9: implement calls used to contribute prompt tokens to the cache
+   * hit-rate denominator with no possible numerator).
+   */
+  onUsage?: (usage: {
+    promptTokens: number;
+    completionTokens: number;
+    cachedPromptTokens?: number;
+    cacheWriteTokens?: number;
+  }) => void;
+  /**
+   * Incremental staged snapshot after every write/delete (item 12).
+   * Fires synchronously inside the staging tool call; the caller
+   * persists it so an abort retains partial work.
+   */
+  onStagedSnapshot?: (edits: StagedEdit[]) => void;
+  /** Snapshot persistence failure (M18): surface, never swallow. */
+  onStagedSnapshotError?: (message: string) => void;
 }
 
 export interface EkoCoderResult {
@@ -1245,6 +1367,48 @@ export function withImageFetch(
     }
     return base(input, body !== undefined ? { ...init, body } : init);
   }) as typeof fetch;
+}
+
+/** Normalize an Eko finish-event usage, preserving cache subsets (M9). */
+export function ekoUsageOf(usage: unknown): {
+  promptTokens: number;
+  completionTokens: number;
+  cachedPromptTokens?: number;
+  cacheWriteTokens?: number;
+} | null {
+  if (typeof usage !== "object" || usage === null) return null;
+  const record = usage as Record<string, unknown>;
+  const num = (value: unknown): number =>
+    typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
+  const details =
+    typeof record.promptTokensDetails === "object" && record.promptTokensDetails !== null
+      ? (record.promptTokensDetails as Record<string, unknown>)
+      : typeof record.prompt_tokens_details === "object" && record.prompt_tokens_details !== null
+        ? (record.prompt_tokens_details as Record<string, unknown>)
+        : {};
+  const cached = num(
+    record.cachedPromptTokens ??
+      record.cached_tokens ??
+      record.cacheReadInputTokens ??
+      record.cache_read_input_tokens ??
+      record.prompt_cache_hit_tokens ??
+      details.cachedTokens ??
+      details.cached_tokens,
+  );
+  const cacheWrite = num(
+    record.cacheWriteTokens ??
+      record.cacheCreationInputTokens ??
+      record.cache_creation_input_tokens,
+  );
+  const promptTokens = num(record.promptTokens ?? record.prompt_tokens ?? record.inputTokens);
+  return {
+    promptTokens,
+    completionTokens: num(
+      record.completionTokens ?? record.completion_tokens ?? record.outputTokens,
+    ),
+    ...(cached > 0 ? { cachedPromptTokens: Math.min(cached, promptTokens || cached) } : {}),
+    ...(cacheWrite > 0 ? { cacheWriteTokens: cacheWrite } : {}),
+  };
 }
 
 export function ekoLlmConfig(input: EkoCoderInput): {
@@ -1342,7 +1506,13 @@ export async function runEkoCoder(
     : input.allowedPaths === undefined
       ? null
       : normalizeScopePaths(input.allowedPaths);
-  const workspace = new StagedWorkspace(input.root, MAX_STAGED_BYTES, allowedPaths ?? undefined);
+  const workspace = new StagedWorkspace(
+    input.root,
+    MAX_STAGED_BYTES,
+    allowedPaths ?? undefined,
+    readOnly ? undefined : input.onStagedSnapshot,
+    readOnly ? undefined : input.onStagedSnapshotError,
+  );
   if (!readOnly && input.initialEdits?.length) workspace.seed(input.initialEdits);
   // Tell the model the exact whitelist up front (same set the tools enforce
   // and the session re-checks at commit time) so it plans inside the scope
@@ -1530,6 +1700,71 @@ export async function runEkoCoder(
             `Error: ${error instanceof Error ? error.message : String(error)}`,
             true,
           );
+        }
+      },
+    },
+    {
+      name: "lsp_rename",
+      description:
+        "Semantic symbol rename via the language server: renames every reference across files and stages the result for review (nothing touches disk until approval). Use this instead of search-and-replace for any symbol rename. All touched files must be inside the approved write scope or the whole rename is refused unstaged.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Project-relative file defining/using the symbol." },
+          line: { type: "number", description: "1-based line of the symbol (from lsp_symbols)." },
+          character: {
+            type: "number",
+            description: "1-based character of the symbol on that line.",
+          },
+          newName: { type: "string", description: "New symbol name (identifier)." },
+        },
+        required: ["path", "line", "character", "newName"],
+      },
+      execute: async (args) => {
+        const path = typeof args.path === "string" ? args.path : "";
+        const line = typeof args.line === "number" ? Math.trunc(args.line) : 0;
+        const character = typeof args.character === "number" ? Math.trunc(args.character) : 0;
+        const newName = typeof args.newName === "string" ? args.newName.trim() : "";
+        if (!path || line < 1 || character < 1 || !newName) {
+          return toolResult("Error: path, line, character and newName are required", true);
+        }
+        if (!input.lspRename) {
+          return toolResult(
+            "Error: no language server is available for semantic rename in this run; do not fall back to text replace without telling the user.",
+            true,
+          );
+        }
+        try {
+          const contextFiles = [
+            ...new Set([...(input.allowedPaths ?? []), ...workspace.stagedPaths]),
+          ].slice(0, 80);
+          const plan = await input.lspRename({
+            root: input.root,
+            path,
+            line,
+            character,
+            newName,
+            contextFiles,
+            loadContent: (candidate) => {
+              try {
+                return workspace.read(candidate);
+              } catch {
+                return null;
+              }
+            },
+          });
+          if (plan.contents.length === 0) {
+            return toolResult("Error: language server returned no rename edits.", true);
+          }
+          const staged = workspace.stageWritesAtomic(plan.contents);
+          writeErrors.length = 0;
+          return toolResult(
+            `Renamed ${plan.oldName ?? "symbol"} -> ${newName}: ${plan.editCount} edit(s) staged across ${staged.length} file(s) for review: ${staged.join(", ")}. Nothing is on disk until the run is approved.`,
+          );
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          writeErrors.push(`lsp_rename ${path}: ${message}`);
+          return toolResult(`Error: ${message}`, true);
         }
       },
     },
@@ -1930,6 +2165,16 @@ export async function runEkoCoder(
               // Same affected-package selection as the session pipeline,
               // keyed off the edits staged so far in this run.
               changedFiles: workspace.stagedPaths,
+              // M6: same manifest-backed selection as the pipeline;
+              // fall back to the on-disk scan cache when the session
+              // did not pass one in.
+              scanManifest:
+                input.scanManifest ?? readScanManifest(join(input.root, ".jin", "cache")),
+              knownFiles:
+                input.knownFiles ??
+                Object.keys(
+                  input.scanManifest ?? readScanManifest(join(input.root, ".jin", "cache")),
+                ),
               timeoutMs: Math.max(input.commandTimeoutSeconds ?? 120, 180) * 1000,
             }),
           );
@@ -1939,8 +2184,9 @@ export async function runEkoCoder(
             return `[${check.status.toUpperCase()}] ${check.name}${detail ? `:\n${detail}` : ""}`;
           });
           const failed = checks.filter((check) => check.status === "fail").length;
+          const passed = checks.filter((check) => check.status === "pass").length;
           return toolResult(
-            `${checks.length - failed}/${checks.length} checks passed.\n\n${lines.join("\n\n")}`,
+            `${passed}/${checks.length} checks passed (${failed} failed, ${checks.length - passed - failed} skipped — skips are not passes).\n\n${lines.join("\n\n")}`,
             failed > 0,
           );
         } catch (error) {
@@ -2057,6 +2303,7 @@ export async function runEkoCoder(
     "architecture",
     "lsp_symbols",
     "lsp_diagnostics",
+    "lsp_rename",
     "search_code",
     "todo_write",
     "todo_read",
@@ -2244,10 +2491,8 @@ export async function runEkoCoder(
           } else if (message.type === "agent_start") {
             input.onProgress?.("Eko: agent started");
           } else if (message.type === "finish" && "usage" in message && message.usage) {
-            input.onUsage?.({
-              promptTokens: Number(message.usage.promptTokens ?? 0),
-              completionTokens: Number(message.usage.completionTokens ?? 0),
-            });
+            const usage = ekoUsageOf(message.usage);
+            if (usage) input.onUsage?.(usage);
           }
         },
       },

@@ -3,8 +3,12 @@ import {
   acceleratorFromKeyEvent,
   formatAccelerator,
   keybindingConflicts,
+  keybindingsExportPayload,
   matchesAccelerator,
   normalizeAccelerator,
+  normalizeKeybindingOverrides,
+  parseKeybindingsExport,
+  reservedAcceleratorReason,
   resolveKeybindings,
 } from "./keybindings";
 
@@ -127,5 +131,43 @@ describe("keybindings", () => {
       "CmdOrCtrl+Shift+P",
     );
     expect(acceleratorFromKeyEvent({ key: "p" }, "other")).toBeNull();
+  });
+});
+
+describe("composer commands, system-reserved chords, import/export (A batch)", () => {
+  it("defaults send/stop/toggle-mode and resolves rebinds", () => {
+    const resolved = resolveKeybindings({});
+    expect(resolved.sendMessage).toBe("CmdOrCtrl+Enter");
+    expect(resolved.stopAgent).toBe("CmdOrCtrl+.");
+    expect(resolved.toggleMode).toBe("CmdOrCtrl+Shift+M");
+    expect(resolved.approve).toBe("CmdOrCtrl+Shift+Enter");
+    const rebound = resolveKeybindings({ stopAgent: "CmdOrCtrl+Shift+.", sendMessage: null });
+    expect(rebound.stopAgent).toBe("CmdOrCtrl+Shift+.");
+    expect(rebound.sendMessage).toBeNull();
+    expect(
+      matchesAccelerator({ key: ".", code: "Period", ctrlKey: true }, rebound.stopAgent, "other"),
+    ).toBe(false);
+  });
+
+  it("refuses system-reserved chords in normalize/import", () => {
+    expect(reservedAcceleratorReason("CmdOrCtrl+Q")).toContain("quit");
+    expect(reservedAcceleratorReason("Command+Space")).toContain("Spotlight");
+    expect(reservedAcceleratorReason("CmdOrCtrl+K")).toBeNull();
+    expect(normalizeKeybindingOverrides({ scan: "CmdOrCtrl+Q", approve: "Alt+F4" })).toEqual({});
+    expect(resolveKeybindings({ scan: "CmdOrCtrl+W" }).scan).toBe("CmdOrCtrl+Shift+S");
+  });
+
+  it("round-trips export/import and refuses foreign JSON", () => {
+    const payload = keybindingsExportPayload({ scan: "CmdOrCtrl+Shift+G", stopAgent: null });
+    expect(parseKeybindingsExport(payload)).toEqual({
+      scan: "CmdOrCtrl+Shift+G",
+      stopAgent: null,
+    });
+    expect(parseKeybindingsExport({ scan: "CmdOrCtrl+Shift+G", bogus: "CmdOrCtrl+X" })).toEqual({
+      scan: "CmdOrCtrl+Shift+G",
+    });
+    expect(parseKeybindingsExport({ app: "other", keybindings: {} })).toBeNull();
+    expect(parseKeybindingsExport("junk")).toBeNull();
+    expect(parseKeybindingsExport({ unrelated: true })).toBeNull();
   });
 });

@@ -156,18 +156,21 @@ describe("runSmokeCheck HTTP probe", () => {
     expect(check.detail).not.toContain("answered 204");
   });
 
-  it("skips the HTTP probe under sandbox network isolation and says so", async () => {
-    if (process.platform !== "linux") return;
-    const root = fixture({ start: serverScript(200) });
-    const check = await runSmokeCheck(root, {
-      probeMs: 1_200,
-      sandbox: true,
-      networkIsolation: "unshare",
-    });
-    // Either unshare works (pass, HTTP skipped) or it is unavailable on
-    // this machine (launch failure) — never a false no-HTTP verdict.
-    if (check.status === "pass") {
-      expect(check.detail).toContain("HTTP probe skipped");
-    }
-  });
+  // L7: non-Linux reports a real skip, not a fake pass.
+  it.skipIf(process.platform !== "linux")(
+    "skips the HTTP probe under sandbox network isolation and says so",
+    async () => {
+      const root = fixture({ start: serverScript(200) });
+      const check = await runSmokeCheck(root, {
+        probeMs: 1_200,
+        sandbox: true,
+        networkIsolation: "unshare",
+      });
+      // Either unshare works (pass, HTTP skipped) or it is unavailable on
+      // this machine (launch failure) — never a false no-HTTP verdict.
+      if (check.status === "pass") {
+        expect(check.detail).toContain("HTTP probe skipped");
+      }
+    },
+  );
 });

@@ -36,16 +36,47 @@ export interface UpdateServiceOptions {
 const SUPPORTED_PLATFORMS: ReadonlySet<NodeJS.Platform> = new Set(["win32", "darwin", "linux"]);
 
 /**
- * Normalize an update feed. Only HTTP(S) is accepted; empty input means "use
- * the app-update.yml bundled by electron-builder".
+ * Normalize an update feed — same policy for Settings and the
+ * JIN_UPDATE_FEED_URL env override (audit M22: env used to bypass the
+ * https rule). https anywhere, http only for loopback, no embedded
+ * credentials. Empty/invalid means "use the bundled app-update.yml".
  */
 export function normalizeFeedUrl(value: string | null | undefined): string | null {
   const raw = value?.trim();
   if (!raw) return null;
   try {
     const url = new URL(raw);
-    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    const loopback = ["localhost", "127.0.0.1", "::1"].includes(url.hostname);
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) return null;
+    if (url.username || url.password) return null;
     return url.toString().replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve a feed-yml download entry to an absolute https URL on the feed
+ * origin. Relative filenames (the normal electron-builder shape) resolve
+ * against the feed; absolute URLs must be https and same-origin, anything
+ * else (file:, custom schemes, cross-origin) is refused — the result is
+ * handed to shell.openExternal (audit M22).
+ */
+export function resolveFeedDownloadUrl(
+  feedUrl: string | null,
+  entry: string | null,
+): string | null {
+  if (!feedUrl || !entry) return null;
+  try {
+    const feed = new URL(feedUrl.endsWith("/") ? feedUrl : `${feedUrl}/`);
+    const resolved = new URL(entry, feed);
+    const loopback = ["localhost", "127.0.0.1", "::1"].includes(resolved.hostname);
+    if (resolved.protocol !== "https:" && !(resolved.protocol === "http:" && loopback)) {
+      return null;
+    }
+    if (resolved.username || resolved.password) return null;
+    if (resolved.origin !== feed.origin) return null;
+    return resolved.toString();
   } catch {
     return null;
   }
@@ -292,7 +323,9 @@ export class UpdateService {
           });
         const updater = await load();
         updater.autoDownload = false;
-        updater.autoInstallOnAppQuit = true;
+        // No silent install-on-quit: installing is an explicit user action
+        // (audit M22).
+        updater.autoInstallOnAppQuit = false;
         updater.forceDevUpdateConfig = !this.options.packaged;
         this.updater = updater;
         this.bind(updater);
@@ -438,7 +471,15 @@ export class UpdateService {
     try {
       const fetchText =
         this.options.fetchText ??
-        ((value: string) => fetch(value).then((response) => response.text()));
+        (async (value: string) => {
+          // No redirect following (https->http downgrade), status checked,
+          // body bounded.
+          const response = await fetch(value, { redirect: "error" });
+          if (!response.ok) throw new Error(`Update feed returned HTTP ${response.status}`);
+          const text = await response.text();
+          if (text.length > 1_000_000) throw new Error("Update feed response too large");
+          return text;
+        });
       const text = await fetchText(url);
       const { version, downloadUrl, totalBytes } = parseFeedYml(text);
       if (!version) {
@@ -457,7 +498,7 @@ export class UpdateService {
         this.setStatus("available", {
           availableVersion: version,
           manual: true,
-          downloadUrl,
+          downloadUrl: resolveFeedDownloadUrl(this.feedUrl, downloadUrl),
           total: totalBytes,
           percent: null,
           message: null,
@@ -502,8 +543,12 @@ export class UpdateService {
    */
   install(openExternal?: (url: string) => void): boolean {
     if (this.state.status === "available" && this.state.downloadUrl) {
+      // Re-validate at hand-off time: only https/loopback same-feed URLs
+      // may reach the OS protocol handler.
+      const safe = resolveFeedDownloadUrl(this.feedUrl, this.state.downloadUrl);
+      if (!safe) return false;
       if (openExternal) {
-        openExternal(this.state.downloadUrl);
+        openExternal(safe);
         return true;
       }
       this.publish({

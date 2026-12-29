@@ -47,6 +47,8 @@ export interface TokenBudgetSnapshot {
   cachedPromptTokens: number;
   calls: number;
   remainingTokens: number;
+  /** Tokens held by in-flight calls (reserved, not yet recorded). */
+  reservedTokens: number;
   exceeded: boolean;
   /** 0..1+ share of the budget consumed. */
   ratio: number;
@@ -61,6 +63,7 @@ export class TokenBudget {
   private completionTokens = 0;
   private cachedPromptTokens = 0;
   private calls = 0;
+  private reservedTokens = 0;
   private exceededAtCall: number | null = null;
 
   constructor(readonly limitTokens: number = DEFAULT_IMPLEMENT_TOKEN_BUDGET) {
@@ -78,7 +81,31 @@ export class TokenBudget {
   }
 
   get remainingTokens(): number {
-    return Math.max(0, this.limitTokens - this.usedTokens);
+    return Math.max(0, this.limitTokens - this.usedTokens - this.reservedTokens);
+  }
+
+  get reserved(): number {
+    return this.reservedTokens;
+  }
+
+  /**
+   * Reserve an in-flight call's estimated tokens BEFORE it starts, so
+   * parallel workers cannot each pass a pre-flight check against the same
+   * remaining budget and collectively overshoot by whole calls (H14).
+   * Throws when used + reserved + estimate would cross the limit.
+   * Returns an idempotent release; call it when the call settles (its
+   * real usage is recorded separately via record()).
+   */
+  reserve(estimatedTokens: number): () => void {
+    this.assertCanSpend(estimatedTokens);
+    const held = counter(estimatedTokens);
+    this.reservedTokens += held;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.reservedTokens = Math.max(0, this.reservedTokens - held);
+    };
   }
 
   /**
@@ -108,10 +135,10 @@ export class TokenBudget {
     }
     if (
       estimatedNextCallTokens !== undefined &&
-      this.usedTokens + counter(estimatedNextCallTokens) > this.limitTokens
+      this.usedTokens + this.reservedTokens + counter(estimatedNextCallTokens) > this.limitTokens
     ) {
       throw new TokenBudgetExceededError(
-        this.usedTokens + counter(estimatedNextCallTokens),
+        this.usedTokens + this.reservedTokens + counter(estimatedNextCallTokens),
         this.limitTokens,
       );
     }
@@ -126,6 +153,7 @@ export class TokenBudget {
       cachedPromptTokens: this.cachedPromptTokens,
       calls: this.calls,
       remainingTokens: this.remainingTokens,
+      reservedTokens: this.reservedTokens,
       exceeded: this.exceeded,
       ratio: this.usedTokens / this.limitTokens,
     };

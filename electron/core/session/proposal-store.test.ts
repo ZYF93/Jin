@@ -49,13 +49,34 @@ describe("code baseline drift detection", () => {
   });
 });
 
+const emptySnapshot = {
+  schemaVersion: 1,
+  nodes: {},
+  edges: {},
+  intents: {},
+  touches: {},
+  versions: {},
+  decisions: {},
+  implementations: {},
+  lastRecordId: null,
+  recordCount: 0,
+};
 const persisted = {
   id: "v1",
-  intent: { id: "i1", versionId: "v1", title: "T", goal: "G", tasks: [], nodeIntents: [] },
+  intent: {
+    id: "i1",
+    versionId: "v1",
+    title: "T",
+    goal: "G",
+    tasks: [],
+    nodeIntents: [],
+    author: { kind: "human", id: "u1", name: "U" },
+    createdAt: "2026-01-01T00:00:00.000Z",
+  },
   ops: [],
   touches: [],
-  baseSnapshot: { nodes: {} },
-  targetSnapshot: { nodes: {} },
+  baseSnapshot: emptySnapshot,
+  targetSnapshot: emptySnapshot,
   baseHash: "base-1",
   targetHash: "target-1",
   diffHash: "diff-1",
@@ -235,5 +256,29 @@ describe("buildRevisionContext / buildRejectedContext (mid-change 13)", () => {
     expect(context).toContain("wrong module entirely");
     expect(context).toContain("Do not regenerate the same plan");
     expect(context).toContain("Wire button");
+  });
+});
+
+describe("H16 deep proposal validation", () => {
+  it("inner shape damage is corrupt (null), not a restore that throws later", () => {
+    const noTasks = {
+      ...persisted,
+      intent: { ...persisted.intent, tasks: undefined },
+    };
+    expect(parseProposalFile(serializeProposalFile(noTasks))).toBeNull();
+    const noVersions = {
+      ...persisted,
+      baseSnapshot: { ...emptySnapshot, versions: undefined },
+    };
+    expect(parseProposalFile(serializeProposalFile(noVersions))).toBeNull();
+    const badOp = { ...persisted, ops: [{ op: "node.add", node: { id: "n1" } }] };
+    expect(parseProposalFile(serializeProposalFile(badOp))).toBeNull();
+    const badTask = {
+      ...persisted,
+      intent: { ...persisted.intent, tasks: [{ id: "t1", title: "x", status: "bogus" }] },
+    };
+    expect(parseProposalFile(serializeProposalFile(badTask))).toBeNull();
+    // The well-formed fixture still round-trips.
+    expect(parseProposalFile(serializeProposalFile(persisted))?.id).toBe("v1");
   });
 });

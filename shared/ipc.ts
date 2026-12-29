@@ -14,9 +14,12 @@ import type {
 import type { Language } from "./i18n";
 import type { WaitProgress, WorkerStreamSection } from "./wait-progress";
 import type { ProposalRevisionDiff } from "./plan-revision-diff";
-import type { ConstraintState } from "./constraints";
+import type { ConstraintRule, ConstraintState } from "./constraints";
 import type { AcceptanceReport } from "./acceptance-report";
 import type { KeybindingOverrides } from "./keybindings";
+import type { ArchEditSet } from "./arch-edit";
+import type { ArchHealth, ArchHealthTrendPoint } from "./arch-health";
+import type { DocumentHealthReport } from "./document-health";
 
 export type { KeybindingCommand, KeybindingOverrides, Keybindings } from "./keybindings";
 
@@ -75,6 +78,14 @@ export interface ProviderSettings {
   inputPricePerMillion?: number;
   /** Optional USD price per million completion tokens, used for local cost metrics. */
   outputPricePerMillion?: number;
+  /**
+   * Optional USD price per million prompt-cache READ tokens. Absent =
+   * unconfigured: cached tokens bill at the input rate and no savings are
+   * claimed (never invent a discount). 0 is a real price (free reads).
+   */
+  cacheReadPricePerMillion?: number;
+  /** Optional USD price per million prompt-cache WRITE tokens; absent = input rate. */
+  cacheWritePricePerMillion?: number;
   /** Optional JSON web-search endpoint (Brave/Tavily/SearXNG) for the web_search tool. */
   searchEndpoint?: string;
   /** API key sent as Bearer to the search endpoint, stored like the provider key. */
@@ -130,6 +141,18 @@ export interface ProviderProfile {
   hasApiKey: boolean;
 }
 
+/**
+ * Explicit per-tier model mapping for phase routing (batch B item 3).
+ * Empty string = use the main provider model for that tier. Cheap runs
+ * facet/summary/repair/acceptance, standard scan-L1/readonly, strong
+ * plan/scan-L0/implement. Same endpoint/key; only the model name moves.
+ */
+export interface ModelTierModels {
+  cheap: string;
+  standard: string;
+  strong: string;
+}
+
 export interface AppSettings {
   /** Interface and native-menu language. WAL content keeps its authored language. */
   language: Language;
@@ -166,6 +189,27 @@ export interface AppSettings {
      */
     smokeTest: "off" | "auto";
     /**
+     * Pixel-baseline diff during frontend verification. "warn" (default)
+     * compares against committed baselines and reports over-threshold
+     * diffs without failing; "hard" gates (needs a threshold in
+     * .jin/frontend-verify.json); "off" skips the layer. A project
+     * config pixelDiff.mode overrides this when present.
+     */
+    pixelDiffMode: "off" | "warn" | "hard";
+    /**
+     * One-shot: the next frontend verification records fresh pixel
+     * baselines instead of comparing (only when that run passes), then
+     * Jin clears this flag. Set from Settings "update baselines".
+     */
+    pixelUpdateBaselines: boolean;
+    /**
+     * Vision-model judging of frontend screenshots. "auto" (default)
+     * judges only when the model preset is known vision-capable; "on"
+     * forces judging (for vision models Jin does not know); "off" never
+     * sends screenshots to a model.
+     */
+    visionVerify: "auto" | "on" | "off";
+    /**
      * Restricted execution for agent shell commands and project checks:
      * environment whitelist (secret-looking variables stripped), HOME/TMPDIR
      * redirected into the workspace, best-effort network isolation where the
@@ -192,6 +236,12 @@ export interface AppSettings {
     scanEstimateNotice: boolean;
     /** Show used/budget tokens in scan progress. */
     scanProgressTokens: boolean;
+    /** Per-tier phase-routing models; empty tier = main model. */
+    modelTiers?: ModelTierModels;
+    /** Hard token budget for one implementation run (default 2,000,000). */
+    implementationTokenBudget?: number;
+    /** USD budget for one implementation run; 0/absent = unset. */
+    implementationBudgetUsd?: number;
   };
   identity: {
     actorId: string;
@@ -204,6 +254,11 @@ export interface AppSettings {
     fontScale: number;
     /** Shortcut overrides by command id; absent = default, null = unbound. */
     keybindings: KeybindingOverrides;
+    /**
+     * System notification + Dock/taskbar badge when a long agent task
+     * (>=30s) finishes while the window is unfocused. Default on.
+     */
+    taskNotifications: boolean;
   };
   updates: {
     /** Check the configured feed shortly after launch. */
@@ -217,6 +272,7 @@ export interface AppSettings {
    * saves are refused until the user fixes it or resets to defaults.
    */
   storageWarning?: string | null;
+  secretStorage?: { encrypted: boolean; backend?: string | null; warning?: string | null };
 }
 
 export interface SettingsPatch {
@@ -235,6 +291,10 @@ export interface SettingsPatch {
   providerInputPrice?: number;
   /** USD per million completion tokens. */
   providerOutputPrice?: number;
+  /** USD per million cache-read tokens; null clears back to unconfigured. */
+  providerCacheReadPrice?: number | null;
+  /** USD per million cache-write tokens; null clears back to unconfigured. */
+  providerCacheWritePrice?: number | null;
   /** JSON web-search endpoint for the agent's web_search tool. */
   providerSearchEndpoint?: string;
   /** Omit to leave unchanged; pass null to delete the stored search key. */
@@ -260,6 +320,10 @@ export interface SettingsPatch {
   agentSmokeTest?: "off" | "auto";
   /** Restricted execution (env whitelist + best-effort network isolation). */
   agentSandbox?: boolean;
+  agentPixelDiffMode?: "off" | "warn" | "hard";
+  agentPixelUpdateBaselines?: boolean;
+  agentVisionVerify?: "auto" | "on" | "off";
+  uiTaskNotifications?: boolean;
   agentMaxSteps?: number;
   agentRepairRounds?: number;
   agentCommandTimeoutSeconds?: number;
@@ -268,6 +332,10 @@ export interface SettingsPatch {
   agentL0MaxAttempts?: number;
   agentScanEstimateNotice?: boolean;
   agentScanProgressTokens?: boolean;
+  /** Patch one or more tier models (empty string clears back to main). */
+  agentModelTiers?: Partial<ModelTierModels>;
+  agentImplementationTokenBudget?: number;
+  agentImplementationBudgetUsd?: number;
   uiFontScale?: number;
   /** Replace saved provider profiles wholesale (config import; keys never travel). */
   importProviderProfiles?: ProviderProfile[];
@@ -437,6 +505,29 @@ export interface ScanStatus {
   firstScanComplete: boolean;
   /** Unified waiting model while scanning (stage + batch x/y + elapsed). */
   progress?: WaitProgress | null;
+  /**
+   * Architecture-vs-code drift verdict from the last structural scan
+   * (batch B item 5). Present whenever drift is not fresh — including
+   * minor, which used to be recorded silently. The banner offers an
+   * incremental rescan of `scopeFiles`; that rescan still passes the
+   * L0 hard gate, it only narrows which units are re-described.
+   */
+  drift?: ArchitectureDriftBanner | null;
+}
+
+/** Renderer-facing drift summary (full verdict stays in the session). */
+export interface ArchitectureDriftBanner {
+  severity: "minor" | "major" | "stale";
+  recommendation: "incremental" | "full";
+  warning: string;
+  orphanedNodes: number;
+  missingSymbols: number;
+  uncoveredFiles: number;
+  changedFiles: number;
+  /** Incremental rescan scope: files/nodes/modules to revisit. */
+  scopeFiles: string[];
+  scopeNodeIds: string[];
+  scopeModuleIds: string[];
 }
 
 export type LspAvailability = "available" | "missing" | "unknown";
@@ -496,6 +587,36 @@ export interface McpServerConfig {
   url?: string;
   transport?: "stdio" | "http" | "sse";
   disabled?: boolean;
+  headers?: Record<string, string>;
+  auth?: {
+    type?: "oauth";
+    authorizationUrl?: string;
+    tokenUrl?: string;
+    clientId?: string;
+    scopes?: string[];
+    redirectUri?: string;
+  };
+}
+
+export interface McpResourceInfo {
+  uri: string;
+  name: string;
+  description: string;
+  mimeType: string;
+}
+
+export interface McpPromptInfo {
+  name: string;
+  description: string;
+  arguments: Array<{ name: string; description: string; required: boolean }>;
+}
+
+export interface McpHealth {
+  state: "unknown" | "healthy" | "degraded" | "down" | "unauthorized";
+  lastOkAt: string | null;
+  lastError: string | null;
+  consecutiveFailures: number;
+  nextRetryAt: string | null;
 }
 
 export type McpConfigScope = "user" | "project";
@@ -527,6 +648,15 @@ export interface McpServerInfo {
   status: "configured" | "ready" | "error" | "disabled";
   tools: string[];
   error: string | null;
+  /** resources/list snapshot (item 34); empty when unsupported/unrefreshed. */
+  resources?: McpResourceInfo[];
+  /** prompts/list snapshot (item 34). */
+  prompts?: McpPromptInfo[];
+  /** Initialize capability keys, e.g. ["prompts", "resources", "tools"]. */
+  capabilities?: string[];
+  health?: McpHealth;
+  /** True when an OAuth token is stored for this server (value never leaves main). */
+  oauthAuthorized?: boolean;
 }
 
 export interface SkillInfo {
@@ -534,6 +664,29 @@ export interface SkillInfo {
   description: string;
   scope: "project" | "user";
   path: string;
+  /** D35: from skill.json manifest when present. */
+  version?: string | null;
+  /** D35: Ed25519-signed bundle (unsigned still installs, default approval). */
+  signed?: boolean;
+}
+export interface DevServerStateInfo {
+  root: string;
+  command: string | null;
+  status: "stopped" | "starting" | "running" | "exited" | "error";
+  pid: number | null;
+  port: number | null;
+  previewUrl: string | null;
+  startedAt: string | null;
+  exitCode: number | null;
+  logs: string[];
+}
+export interface SkillInstallResultInfo {
+  name: string;
+  version: string | null;
+  signed: boolean;
+  verified: boolean;
+  path: string;
+  replacedVersion: string | null;
 }
 
 export interface McpCallResult {
@@ -624,6 +777,38 @@ export interface UsageMetrics {
   cachedPromptTokens?: number;
   /** Prompt tokens written to provider prompt cache (subset of promptTokens). */
   cacheWriteTokens?: number;
+  /** cachedPromptTokens / promptTokens, 0..1; null when no prompt tokens. */
+  cacheHitRate?: number | null;
+  /**
+   * USD saved by cache reads vs the input rate, summed at record time.
+   * Only counts calls recorded while a cache-read price was configured.
+   */
+  cacheSavingsUsd?: number;
+}
+
+/**
+ * Live sandbox isolation state for the settings toggle: what a sandboxed
+ * command would actually get on this machine. `degraded` = the toggle is
+ * on but at least one axis fell back to "none" (fail-open), e.g. Windows
+ * without a native helper — the UI must warn instead of showing bare ON.
+ */
+export interface SandboxStatusInfo {
+  enabled: boolean;
+  networkIsolation: string;
+  filesystemIsolation: string;
+  readIsolation: string;
+  degraded: boolean;
+  warning: string | null;
+}
+
+/** Redacted diagnostics bundle preview (same content export writes). */
+export interface DiagnosticsPreview {
+  fileName: string;
+  /** Pretty-printed redacted JSON, exactly what export would save. */
+  json: string;
+  /** Top-level section names present in the bundle. */
+  sections: string[];
+  bytes: number;
 }
 
 /**
@@ -696,12 +881,32 @@ export const EMPTY_DELIVERY_METRICS: DeliveryMetrics = {
   since: null,
 };
 
+/** One metrics suggestion (batch B item 32). Suggestion only — never auto-applied. */
+export interface MetricsInsight {
+  id: string;
+  kind: "model-selection" | "budget" | "delivery" | "insufficient-data";
+  severity: "info" | "warn";
+  message: string;
+  /** Sample behind the conclusion. */
+  sampleSize: number;
+  /** Minimum sample the conclusion required. */
+  minimumSample: number;
+}
+
+export interface MetricsInsights {
+  suggestions: MetricsInsight[];
+  sampleSizes: { completedTasks: number; scans: number; modelsWithMinSample: number };
+  minimumSamples: { tasks: number; modelTasks: number; scans: number };
+}
+
 export interface ProjectMetrics {
   approval: ApprovalMetrics;
   drift: DriftMetrics;
   reuse: ReuseMetrics;
   usage: UsageMetrics;
   delivery: DeliveryMetrics;
+  /** Closed-loop suggestions with sample sizes (item 32). */
+  insights?: MetricsInsights;
 }
 
 export type AgentPhase = "idle" | "planning" | "answering" | "implementing" | "verifying" | "error";
@@ -869,6 +1074,22 @@ export interface ProposalView {
    * implementation enforces — the review UI must not under-report it.
    */
   authorizedPaths: string[];
+  /**
+   * Pre-implementation cost estimate shown at review (batch B item 33):
+   * token range, USD only when prices are known, over-budget flagged
+   * before approval instead of discovered mid-run.
+   */
+  costEstimate?: {
+    estimatedTokens: number;
+    lowTokens: number;
+    highTokens: number;
+    estimatedCostUsd: number | null;
+    priceKnown: boolean;
+    overTokenBudget: boolean;
+    overUsdBudget: boolean;
+    basis: string[];
+    summary: string;
+  } | null;
   /** Version ordinal this proposal will take, from its base snapshot. */
   ordinal: number;
 }
@@ -954,7 +1175,7 @@ export interface AppState {
   rag: {
     vectorizer: "bge" | "feature-hash";
     degraded: boolean;
-    reason: "missing" | "lfs-pointer" | "too-small" | "load-failed" | null;
+    reason: "missing" | "lfs-pointer" | "too-small" | "invalid-onnx" | "load-failed" | null;
   };
 }
 
@@ -1026,6 +1247,80 @@ export type JinEvent =
  * The only IPC surface between the renderer and the main process. Keep these
  * names stable: preload exposes them as the typed `window.jin` bridge.
  */
+/** Item 7: PR/issue import preview (editable before confirm). */
+export interface ImportPreviewInfo {
+  previewId: string;
+  kind: "issue" | "pull";
+  owner: string;
+  repo: string;
+  number: number;
+  url: string;
+  author: string;
+  state: string;
+  labels: string[];
+  title: string;
+  goal: string;
+  acceptance: string[];
+  files: string[];
+  source: string;
+  hasToken: boolean;
+}
+
+export interface ImportConfirmDraft {
+  title: string;
+  goal: string;
+  acceptance: string[];
+  files: string[];
+}
+
+/** Item 8: git worktree task. */
+export interface WorktreeInfo {
+  path: string;
+  branch: string | null;
+  head: string | null;
+  isMain: boolean;
+  locked: boolean;
+  dirty: boolean | null;
+  taskTitle: string | null;
+}
+
+/** Item 30/38 reports are defined in their shared modules; re-exported here. */
+export type { DocumentHealthReport } from "./document-health";
+export type { ArchHealth, ArchHealthTrendPoint } from "./arch-health";
+export type { ArchEditSet } from "./arch-edit";
+
+/** Item 37: cross-project user profile views (no code content, ever). */
+export interface UserProfileInfo {
+  constraints: ConstraintRule[];
+  preferences: Array<{
+    id: string;
+    text: string;
+    status: "pending" | "confirmed";
+    evidence: string;
+    observations: number;
+    updatedAt: string;
+  }>;
+  projects: Array<{
+    root: string;
+    name: string;
+    shareCode: boolean;
+    nodeCount: number;
+    updatedAt: string;
+  }>;
+  corruptError: string | null;
+}
+
+export interface CrossProjectHit {
+  projectRoot: string;
+  projectName: string;
+  nodeName: string;
+  level: string;
+  kind: string;
+  responsibility: string;
+  file?: string;
+  score: number;
+}
+
 export const IPC_CHANNELS = {
   getState: "jin:get-state",
   openProject: "jin:open-project",
@@ -1033,6 +1328,8 @@ export const IPC_CHANNELS = {
   closeProject: "jin:close-project",
   openNewWindow: "jin:open-new-window",
   exportDiagnostics: "jin:export-diagnostics",
+  previewDiagnostics: "jin:preview-diagnostics",
+  getSandboxStatus: "jin:get-sandbox-status",
   chooseProjectDirectory: "jin:choose-project-directory",
   refresh: "jin:refresh",
   scan: "jin:scan",
@@ -1072,6 +1369,10 @@ export const IPC_CHANNELS = {
   saveGlobalAgentsMd: "jin:save-global-agents-md",
   getTools: "jin:get-tools",
   refreshTools: "jin:refresh-tools",
+  installSkill: "jin:install-skill",
+  devServerState: "jin:dev-server-state",
+  devServerStart: "jin:dev-server-start",
+  devServerStop: "jin:dev-server-stop",
   mcpImportSources: "jin:mcp-import-sources",
   mcpReadImport: "jin:mcp-read-import",
   mcpImport: "jin:mcp-import",
@@ -1087,6 +1388,30 @@ export const IPC_CHANNELS = {
   searchCode: "jin:search-code",
   listModels: "jin:list-models",
   mcpCall: "jin:mcp-call",
+  importPreview: "jin:import-preview",
+  importConfirm: "jin:import-confirm",
+  githubTokenStatus: "jin:github-token-status",
+  setGithubToken: "jin:set-github-token",
+  worktreeList: "jin:worktree-list",
+  worktreeCreateTask: "jin:worktree-create-task",
+  worktreeRemove: "jin:worktree-remove",
+  proposeArchitectureEdit: "jin:propose-architecture-edit",
+  documentHealth: "jin:document-health",
+  archHealth: "jin:arch-health",
+  mcpResources: "jin:mcp-resources",
+  mcpReadResource: "jin:mcp-read-resource",
+  mcpPrompts: "jin:mcp-prompts",
+  mcpGetPrompt: "jin:mcp-get-prompt",
+  mcpOauthStart: "jin:mcp-oauth-start",
+  mcpOauthComplete: "jin:mcp-oauth-complete",
+  userProfile: "jin:user-profile",
+  userConstraintAdd: "jin:user-constraint-add",
+  userConstraintToggle: "jin:user-constraint-toggle",
+  userConstraintDelete: "jin:user-constraint-delete",
+  preferenceConfirm: "jin:preference-confirm",
+  preferenceReject: "jin:preference-reject",
+  crossProjectSearch: "jin:cross-project-search",
+  crossProjectShareCode: "jin:cross-project-share-code",
   undoImplementation: "jin:undo-implementation",
   cancelVersion: "jin:cancel-version",
   deleteChatMessage: "jin:delete-chat-message",
@@ -1146,15 +1471,21 @@ export interface ToolAuditEntry {
 export interface JinBridge {
   getState(): Promise<AppState>;
   openProject(path?: string): Promise<AppState>;
+  /** D15: absolute path of a dropped File (sandboxed preload webUtils). */
+  getPathForFile(file: File): string;
   createProject(): Promise<AppState>;
   closeProject(): Promise<AppState>;
   /** Open another window with its own parallel project session (batch 18). */
   openNewWindow(): Promise<void>;
   /** Export a redacted diagnostics bundle; returns the saved path or null. */
   exportDiagnostics(): Promise<string | null>;
+  /** Preview the exact redacted bundle export would write, without saving. */
+  previewDiagnostics(): Promise<DiagnosticsPreview>;
+  /** Live sandbox isolation levels for this machine/project (fail-open signal). */
+  getSandboxStatus(): Promise<SandboxStatusInfo>;
   chooseProjectDirectory(): Promise<string | null>;
   refresh(): Promise<AppState>;
-  scan(): Promise<AppState>;
+  scan(options?: { incremental?: boolean }): Promise<AppState>;
   /** Re-run the LLM description over units the last semantic pass could not refine. */
   retrySemantic(): Promise<AppState>;
   /** Explicitly proceed with an incomplete architecture (still marked incomplete). */
@@ -1232,6 +1563,11 @@ export interface JinBridge {
   saveGlobalAgentsMd(content: string): Promise<{ path: string }>;
   getTools(): Promise<ToolsInfo>;
   refreshTools(): Promise<ToolsInfo>;
+  /** D35: install/update a skill bundle (dialog when path omitted). */
+  installSkill(path?: string): Promise<SkillInstallResultInfo | null>;
+  devServerState(): Promise<DevServerStateInfo | null>;
+  devServerStart(command?: string): Promise<DevServerStateInfo | null>;
+  devServerStop(): Promise<DevServerStateInfo | null>;
   /** The foreign MCP config files Jin can import from. */
   mcpImportSources(): Promise<McpImportSourceInfo[]>;
   /** Read one import source's servers (preview, no write). */
@@ -1261,6 +1597,34 @@ export interface JinBridge {
   /** Fetch model ids and capability hints from the configured provider. */
   listModels(request: ProviderModelRequest): Promise<ProviderModelCatalog>;
   mcpCall(server: string, tool: string, args?: Record<string, unknown>): Promise<McpCallResult>;
+  importPreview(ref: string): Promise<ImportPreviewInfo>;
+  importConfirm(previewId: string, draft: ImportConfirmDraft): Promise<AppState>;
+  githubTokenStatus(): Promise<{ hasToken: boolean }>;
+  setGithubToken(token: string | null): Promise<{ hasToken: boolean }>;
+  worktreeList(): Promise<WorktreeInfo[]>;
+  worktreeCreateTask(title: string): Promise<WorktreeInfo>;
+  worktreeRemove(path: string, force?: boolean): Promise<WorktreeInfo[]>;
+  proposeArchitectureEdit(edits: ArchEditSet): Promise<AppState>;
+  documentHealth(): Promise<DocumentHealthReport>;
+  archHealth(): Promise<{
+    health: ArchHealth;
+    trend: ArchHealthTrendPoint[];
+    warning: string | null;
+  }>;
+  mcpResources(server: string): Promise<McpResourceInfo[]>;
+  mcpReadResource(server: string, uri: string): Promise<unknown>;
+  mcpPrompts(server: string): Promise<McpPromptInfo[]>;
+  mcpGetPrompt(server: string, name: string, args?: Record<string, string>): Promise<unknown>;
+  mcpOauthStart(server: string): Promise<{ authorizationUrl: string; redirectUri: string }>;
+  mcpOauthComplete(server: string, callbackUrl: string): Promise<ToolsInfo>;
+  userProfile(): Promise<UserProfileInfo>;
+  userConstraintAdd(draft: ConstraintRuleDraft): Promise<UserProfileInfo>;
+  userConstraintToggle(id: string, enabled: boolean): Promise<UserProfileInfo>;
+  userConstraintDelete(id: string): Promise<UserProfileInfo>;
+  preferenceConfirm(id: string): Promise<UserProfileInfo>;
+  preferenceReject(id: string): Promise<UserProfileInfo>;
+  crossProjectSearch(query: string): Promise<CrossProjectHit[]>;
+  crossProjectShareCode(root: string, shareCode: boolean): Promise<UserProfileInfo>;
   undoImplementation(versionId?: string): Promise<AppState>;
   /** Cancel a pending-implementation version or roll back an implemented one. */
   cancelVersion(versionId: string): Promise<AppState>;

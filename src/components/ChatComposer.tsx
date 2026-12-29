@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import type { ChatMode, FileNode, ProviderModel, ReasoningEffort } from "../../shared/ipc";
 import { compactionThresholdTokens } from "../../shared/context-budget";
+import { matchesAccelerator, resolveKeybindings } from "../../shared/keybindings";
 import { MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES, selectAttachments } from "../../shared/chat";
 import { useT } from "../lib/i18n";
 import {
@@ -602,6 +603,43 @@ export function ChatComposer({
     const sent = await onSend(request, images.length ? images : undefined, sentMode);
     if (!sent) restore(t("chat.sendFailedKept"));
   };
+
+  // Rebindable composer chords (Settings > Shortcuts): send / stop /
+  // toggle mode. Plain Enter still sends (textarea handler below); these
+  // are additional chords that also work when focus is outside the
+  // textarea. IME composition and the settings recorder (which stops
+  // propagation in capture phase) never trigger them.
+  const submitRef = useRef(submit);
+  submitRef.current = submit;
+  const keybindings = app?.settings.ui.keybindings;
+  useEffect(() => {
+    const bindings = resolveKeybindings(keybindings);
+    const platform =
+      typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform)
+        ? ("darwin" as const)
+        : ("other" as const);
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (isImeComposing(event) || event.repeat) return;
+      if (matchesAccelerator(event, bindings.stopAgent, platform)) {
+        if (working && !cancelling) {
+          event.preventDefault();
+          onStop();
+        }
+        return;
+      }
+      if (matchesAccelerator(event, bindings.toggleMode, platform)) {
+        event.preventDefault();
+        setChatMode(projectRoot, mode === "change" ? "readonly" : "change");
+        return;
+      }
+      if (matchesAccelerator(event, bindings.sendMessage, platform)) {
+        event.preventDefault();
+        void submitRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [keybindings, working, cancelling, onStop, mode, projectRoot, setChatMode]);
 
   const readAsDataUrl = (file: File): Promise<string> =>
     new Promise((resolve) => {

@@ -180,7 +180,7 @@ interface JinStore {
   openNewWindow: () => Promise<void>;
   exportDiagnostics: () => Promise<void>;
   refresh: () => Promise<void>;
-  scan: () => Promise<void>;
+  scan: (options?: { incremental?: boolean }) => Promise<void>;
   /** Retry the LLM description over units the last semantic pass left structural. */
   retrySemantic: () => Promise<void>;
   acceptPartialScan: () => Promise<void>;
@@ -774,8 +774,8 @@ export const useJin = create<JinStore>((set, get) => {
       await execute(t("busy.refreshing"), () => window.jin.refresh());
     },
 
-    scan: async () => {
-      await execute(t("busy.scanning"), () => window.jin.scan());
+    scan: async (options) => {
+      await execute(t("busy.scanning"), () => window.jin.scan(options));
     },
 
     retrySemantic: async () => {

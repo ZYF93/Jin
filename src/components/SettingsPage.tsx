@@ -19,11 +19,24 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import type { AppSettings, ProviderModel, SettingsPatch, ToolAuditEntry } from "../../shared/ipc";
+import type {
+  AppSettings,
+  DiagnosticsPreview,
+  ProviderModel,
+  SandboxStatusInfo,
+  SettingsPatch,
+  ToolAuditEntry,
+} from "../../shared/ipc";
 import { useT } from "../lib/i18n";
 import { copyText, errorMessage, formatCount } from "../lib/utils";
 import { useJin } from "../state/useJin";
 import { ConstraintLibrarySection } from "./ConstraintLibrary";
+import {
+  SecretStorageWarning,
+  apiKeyStorageDescription,
+  secretStorageFromSettings,
+  type SecretStorageStatusInfo,
+} from "./SecretStorageWarning";
 import { KeybindingsGroup } from "./settings-keybindings";
 import {
   CommitNumber,
@@ -82,9 +95,11 @@ interface SectionProps {
   save: (patch: SettingsPatch) => void;
   /** Awaitable save for flows that must only report success after it lands. */
   saveAsync: (patch: SettingsPatch) => Promise<boolean>;
+  /** Secret-storage encryption status (H3); undefined until backend emits it. */
+  secretStorage?: SecretStorageStatusInfo;
 }
 
-function ModelSection({ settings, lang, save }: SectionProps) {
+function ModelSection({ settings, lang, save, secretStorage }: SectionProps) {
   const provider = settings.provider;
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [searchKeyDraft, setSearchKeyDraft] = useState("");
@@ -183,19 +198,7 @@ function ModelSection({ settings, lang, save }: SectionProps) {
         <Row
           lang={lang}
           title={L(lang, "API 密钥", "API key")}
-          desc={
-            provider.hasApiKey
-              ? L(
-                  lang,
-                  "已加密保存在本机（系统钥匙串），界面永不回显。填新值替换，清空并确认删除。",
-                  "Stored encrypted locally, never echoed. Type to replace; clear to delete.",
-                )
-              : L(
-                  lang,
-                  "尚未保存密钥。填入后失焦即加密保存，界面不回显。",
-                  "No key stored yet. It is encrypted on blur and never echoed.",
-                )
-          }
+          desc={apiKeyStorageDescription(provider.hasApiKey, secretStorage, lang)}
         >
           <span className="flex items-center gap-1.5">
             {provider.hasApiKey ? (
@@ -499,6 +502,52 @@ function ModelSection({ settings, lang, save }: SectionProps) {
             />
           </span>
         </Row>
+        <Row
+          lang={lang}
+          tag="new"
+          title={L(lang, "缓存价格（美元/百万 token）", "Cache prices (USD / 1M tokens)")}
+          desc={L(
+            lang,
+            "缓存读 / 缓存写。右侧标「未配置」时缓存 token 按输入价计、不报节省；填入价格（0=免费）后按缓存价记账并统计命中率与节省，「清除」回到未配置。Anthropic 协议会自动给长系统提示加 cache_control。",
+            "Cache read / write. While marked unconfigured, cached tokens bill at the input rate and no savings are claimed; enter prices (0 = free) to bill at cache rates and track hit rate + savings; Clear returns to unconfigured. Anthropic requests mark long system prompts with cache_control automatically.",
+          )}
+        >
+          <span className="flex items-center gap-1.5">
+            <CommitNumber
+              label={L(lang, "缓存读价格", "Cache read price")}
+              value={provider.cacheReadPricePerMillion ?? 0}
+              min={0}
+              max={10000}
+              step={0.01}
+              onCommit={(v) => save({ providerCacheReadPrice: v })}
+            />
+            <span className="text-[var(--faint)]">/</span>
+            <CommitNumber
+              label={L(lang, "缓存写价格", "Cache write price")}
+              value={provider.cacheWritePricePerMillion ?? 0}
+              min={0}
+              max={10000}
+              step={0.01}
+              onCommit={(v) => save({ providerCacheWritePrice: v })}
+            />
+            {provider.cacheReadPricePerMillion !== undefined ||
+            provider.cacheWritePricePerMillion !== undefined ? (
+              <button
+                type="button"
+                className="btn h-8 text-[11.5px]"
+                onClick={() =>
+                  save({ providerCacheReadPrice: null, providerCacheWritePrice: null })
+                }
+              >
+                {L(lang, "清除", "Clear")}
+              </button>
+            ) : (
+              <span className="text-[11px] text-[var(--faint)]">
+                {L(lang, "未配置", "Unconfigured")}
+              </span>
+            )}
+          </span>
+        </Row>
       </Group>
 
       <Group title={L(lang, "高级", "Advanced")}>
@@ -601,11 +650,26 @@ function SafetySection({ settings, lang, save }: SectionProps) {
   const installRtk = useJin((state) => state.installRtk);
   const [rtk, setRtk] = useState<{ installed: boolean; version: string | null } | null>(null);
   const [rtkBusy, setRtkBusy] = useState(false);
+  const [sandboxStatus, setSandboxStatus] = useState<SandboxStatusInfo | null>(null);
   useEffect(() => {
     void rtkStatus()
       .then(setRtk)
       .catch(() => setRtk(null));
   }, [rtkStatus]);
+  useEffect(() => {
+    let live = true;
+    void window.jin
+      .getSandboxStatus()
+      .then((status) => {
+        if (live) setSandboxStatus(status);
+      })
+      .catch(() => {
+        if (live) setSandboxStatus(null);
+      });
+    return () => {
+      live = false;
+    };
+  }, [agent.sandbox]);
 
   return (
     <>
@@ -620,12 +684,43 @@ function SafetySection({ settings, lang, save }: SectionProps) {
             "On: env whitelist (secrets stripped), HOME/TMP redirected, best-effort network isolation, outside-workspace write prevention and credential-store read masking (~/.ssh etc.) on Linux (unshare mount/bwrap) and macOS (sandbox-exec), in-workspace write-scope detection. Not a full OS sandbox (credential stores masked, symlinked node_modules read-only); Windows without a native helper has neither network isolation nor write prevention, detection only. Default on; turn it off for projects needing private registries/tokens or network installs.",
           )}
         >
-          <ToggleSwitch
-            checked={agent.sandbox}
-            label="sandbox"
-            onToggle={(v) => save({ agentSandbox: v })}
-          />
+          <span className="flex flex-col items-end gap-1">
+            <ToggleSwitch
+              checked={agent.sandbox}
+              label="sandbox"
+              onToggle={(v) => save({ agentSandbox: v })}
+            />
+            {agent.sandbox && sandboxStatus ? (
+              sandboxStatus.degraded ? (
+                <span
+                  role="alert"
+                  className="rounded-full border border-[#6b5216] bg-[#3a2c10] px-2 py-0.5 text-[10.5px] font-semibold text-[#f5b544]"
+                >
+                  {L(lang, "已降级", "Degraded")} · net={sandboxStatus.networkIsolation} fs=
+                  {sandboxStatus.filesystemIsolation} read={sandboxStatus.readIsolation}
+                </span>
+              ) : (
+                <span className="rounded-full border border-[var(--border)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--muted)]">
+                  {L(lang, "隔离生效", "Isolation active")} · net=
+                  {sandboxStatus.networkIsolation} fs={sandboxStatus.filesystemIsolation} read=
+                  {sandboxStatus.readIsolation}
+                </span>
+              )
+            ) : null}
+          </span>
         </Row>
+        {agent.sandbox && sandboxStatus?.degraded ? (
+          <div role="alert" className="px-4 py-2.5 text-[12px] text-[#f5b544]">
+            {L(
+              lang,
+              "沙箱已开但在本机降级：缺失的隔离轴不会被阻止，只能靠环境白名单、HOME/TMP 重定向与跑后写入检测。Windows 无 native helper 时即如此。",
+              "Sandbox is on but degraded on this machine: missing isolation axes are not prevented; only the env whitelist, HOME/TMP redirect and post-run write detection apply (e.g. Windows without a native helper).",
+            )}
+            {sandboxStatus.warning ? (
+              <span className="block text-[var(--muted)]">{sandboxStatus.warning}</span>
+            ) : null}
+          </div>
+        ) : null}
         <Row
           lang={lang}
           title={L(lang, "启动冒烟检查", "Startup smoke check")}
@@ -641,6 +736,79 @@ function SafetySection({ settings, lang, save }: SectionProps) {
             options={[
               { value: "off", label: L(lang, "关", "Off") },
               { value: "auto", label: L(lang, "自动", "Auto") },
+            ]}
+          />
+        </Row>
+        <Row
+          lang={lang}
+          tag="new"
+          title={L(lang, "像素基线对比", "Pixel baseline diff")}
+          desc={L(
+            lang,
+            "前端验收截图与已提交基线（.jin/frontend-verify-baselines）逐像素对比。警告（默认）只报告不拦；硬门需在 .jin/frontend-verify.json 配 threshold；项目配置的 pixelDiff.mode 优先于此。无基线时跳过并说明，绝不自动生成。差异报告（比例/区域/热力图）随验收证据落盘。",
+            "Compare frontend screenshots pixel-by-pixel with committed baselines (.jin/frontend-verify-baselines). Warn (default) reports without blocking; hard needs a threshold in .jin/frontend-verify.json; project pixelDiff.mode wins over this. Missing baselines skip with a note, never auto-create. Diff reports (ratio/region/heatmap) persist with the evidence.",
+          )}
+        >
+          <Segmented
+            value={agent.pixelDiffMode ?? "warn"}
+            onChange={(value) => save({ agentPixelDiffMode: value })}
+            options={[
+              { value: "off", label: L(lang, "关", "Off") },
+              { value: "warn", label: L(lang, "警告", "Warn") },
+              { value: "hard", label: L(lang, "硬门", "Hard") },
+            ]}
+          />
+        </Row>
+        <Row
+          lang={lang}
+          tag="new"
+          title={L(lang, "更新像素基线", "Update pixel baselines")}
+          desc={L(
+            lang,
+            "一次性：下一次前端验收通过时把截图写成新基线（失败不写），随后自动解除。更新后请把基线目录提交进仓库。",
+            "One-shot: the next passing frontend verification writes its screenshots as new baselines (never on failure), then this disarms itself. Commit the baseline dir afterwards.",
+          )}
+        >
+          {agent.pixelUpdateBaselines ? (
+            <span className="flex items-center gap-1.5">
+              <span className="text-[11.5px] font-semibold text-[#f5b544]">
+                {L(lang, "已武装，下次验收更新", "Armed for next verification")}
+              </span>
+              <button
+                type="button"
+                className="btn h-8 text-[11.5px]"
+                onClick={() => save({ agentPixelUpdateBaselines: false })}
+              >
+                {L(lang, "取消", "Cancel")}
+              </button>
+            </span>
+          ) : (
+            <button
+              type="button"
+              className="btn h-8 text-[11.5px]"
+              onClick={() => save({ agentPixelUpdateBaselines: true })}
+            >
+              {L(lang, "下次验收更新基线", "Update on next verification")}
+            </button>
+          )}
+        </Row>
+        <Row
+          lang={lang}
+          tag="new"
+          title={L(lang, "视觉模型判图", "Vision-model judging")}
+          desc={L(
+            lang,
+            "把前端验收截图发给模型判读。自动（默认）只在已知视觉模型时判；强制开给 Jin 不认识的视觉模型用；关则截图只作证据、不发给模型。判图失败按验收失败处理（fail-closed）。",
+            "Send frontend screenshots to the model for judging. Auto (default) only for known vision models; On forces it for vision models Jin does not know; Off keeps screenshots as evidence only. Judge failures fail the check (fail-closed).",
+          )}
+        >
+          <Segmented
+            value={agent.visionVerify ?? "auto"}
+            onChange={(value) => save({ agentVisionVerify: value })}
+            options={[
+              { value: "auto", label: L(lang, "自动", "Auto") },
+              { value: "on", label: L(lang, "强制开", "On") },
+              { value: "off", label: L(lang, "关", "Off") },
             ]}
           />
         </Row>
@@ -884,6 +1052,105 @@ function ScanSection({ settings, lang, save }: SectionProps) {
             max={6}
             suffix={L(lang, "次", "tries")}
             onCommit={(v) => save({ agentL0MaxAttempts: v })}
+          />
+        </Row>
+      </Group>
+      <Group title={L(lang, "模型分档路由", "Model tier routing")}>
+        <Row
+          lang={lang}
+          tag="new"
+          title={L(lang, "便宜档模型", "Cheap-tier model")}
+          desc={L(
+            lang,
+            "facet / 会话摘要 / repair / 验收评审走便宜档（确定性检查在前后把关，便宜评审放行不了坏代码）。留空=主模型。同端点同密钥，只换模型名。",
+            "Facet / summary / repair / acceptance run on the cheap tier (deterministic checks gate both sides). Empty = main model. Same endpoint/key, only the model name changes.",
+          )}
+        >
+          <CommitText
+            label={L(lang, "便宜档模型", "Cheap-tier model")}
+            mono
+            width="w-[220px]"
+            value={agent.modelTiers?.cheap ?? ""}
+            placeholder={L(lang, "留空=主模型", "Empty = main model")}
+            onCommit={(v) => save({ agentModelTiers: { cheap: v.trim() } })}
+          />
+        </Row>
+        <Row
+          lang={lang}
+          tag="new"
+          title={L(lang, "标准档模型", "Standard-tier model")}
+          desc={L(
+            lang,
+            "scan L1 精修与只读问答走标准档。留空=主模型。上下文装不下时自动升档并在日志/消息里说明，绝不静默降档。",
+            "Scan L1 and read-only Q&A run on the standard tier. Empty = main model. Context overflow escalates up with a note, never silently down.",
+          )}
+        >
+          <CommitText
+            label={L(lang, "标准档模型", "Standard-tier model")}
+            mono
+            width="w-[220px]"
+            value={agent.modelTiers?.standard ?? ""}
+            placeholder={L(lang, "留空=主模型", "Empty = main model")}
+            onCommit={(v) => save({ agentModelTiers: { standard: v.trim() } })}
+          />
+        </Row>
+        <Row
+          lang={lang}
+          tag="new"
+          title={L(lang, "强档模型", "Strong-tier model")}
+          desc={L(
+            lang,
+            "规划 / scan L0 / 实现走强档。留空=主模型。超预算只停机报告，不会为了省钱把强活降给便宜模型。",
+            "Plan / scan L0 / implement run on the strong tier. Empty = main model. Over-budget stops and reports; strong work is never downgraded to save money.",
+          )}
+        >
+          <CommitText
+            label={L(lang, "强档模型", "Strong-tier model")}
+            mono
+            width="w-[220px]"
+            value={agent.modelTiers?.strong ?? ""}
+            placeholder={L(lang, "留空=主模型", "Empty = main model")}
+            onCommit={(v) => save({ agentModelTiers: { strong: v.trim() } })}
+          />
+        </Row>
+        <Row
+          lang={lang}
+          tag="warn"
+          title={L(lang, "单次实现 token 预算", "Implementation token budget")}
+          desc={L(
+            lang,
+            "一次实现（实现+repair+验收合计）最多烧多少 token，80% 预警、100% 停机并保留 staged 编辑。默认 2,000,000。",
+            "Hard cap for one implementation run (implement+repair+acceptance); warns at 80%, stops at 100% keeping staged edits. Default 2,000,000.",
+          )}
+        >
+          <CommitNumber
+            label={L(lang, "单次实现 token 预算", "Implementation token budget")}
+            value={agent.implementationTokenBudget ?? 2000000}
+            min={10000}
+            max={20000000}
+            step={10000}
+            suffix="tokens"
+            onCommit={(v) => save({ agentImplementationTokenBudget: v })}
+          />
+        </Row>
+        <Row
+          lang={lang}
+          tag="warn"
+          title={L(lang, "单次实现 USD 预算", "Implementation USD budget")}
+          desc={L(
+            lang,
+            "按已知模型价格累计，超了停机保留 staged。0=未设（只用 token 预算）。价格未知时不猜、不记账。",
+            "Accumulates at known model prices; over-budget stops keeping staged edits. 0 = unset (token budget only). Unknown prices are never guessed.",
+          )}
+        >
+          <CommitNumber
+            label={L(lang, "单次实现 USD 预算", "Implementation USD budget")}
+            value={agent.implementationBudgetUsd ?? 0}
+            min={0}
+            max={100000}
+            step={1}
+            suffix="USD"
+            onCommit={(v) => save({ agentImplementationBudgetUsd: v })}
           />
         </Row>
       </Group>
@@ -1210,13 +1477,29 @@ function LookSection({ settings, lang, save }: SectionProps) {
             onCommit={(v) => save({ uiFontScale: v })}
           />
         </Row>
+        <Row
+          lang={lang}
+          tag="new"
+          title={L(lang, "长任务完成通知", "Long-task notifications")}
+          desc={L(
+            lang,
+            "任务跑满 30 秒且窗口不在前台时，完成后发系统通知并在 Dock/任务栏加角标；切回窗口清除。默认开。",
+            "When a task runs 30s+ and the window is unfocused, notify on completion and badge the Dock/taskbar; focusing clears it. Default on.",
+          )}
+        >
+          <ToggleSwitch
+            checked={settings.ui.taskNotifications ?? true}
+            label="task notifications"
+            onToggle={(v) => save({ uiTaskNotifications: v })}
+          />
+        </Row>
       </Group>
       <KeybindingsGroup settings={settings} lang={lang} save={save} />
     </>
   );
 }
 
-function DataSection({ settings, lang, save, saveAsync }: SectionProps) {
+function DataSection({ settings, lang, save, saveAsync, secretStorage }: SectionProps) {
   const t = useT();
   const app = useJin((state) => state.app);
   const update = useJin((state) => state.update);
@@ -1228,6 +1511,8 @@ function DataSection({ settings, lang, save, saveAsync }: SectionProps) {
   const [confirmReset, setConfirmReset] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [dataMessage, setDataMessage] = useState<string | null>(null);
+  const [diagnosticsPreview, setDiagnosticsPreview] = useState<DiagnosticsPreview | null>(null);
+  const [diagnosticsBusy, setDiagnosticsBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const metrics = app?.metrics;
@@ -1302,7 +1587,15 @@ function DataSection({ settings, lang, save, saveAsync }: SectionProps) {
           [
             L(lang, "密钥", "Keys"),
             settings.provider.hasApiKey ? L(lang, "已保存", "Stored") : L(lang, "未保存", "None"),
-            L(lang, "系统钥匙串加密，界面不回显", "Encrypted, never echoed"),
+            secretStorage && !secretStorage.encrypted
+              ? L(
+                  lang,
+                  "钥匙串不可用，等同明文存放，界面不回显",
+                  "No keyring: plaintext-equivalent, never echoed",
+                )
+              : secretStorage?.encrypted
+                ? L(lang, "系统钥匙串加密，界面不回显", "Encrypted (OS keyring), never echoed")
+                : L(lang, "保存在本机，界面不回显", "Stored locally, never echoed"),
           ],
         ].map(([label, value, detail]) => (
           <div key={label} className="inner-panel p-3">
@@ -1384,6 +1677,13 @@ function DataSection({ settings, lang, save, saveAsync }: SectionProps) {
                   ? `$${metrics.usage.costUsd.toFixed(2)}`
                   : L(lang, "未填价格不算成本", "no prices set"),
               ],
+              [
+                L(lang, "缓存命中率", "Cache hit rate"),
+                metrics.usage.cacheHitRate === null || metrics.usage.cacheHitRate === undefined
+                  ? "—"
+                  : `${Math.round(metrics.usage.cacheHitRate * 100)}%`,
+                `${formatCount(metrics.usage.cachedPromptTokens ?? 0)} ${L(lang, "缓存读 token", "cache-read tokens")} · ${L(lang, "节省", "saved")} $${(metrics.usage.cacheSavingsUsd ?? 0).toFixed(2)}`,
+              ],
             ].map(([label, value, detail]) => (
               <div key={label} className="bg-[var(--panel)] px-3 py-2.5">
                 <div className="text-[11px] text-[var(--faint)]">{label}</div>
@@ -1391,6 +1691,39 @@ function DataSection({ settings, lang, save, saveAsync }: SectionProps) {
                 <div className="text-[10.5px] text-[var(--faint)]">{detail}</div>
               </div>
             ))}
+          </div>
+        </div>
+      ) : null}
+
+      {metrics?.insights ? (
+        <div className="mt-3">
+          <SectionLabel>
+            {L(lang, "度量建议（只建议，不自动改）", "Metrics insights (suggestions only)")}
+          </SectionLabel>
+          <div className="mt-2 space-y-1.5">
+            {metrics.insights.suggestions.length === 0 ? (
+              <div className="inner-panel px-3 py-2.5 text-[12px] text-[var(--muted)]">
+                {L(
+                  lang,
+                  "暂无建议（样本不足或指标健康）。",
+                  "No suggestions yet (insufficient samples or healthy metrics).",
+                )}
+              </div>
+            ) : (
+              metrics.insights.suggestions.map((suggestion) => (
+                <div
+                  key={suggestion.id}
+                  className={`inner-panel px-3 py-2.5 text-[12px] leading-relaxed ${
+                    suggestion.severity === "warn" ? "text-[var(--warning)]" : "text-[var(--muted)]"
+                  }`}
+                >
+                  {suggestion.message}
+                  <span className="ml-1 text-[10.5px] text-[var(--faint)]">
+                    ({suggestion.sampleSize}/{suggestion.minimumSample})
+                  </span>
+                </div>
+              ))
+            )}
           </div>
         </div>
       ) : null}
@@ -1655,6 +1988,91 @@ function DataSection({ settings, lang, save, saveAsync }: SectionProps) {
             </button>
           )}
         </Row>
+        <Row
+          lang={lang}
+          tag="new"
+          title={L(lang, "诊断包", "Diagnostics bundle")}
+          desc={L(
+            lang,
+            "脱敏 JSON：版本/平台、设置形状（无密钥）、沙箱隔离状态、RAG 与用量/缓存指标、agent 状态、日志尾部与崩溃转储清单。先预览确认内容，再导出附到 bug 报告；不会自动上传。",
+            "Redacted JSON: versions/platform, settings shape (no secrets), sandbox isolation state, RAG and usage/cache metrics, agent state, log tails and crash-dump inventory. Preview first, then export for a bug report; never uploaded automatically.",
+          )}
+        >
+          <span className="flex gap-1.5">
+            <button
+              type="button"
+              className="btn h-8 text-[11.5px]"
+              disabled={diagnosticsBusy}
+              onClick={() => {
+                setDiagnosticsBusy(true);
+                void window.jin
+                  .previewDiagnostics()
+                  .then(setDiagnosticsPreview)
+                  .catch((error: unknown) => setDataMessage(errorMessage(error)))
+                  .finally(() => setDiagnosticsBusy(false));
+              }}
+            >
+              {L(lang, "预览", "Preview")}
+            </button>
+            <button
+              type="button"
+              className="btn h-8 text-[11.5px]"
+              disabled={diagnosticsBusy}
+              onClick={() => {
+                setDiagnosticsBusy(true);
+                void window.jin
+                  .exportDiagnostics()
+                  .then((path) => {
+                    if (path) {
+                      setDataMessage(
+                        L(lang, `诊断包已导出：${path}`, `Diagnostics exported: ${path}`),
+                      );
+                    }
+                  })
+                  .catch((error: unknown) => setDataMessage(errorMessage(error)))
+                  .finally(() => setDiagnosticsBusy(false));
+              }}
+            >
+              <Download size={11} />
+              {L(lang, "导出诊断包", "Export diagnostics")}
+            </button>
+          </span>
+        </Row>
+        {diagnosticsPreview ? (
+          <div className="px-4 py-3">
+            <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--muted)]">
+              <span className="font-mono-ui">{diagnosticsPreview.fileName}</span>
+              <span>
+                {(diagnosticsPreview.bytes / 1024).toFixed(1)} KB ·{" "}
+                {diagnosticsPreview.sections.join(", ")}
+              </span>
+              <button
+                type="button"
+                className="btn h-7 text-[11px]"
+                onClick={() => {
+                  void copyText(diagnosticsPreview.json).then(() =>
+                    setDataMessage(L(lang, "诊断包内容已复制。", "Diagnostics copied.")),
+                  );
+                }}
+              >
+                {L(lang, "复制", "Copy")}
+              </button>
+              <button
+                type="button"
+                className="btn h-7 text-[11px]"
+                onClick={() => setDiagnosticsPreview(null)}
+              >
+                {L(lang, "收起预览", "Hide preview")}
+              </button>
+            </div>
+            <pre className="font-mono-ui mt-2 max-h-[320px] overflow-auto rounded-lg border border-[var(--border)] bg-[var(--panel)] p-3 text-[10.5px] leading-relaxed whitespace-pre-wrap">
+              {diagnosticsPreview.json.slice(0, 20_000)}
+              {diagnosticsPreview.json.length > 20_000
+                ? `\n… ${L(lang, "预览截断，导出为完整内容", "preview truncated; export is complete")}`
+                : ""}
+            </pre>
+          </div>
+        ) : null}
         {dataMessage ? (
           <div className="px-4 py-2 text-[11.5px] text-[var(--muted)]">{dataMessage}</div>
         ) : null}
@@ -1715,7 +2133,8 @@ export function SettingsPage({
     );
   }
 
-  const sectionProps: SectionProps = { settings, lang, save, saveAsync };
+  const secretStorage = secretStorageFromSettings(settings);
+  const sectionProps: SectionProps = { settings, lang, save, saveAsync, secretStorage };
 
   return (
     <div className="flex h-full min-h-0">
@@ -1804,6 +2223,7 @@ export function SettingsPage({
               </span>
             </div>
           ) : null}
+          <SecretStorageWarning status={secretStorage} lang={lang} />
           {query.trim() ? (
             <>
               <h2 className="text-[21px] font-bold">{L(lang, "搜索结果", "Search results")}</h2>

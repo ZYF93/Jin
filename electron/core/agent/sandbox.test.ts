@@ -440,3 +440,30 @@ describe("sandbox hardening (19/20)", () => {
     expect(diff.changedPaths).not.toContain(".jin/cache/churn.txt");
   });
 });
+
+import { windowsHelperCandidates, wrapSandboxedCommand } from "./sandbox";
+
+describe("windows helper discovery + fail-closed (audit H6)", () => {
+  it("candidates include process.resourcesPath (extraResources layout)", () => {
+    const candidates = windowsHelperCandidates({
+      env: {} as NodeJS.ProcessEnv,
+      resourcesPath: "C:\\Program Files\\Jin\\resources",
+    });
+    expect(candidates[0]).toContain("resources");
+    expect(candidates[0]).toContain("jin-sandbox-helper.exe");
+  });
+
+  it("requireIsolation throws instead of returning a bare command", () => {
+    const root = fixture();
+    expect(() =>
+      wrapSandboxedCommand("echo", ["hi"], root, {
+        platform: "win32",
+        env: {} as NodeJS.ProcessEnv,
+        resourcesPath: join(root, "nope"),
+        fileExists: () => false,
+        runProbe: () => false,
+        requireIsolation: true,
+      }),
+    ).toThrow(/fail-closed/);
+  });
+});

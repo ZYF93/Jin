@@ -121,7 +121,7 @@ describe("pixel diff", () => {
 
   it("defaults to advisory; hard gate requires an explicit threshold", () => {
     const diff = { ratio: 0.05, differingPixels: 5, totalPixels: 100, maxChannelDelta: 255 };
-    expect(evaluatePixelDiff({ itemId: "x@mobile", diff }).status).toBe("pass");
+    expect(evaluatePixelDiff({ itemId: "x@mobile", diff }).status).toBe("warn");
     expect(evaluatePixelDiff({ itemId: "x@mobile", diff, mode: "hard" }).status).toBe("fail");
     expect(
       evaluatePixelDiff({ itemId: "x@mobile", diff, mode: "hard", threshold: 0.01 }).status,
@@ -130,8 +130,24 @@ describe("pixel diff", () => {
       evaluatePixelDiff({ itemId: "x@mobile", diff, mode: "hard", threshold: 0.1 }).status,
     ).toBe("pass");
     expect(evaluatePixelDiff({ itemId: "x@mobile", diff, mode: "off" }).status).toBe("skip");
-    expect(evaluatePixelDiff({ itemId: "x@mobile", diff, threshold: 0.01 }).detail).toContain(
-      "advisory",
-    );
+    const warned = evaluatePixelDiff({ itemId: "x@mobile", diff, threshold: 0.01 });
+    expect(warned.status).toBe("warn");
+    expect(warned.detail).toContain("advisory");
+    expect(warned.detail).toContain("not a pass");
+    // 100% difference in warn mode is still warn, never pass (M1).
+    expect(
+      evaluatePixelDiff({
+        itemId: "x@mobile",
+        diff: { ratio: 1, differingPixels: 100, totalPixels: 100, maxChannelDelta: 255 },
+        threshold: 0.01,
+      }).status,
+    ).toBe("warn");
+    // Identical capture with no threshold is the only advisory pass.
+    expect(
+      evaluatePixelDiff({
+        itemId: "x@mobile",
+        diff: { ratio: 0, differingPixels: 0, totalPixels: 100, maxChannelDelta: 0 },
+      }).status,
+    ).toBe("pass");
   });
 });

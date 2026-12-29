@@ -9,6 +9,9 @@ import {
 } from "../../../shared/ipc";
 import type { ArchSnapshot } from "../../../shared/ledger/types";
 import { hasFailedDrift, latestImplementation } from "../../../shared/arch/conformance";
+import { computeMetricsInsights, type InsightsInput } from "./insights";
+
+export type { InsightsInput };
 
 function median(values: readonly number[]): number | null {
   if (values.length === 0) return null;
@@ -117,6 +120,7 @@ export function computeProjectMetrics(
   snapshot: ArchSnapshot,
   usage: UsageMetrics,
   delivery: DeliveryMetrics = EMPTY_DELIVERY_METRICS,
+  insightsInput?: Omit<InsightsInput, "usage" | "delivery">,
 ): ProjectMetrics {
   return {
     approval: approvalMetrics(snapshot),
@@ -124,5 +128,8 @@ export function computeProjectMetrics(
     reuse: reuseMetrics(snapshot),
     usage,
     delivery,
+    ...(insightsInput
+      ? { insights: computeMetricsInsights({ ...insightsInput, usage, delivery }) }
+      : {}),
   };
 }

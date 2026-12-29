@@ -6,8 +6,11 @@ import {
   ipcMain,
   Menu,
   nativeTheme,
+  Notification,
   net,
   protocol,
+  screen,
+  session as electronSession,
   shell,
   type MessageBoxOptions,
   type MenuItemConstructorOptions,
@@ -25,6 +28,7 @@ import {
 } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { homedir } from "node:os";
+import { randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { MenuAction } from "../shared/ipc";
@@ -55,11 +59,43 @@ import {
   type RecentProject,
   type ReuseCandidate,
   type RtkStatus,
+  type DiagnosticsPreview,
+  type SandboxStatusInfo,
   type SettingsPatch,
   type ToolsInfo,
   type UpdateState,
   type VersionReplay,
+  type ConstraintRule,
+  type ConstraintRuleDraft,
+  type ImportPreviewInfo,
+  type UserProfileInfo,
+  type WorktreeInfo,
 } from "../shared/ipc";
+import {
+  importDraftHash,
+  importWorkItem,
+  intentDraftFromImport,
+  safeRepoPath,
+  type IntentDraft,
+} from "./core/git/import";
+import { redactMcpConfig } from "./core/mcp/manager";
+import { uniqueWorktreeSlug, WorktreeService, worktreeSlug } from "./core/git/worktree";
+import { UserProfileStore } from "./core/user-profile/profile";
+import {
+  buildAuthorizationUrl,
+  createOAuthState,
+  createPkce,
+  DEFAULT_REDIRECT_URI,
+  discoverOAuthConfig,
+  exchangeAuthorizationCode,
+  mcpOAuthSecretName,
+  oauthOrigin,
+  oauthTokenProvider,
+  parseOAuthCallback,
+  type McpOAuthConfig,
+  type OAuthTokenStore,
+  type OAuthTokens,
+} from "./core/mcp/oauth";
 import {
   closeAppDatabase,
   listRecentProjects,
@@ -88,9 +124,12 @@ import {
 } from "./core/lsp/marketplace";
 import { SettingsStore } from "./core/settings/app-settings";
 import { WindowSessionRegistry } from "./core/window-registry";
+import { isAppNavigation, rendererCsp, rendererWebPreferences } from "./core/window/security";
+import { WindowBoundsStore, projectPathFromArgv } from "./core/window/bounds";
 import { buildDiagnosticsBundle, diagnosticsFileName } from "./core/diagnostics/diagnostics";
+import { nextBadgeCount, TaskNotifyTracker } from "./core/notify/task-notify";
 import { resolveKeybindings } from "../shared/keybindings";
-import { UpdateService } from "./core/update/update-service";
+import { resolveFeedDownloadUrl, UpdateService } from "./core/update/update-service";
 import { currentLlmLogPath, initLlmLog, llmLogDir } from "./core/log/llm-log";
 import {
   globalAgentsMdPath,
@@ -103,6 +142,8 @@ import { installRtk } from "./core/agent/rtk-install";
 import { configureRtkRuntime, rtkStatus } from "./core/agent/rtk";
 import { McpManager } from "./core/mcp/manager";
 import { SkillManager, defaultUserSkillRoots } from "./core/skills/manager";
+import { installSkill } from "./core/skills/install";
+import { DevServerManager } from "./core/runpanel/dev-server";
 import {
   gitBranches,
   gitCheckout,
@@ -162,6 +203,79 @@ const BUILTIN_TOOLS = [
 
 /** All live windows by BrowserWindow id (batch 18 multi-window). */
 const windows = new Map<number, BrowserWindow>();
+/** Long-task completion notifications: one tracker per window + badge. */
+const taskTrackers = new Map<number, TaskNotifyTracker>();
+/** Unseen completions per window (L11): focus clears only its own. */
+const badgeByWindow = new Map<number, number>();
+
+function refreshBadge(): void {
+  setBadge([...badgeByWindow.values()].reduce((sum, count) => sum + count, 0));
+}
+
+function setBadge(count: number): void {
+  try {
+    app.setBadgeCount(count);
+  } catch {
+    // Badge unsupported on this platform; notification still fired.
+  }
+  try {
+    if (process.platform === "darwin") app.dock?.setBadge(count > 0 ? String(count) : "");
+  } catch {
+    // Dock badge is best-effort.
+  }
+}
+
+/**
+ * Observe agent phases flowing to a window; a long task ending while
+ * the window is unfocused raises a system notification + badge.
+ */
+function observeTaskPhase(windowId: number, event: JinEvent): void {
+  const agent =
+    event.type === "agent" ? event.status : event.type === "state" ? event.state.agent : null;
+  if (!agent) return;
+  let tracker = taskTrackers.get(windowId);
+  if (!tracker) {
+    tracker = new TaskNotifyTracker();
+    taskTrackers.set(windowId, tracker);
+  }
+  const win = windows.get(windowId);
+  const focused = Boolean(win && !win.isDestroyed() && win.isFocused() && !win.isMinimized());
+  const completion = tracker.observe(agent.phase, agent.message, focused);
+  if (!completion) return;
+  if (settingsStore?.get().ui.taskNotifications === false) return;
+  badgeByWindow.set(windowId, nextBadgeCount(badgeByWindow.get(windowId) ?? 0, "completed"));
+  refreshBadge();
+  try {
+    if (Notification.isSupported()) {
+      const notification = new Notification({
+        title: completion.phase === "error" ? "Jin — task failed" : "Jin — task complete",
+        body: completion.message.slice(0, 200),
+      });
+      notification.on("click", () => {
+        const target = windows.get(windowId);
+        if (target && !target.isDestroyed()) {
+          if (target.isMinimized()) target.restore();
+          target.show();
+          target.focus();
+        }
+      });
+      notification.show();
+    }
+  } catch {
+    // Notifications are best-effort; the badge already recorded it.
+  }
+}
+/** D15: per-slot persisted window bounds (userData/window-bounds.json). */
+let boundsStore: WindowBoundsStore | null = null;
+let nextWindowSlot = 0;
+const windowSlots = new Map<number, number>();
+function isDirectoryPath(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
 /** One project session per window; one window per project root. */
 const sessionRegistry = new WindowSessionRegistry<ProjectSession>();
 /**
@@ -197,6 +311,53 @@ function runInWindow<T>(windowId: number, fn: () => T): T {
 let appDatabase: AppDatabase | null = null;
 let settingsStore: SettingsStore | null = null;
 let lspMarketplace: LspMarketplace | null = null;
+let userProfileStore: UserProfileStore | null = null;
+/** One-shot import previews (item 7): confirm consumes, never refetches. */
+const importPreviews = new Map<
+  string,
+  { root: string; draft: IntentDraft; hash: string; createdAt: number }
+>();
+/** In-flight MCP OAuth flows (item 34), keyed by root + server. */
+const oauthPending = new Map<
+  string,
+  {
+    config: McpOAuthConfig;
+    resourceUrl: string;
+    verifier: string;
+    state: string;
+    createdAt: number;
+  }
+>();
+
+function requireUserProfile(): UserProfileStore {
+  userProfileStore ??= new UserProfileStore(app.getPath("userData"));
+  return userProfileStore;
+}
+
+/**
+ * MCP OAuth tokens in safeStorage-backed named secrets, never mcp.json.
+ * Keyed by server name AND resource origin (audit H1): reusing a name at a
+ * different origin can never retrieve the token. Legacy name-only tokens
+ * are not read back; the user re-authorizes once.
+ */
+function mcpTokenStore(): OAuthTokenStore {
+  return {
+    load: (serverName, origin) => {
+      const raw = requireSettings().getSecret(mcpOAuthSecretName(serverName, origin));
+      if (!raw) return null;
+      try {
+        const parsed = JSON.parse(raw) as OAuthTokens;
+        return typeof parsed.accessToken === "string" ? parsed : null;
+      } catch {
+        return null;
+      }
+    },
+    save: (serverName, tokens, origin) =>
+      requireSettings().setSecret(mcpOAuthSecretName(serverName, origin), JSON.stringify(tokens)),
+    clear: (serverName, origin) =>
+      requireSettings().setSecret(mcpOAuthSecretName(serverName, origin), null),
+  };
+}
 let updateService: UpdateService | null = null;
 let applicationInitialized = false;
 /** Monotonic sequence stamped on every project event sent to the renderer. */
@@ -208,6 +369,16 @@ let eventSeq = 0;
  * MCP servers come from ~/.config/jin/mcp.json (user scope).
  */
 let globalSkills: SkillManager | null = null;
+/** D39: one managed dev server per project root. */
+const devServers = new Map<string, DevServerManager>();
+function devServerFor(root: string): DevServerManager {
+  let manager = devServers.get(root);
+  if (!manager) {
+    manager = new DevServerManager(root);
+    devServers.set(root, manager);
+  }
+  return manager;
+}
 let globalMcp: McpManager | null = null;
 
 function globalToolsInfo(): ToolsInfo {
@@ -263,6 +434,9 @@ function emptySettings(): AppSettings {
       maxWorkers: 0,
       rtkCompression: false,
       smokeTest: "off",
+      pixelDiffMode: "warn",
+      pixelUpdateBaselines: false,
+      visionVerify: "auto",
       sandbox: false,
       maxSteps: 32,
       repairRounds: 2,
@@ -272,9 +446,12 @@ function emptySettings(): AppSettings {
       l0MaxAttempts: 3,
       scanEstimateNotice: true,
       scanProgressTokens: true,
+      modelTiers: { cheap: "", standard: "", strong: "" },
+      implementationTokenBudget: 2_000_000,
+      implementationBudgetUsd: 0,
     },
     identity: { actorId: "user:uninitialized", name: t("common.jinUser"), email: "" },
-    ui: { reduceMotion: false, fontScale: 1, keybindings: {} },
+    ui: { reduceMotion: false, fontScale: 1, keybindings: {}, taskNotifications: true },
     updates: { autoCheck: true, feedUrl: "" },
   };
 }
@@ -370,6 +547,7 @@ function sendEvent(event: JinEvent, windowId?: number): void {
   const targetId = windowId ?? currentWindowId();
   const win = targetId === null ? null : windows.get(targetId);
   if (!win || win.isDestroyed()) return;
+  observeTaskPhase(win.id, event);
   // Stamp project events with a global monotonic seq (+ projectRoot when the
   // session did not already stamp it) so the renderer can drop expired or
   // previous-project events after a switch.
@@ -637,6 +815,7 @@ async function openProjectPathReserved(
         }
       },
       globalRules: () => readGlobalAgentsMd(app.getPath("userData")),
+      userProfile: requireUserProfile(),
       marketplace: requireMarketplace(),
     });
   } catch (error) {
@@ -666,6 +845,13 @@ async function openProjectPathReserved(
     }
     throw error;
   }
+
+  next.mcp.setTokenProvider(
+    oauthTokenProvider({
+      store: mcpTokenStore(),
+      configFor: (serverName) => next.mcp.oauthTarget(serverName),
+    }),
+  );
 
   // Register before initialize so its progress events paint this window.
   // The previous session is released (not closed) first; if initialize
@@ -1004,13 +1190,17 @@ function rebuildApplicationMenu(): void {
 function registerIpcHandlers(): void {
   // Every handler runs inside its sender window's context (batch 18), so
   // requireSession()/sessionState() resolve that window's parallel
-  // session even after awaits. Unknown senders fall back to focused.
+  // session even after awaits. Unknown senders are REJECTED (audit L12):
+  // only Jin's own windows, on an app URL (file:// or the dev server),
+  // may invoke IPC — no fallback to the focused window's session.
   const handle = (channel: string, listener: (event: any, ...args: any[]) => unknown): void => {
     ipcMain.handle(channel, (event, ...args) => {
       const owner = BrowserWindow.fromWebContents(event.sender);
-      return owner && windows.has(owner.id)
-        ? runInWindow(owner.id, () => listener(event, ...args))
-        : listener(event, ...args);
+      const senderUrl = event.senderFrame?.url ?? event.sender.getURL();
+      if (!owner || !windows.has(owner.id) || !isAppNavigation(senderUrl, VITE_DEV_SERVER_URL)) {
+        throw new Error(`IPC ${channel} rejected: unknown sender`);
+      }
+      return runInWindow(owner.id, () => listener(event, ...args));
     });
   };
   handle(IPC_CHANNELS.getState, () => sessionState());
@@ -1028,7 +1218,7 @@ function registerIpcHandlers(): void {
     createWindow();
   });
 
-  handle(IPC_CHANNELS.exportDiagnostics, async (): Promise<string | null> => {
+  const buildCurrentDiagnostics = (): Record<string, unknown> => {
     const session = activeSession();
     const logTails: Array<{ name: string; text: string }> = [];
     try {
@@ -1058,7 +1248,8 @@ function registerIpcHandlers(): void {
     } catch {
       // Crash dumps unavailable on this platform/run.
     }
-    const bundle = buildDiagnosticsBundle({
+    const state = session?.getState();
+    return buildDiagnosticsBundle({
       generatedAt: nowIso(),
       appVersion: app.getVersion(),
       packaged: app.isPackaged,
@@ -1070,13 +1261,55 @@ function registerIpcHandlers(): void {
         node: process.versions.node,
       },
       settings: requireSettings().get(),
-      rag: session ? { ...session.getState().rag, execution: session.ragExecutionStatus() } : null,
+      rag: state ? { ...state.rag, execution: session?.ragExecutionStatus() } : null,
+      sandbox: requireSettings().sandboxStatus(session?.root ?? homedir()),
+      usage: state?.metrics.usage ?? null,
+      agent: state?.agent ?? null,
+      windowCount: windows.size,
       projectRoot: session?.root ?? null,
       logTails,
       crashDumps,
       homeDir: homedir(),
     });
+  };
+
+  handle(IPC_CHANNELS.previewDiagnostics, async (): Promise<DiagnosticsPreview> => {
+    const bundle = buildCurrentDiagnostics();
+    const json = `${JSON.stringify(bundle, null, 2)}\n`;
+    return {
+      fileName: diagnosticsFileName(),
+      json,
+      sections: Object.keys(bundle),
+      bytes: Buffer.byteLength(json, "utf8"),
+    };
+  });
+
+  handle(IPC_CHANNELS.getSandboxStatus, async (): Promise<SandboxStatusInfo> => {
+    const session = activeSession();
+    return requireSettings().sandboxStatus(session?.root ?? homedir());
+  });
+
+  handle(IPC_CHANNELS.exportDiagnostics, async (): Promise<string | null> => {
+    const bundle = buildCurrentDiagnostics();
     const win = currentWindow();
+    // Preview/confirm gate (audit M24): every export path (Settings and
+    // command palette alike) shows what the bundle contains first.
+    const confirmOptions = {
+      type: "warning" as const,
+      buttons: ["Export", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+      title: t("command.exportDiagnostics"),
+      message: "Export diagnostics bundle?",
+      detail:
+        `Sections: ${Object.keys(bundle).join(", ")}.\n` +
+        "Log tails may contain prompt/response previews (your code and conversation). " +
+        "Secrets are redacted, but review the file before sharing it.",
+    };
+    const confirm = win
+      ? await dialog.showMessageBox(win, confirmOptions)
+      : await dialog.showMessageBox(confirmOptions);
+    if (confirm.response !== 0) return null;
     const options = {
       title: t("command.exportDiagnostics"),
       defaultPath: diagnosticsFileName(),
@@ -1096,7 +1329,9 @@ function registerIpcHandlers(): void {
 
   handle(IPC_CHANNELS.refresh, async () => requireSession().refresh());
 
-  handle(IPC_CHANNELS.scan, async () => requireSession().scan());
+  handle(IPC_CHANNELS.scan, async (_event, options?: { incremental?: boolean }) =>
+    requireSession().scan({ incremental: options?.incremental === true }),
+  );
 
   handle(IPC_CHANNELS.retrySemantic, async () => requireSession().retrySemantic());
 
@@ -1338,9 +1573,12 @@ function registerIpcHandlers(): void {
   );
   handle(IPC_CHANNELS.installUpdate, (): void => {
     const state = requireUpdateService().getState();
-    // Manual feed fallback: hand the installer URL off to the OS.
+    // Manual feed fallback: hand the installer URL off to the OS only
+    // after re-validating it against the feed origin/scheme (audit M22).
     if (state.downloadUrl && state.status === "available") {
-      void shell.openExternal(state.downloadUrl);
+      const safe = resolveFeedDownloadUrl(state.feedUrl, state.downloadUrl);
+      if (!safe) throw new Error("Update download URL failed validation; not opening it.");
+      void shell.openExternal(safe);
       return;
     }
     if (!requireUpdateService().install()) {
@@ -1349,6 +1587,36 @@ function registerIpcHandlers(): void {
   });
 
   handle(IPC_CHANNELS.getTools, (): ToolsInfo => activeSession()?.getTools() ?? globalToolsInfo());
+
+  // D39 run panel: dev server for the current window's project.
+  handle(IPC_CHANNELS.devServerState, () => {
+    const session = activeSession();
+    return session ? devServerFor(session.root).getState() : null;
+  });
+  handle(IPC_CHANNELS.devServerStart, async (_event, command?: unknown) => {
+    const session = activeSession();
+    if (!session) return null;
+    return devServerFor(session.root).start(
+      typeof command === "string" && command ? command : undefined,
+    );
+  });
+  handle(IPC_CHANNELS.devServerStop, async () => {
+    const session = activeSession();
+    return session ? devServerFor(session.root).stop() : null;
+  });
+
+  // D35: install/update a skill bundle into the user skill root.
+  // Default-approved (no modal); signed-but-tampered bundles are refused
+  // inside installSkill. No path = native directory picker.
+  handle(IPC_CHANNELS.installSkill, async (_event, path?: unknown) => {
+    let source = typeof path === "string" && path ? path : null;
+    if (!source) {
+      const picked = await dialog.showOpenDialog({ properties: ["openDirectory"] });
+      source = picked.canceled ? null : (picked.filePaths[0] ?? null);
+      if (!source) return null;
+    }
+    return installSkill(source, join(homedir(), ".config", "jin", "skills"));
+  });
 
   handle(IPC_CHANNELS.refreshTools, async (): Promise<ToolsInfo> => {
     const session = activeSession();
@@ -1386,7 +1654,11 @@ function registerIpcHandlers(): void {
     (_event, source: unknown): Array<{ name: string; config: McpServerConfig }> => {
       if (typeof source !== "string") return [];
       const record = globalMcp?.readImportSource(source as McpImportSourceInfo["id"]) ?? {};
-      return Object.entries(record).map(([name, config]) => ({ name, config }));
+      // Env secrets from other tools' configs never reach the renderer.
+      return Object.entries(record).map(([name, config]) => ({
+        name,
+        config: redactMcpConfig(config),
+      }));
     },
   );
 
@@ -1768,6 +2040,386 @@ function registerIpcHandlers(): void {
     return session.installMergeDriver();
   });
 
+  // ---- 41-item C group ----------------------------------------------------
+  const requireString = (value: unknown, label: string): string => {
+    if (typeof value !== "string" || !value.trim()) throw new Error(`${label} is required.`);
+    return value;
+  };
+  const stringList = (value: unknown, label: string): string[] => {
+    if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+      throw new Error(`${label} must be a list of strings.`);
+    }
+    return (value as string[]).slice(0, 200);
+  };
+  const profileInfo = (): UserProfileInfo => {
+    const profile = requireUserProfile();
+    return {
+      constraints: profile.userConstraints(),
+      preferences: profile
+        .preferences()
+        .filter((preference) => preference.status !== "rejected")
+        .map((preference) => ({
+          id: preference.id,
+          text: preference.text,
+          status: preference.status === "confirmed" ? ("confirmed" as const) : ("pending" as const),
+          evidence: preference.evidence.join("\n"),
+          observations: preference.observations,
+          updatedAt: preference.updatedAt,
+        })),
+      projects: profile.projects().map((project) => ({
+        root: project.root,
+        name: project.name,
+        shareCode: project.shareCode,
+        nodeCount: project.nodes.length,
+        updatedAt: project.updatedAt,
+      })),
+      corruptError: profile.error(),
+    };
+  };
+  const worktreeInfos = async (root: string): Promise<WorktreeInfo[]> => {
+    const service = new WorktreeService(root);
+    const entries = await service.list();
+    return entries.map((entry) => {
+      let taskTitle: string | null = null;
+      try {
+        const parsed = JSON.parse(
+          readFileSync(join(entry.path, ".jin", "cache", "worktree-task.json"), "utf8"),
+        ) as { title?: unknown; baselineWarning?: unknown };
+        taskTitle =
+          typeof parsed.title === "string"
+            ? parsed.title +
+              (typeof parsed.baselineWarning === "string" ? ` (${parsed.baselineWarning})` : "")
+            : null;
+      } catch {
+        taskTitle = null;
+      }
+      return {
+        path: entry.path,
+        branch: entry.branch,
+        head: entry.head,
+        isMain: entry.isMain,
+        locked: entry.locked,
+        dirty: null,
+        taskTitle,
+      };
+    });
+  };
+
+  handle(IPC_CHANNELS.githubTokenStatus, () => ({
+    hasToken: requireSettings().hasSecret("github.token"),
+  }));
+  handle(IPC_CHANNELS.setGithubToken, (_event, token: unknown) => {
+    if (token !== null && typeof token !== "string") throw new Error("Token must be a string.");
+    requireSettings().setSecret("github.token", token);
+    return { hasToken: requireSettings().hasSecret("github.token") };
+  });
+  handle(IPC_CHANNELS.importPreview, async (_event, ref: unknown): Promise<ImportPreviewInfo> => {
+    const session = requireSession();
+    const token = requireSettings().getSecret("github.token") ?? undefined;
+    const item = await importWorkItem(requireString(ref, "Issue/PR reference"), { token });
+    const draft = intentDraftFromImport(item);
+    const previewId = randomUUID();
+    importPreviews.set(previewId, {
+      root: session.root,
+      draft,
+      hash: importDraftHash({
+        title: draft.title,
+        goal: draft.goal,
+        acceptance: draft.acceptance,
+        files: draft.tasks[0]?.files ?? [],
+      }),
+      createdAt: Date.now(),
+    });
+    // Bound the cache; previews are one-shot and short-lived.
+    for (const [id, entry] of importPreviews) {
+      if (Date.now() - entry.createdAt > 30 * 60_000 || importPreviews.size > 20) {
+        importPreviews.delete(id);
+      }
+    }
+    return {
+      previewId,
+      kind: item.ref.kind,
+      owner: item.ref.owner,
+      repo: item.ref.repo,
+      number: item.ref.number,
+      url: item.url,
+      author: item.author,
+      state: item.state,
+      labels: item.labels,
+      title: draft.title,
+      goal: draft.goal,
+      acceptance: draft.acceptance,
+      files: draft.tasks[0]?.files ?? [],
+      source: draft.source,
+      hasToken: Boolean(token),
+    };
+  });
+  handle(IPC_CHANNELS.importConfirm, (_event, previewId: unknown, draft: unknown): AppState => {
+    const session = requireSession();
+    const id = requireString(previewId, "Preview id");
+    const preview = importPreviews.get(id);
+    if (!preview || preview.root !== session.root) {
+      throw new Error("Import preview expired; fetch it again before confirming.");
+    }
+    importPreviews.delete(id);
+    if (typeof draft !== "object" || draft === null) throw new Error("Draft is required.");
+    const edited = draft as Record<string, unknown>;
+    const files = stringList(edited.files, "Files")
+      .map((file) => safeRepoPath(file))
+      .filter((file): file is string => file !== null);
+    // Hash-bound confirm (audit H4): the submitted draft must be exactly
+    // what the preview displayed. Any rewrite after preview is refused.
+    const submittedHash = importDraftHash({
+      title: requireString(edited.title, "Title"),
+      goal: requireString(edited.goal, "Goal"),
+      acceptance: stringList(edited.acceptance, "Acceptance"),
+      files: stringList(edited.files, "Files"),
+    });
+    if (submittedHash !== preview.hash) {
+      throw new Error(
+        "Import draft changed after preview; fetch a fresh preview and confirm what it shows.",
+      );
+    }
+    return session.createImportedProposal({
+      title: requireString(edited.title, "Title").slice(0, 300),
+      goal: requireString(edited.goal, "Goal").slice(0, 20_000),
+      acceptance: stringList(edited.acceptance, "Acceptance").filter(Boolean),
+      tasks: [
+        {
+          title: requireString(edited.title, "Title").slice(0, 300),
+          acceptance: stringList(edited.acceptance, "Acceptance").filter(Boolean),
+          files,
+        },
+      ],
+      source: preview.draft.source,
+    });
+  });
+
+  handle(IPC_CHANNELS.worktreeList, (): Promise<WorktreeInfo[]> =>
+    worktreeInfos(requireSession().root),
+  );
+  handle(IPC_CHANNELS.worktreeCreateTask, async (_event, title: unknown): Promise<WorktreeInfo> => {
+    const session = requireSession();
+    const taskTitle = requireString(title, "Task title").trim().slice(0, 200);
+    const service = new WorktreeService(session.root);
+    const existing = await service.list();
+    // H12: de-dupe against registered paths (either separator) AND
+    // kept branches, so re-creating a removed same-title task works.
+    const slug = uniqueWorktreeSlug(
+      worktreeSlug(taskTitle) || "task",
+      existing.map((entry) => entry.path),
+      await service.listBranches().catch(() => [] as string[]),
+    );
+    // M11 baseline: worktree branches from HEAD; uncommitted main-tree
+    // work does not travel. Say so on the task record + return value.
+    const mainChanges = await service.mainTreeChangeCount().catch(() => 0);
+    const baselineWarning =
+      mainChanges > 0
+        ? `from HEAD; ${mainChanges} uncommitted change(s) in the main tree not included`
+        : null;
+    const created = await service.create({ slug });
+    // Record the task inside the worktree (cache, not WAL) so the new
+    // window shows what this checkout is for. No model run is started.
+    try {
+      mkdirSync(join(created.path, ".jin", "cache"), { recursive: true });
+      writeFileSync(
+        join(created.path, ".jin", "cache", "worktree-task.json"),
+        JSON.stringify(
+          {
+            title: taskTitle,
+            branch: created.branch,
+            createdAt: new Date().toISOString(),
+            ...(baselineWarning ? { baselineWarning } : {}),
+          },
+          null,
+          2,
+        ),
+      );
+    } catch {
+      // Task record is advisory; the worktree itself is the deliverable.
+    }
+    const win = createWindow();
+    try {
+      await runInWindow(win.id, () => openProjectPath(created.path, { initialize: true }));
+    } catch (error) {
+      // M11: opening failure must not report success over an empty
+      // window; the worktree exists, so name it for manual recovery.
+      throw new Error(
+        `Worktree created at ${created.path} (branch ${created.branch ?? slug}) but opening it failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+    return {
+      path: created.path,
+      branch: created.branch,
+      head: created.head,
+      isMain: false,
+      locked: created.locked,
+      dirty: false,
+      taskTitle: baselineWarning ? `${taskTitle} (${baselineWarning})` : taskTitle,
+    };
+  });
+  handle(
+    IPC_CHANNELS.worktreeRemove,
+    async (_event, path: unknown, force: unknown): Promise<WorktreeInfo[]> => {
+      const session = requireSession();
+      await new WorktreeService(session.root).remove(requireString(path, "Worktree path"), {
+        force: force === true,
+      });
+      return worktreeInfos(session.root);
+    },
+  );
+
+  handle(IPC_CHANNELS.proposeArchitectureEdit, (_event, edits: unknown): AppState =>
+    requireSession().proposeArchitectureEdit(edits),
+  );
+  handle(IPC_CHANNELS.documentHealth, () => requireSession().documentHealth());
+  handle(IPC_CHANNELS.archHealth, () => requireSession().archHealth());
+
+  handle(IPC_CHANNELS.mcpResources, (_event, server: unknown) =>
+    requireSession().mcp.listResources(requireString(server, "MCP server")),
+  );
+  handle(IPC_CHANNELS.mcpReadResource, (_event, server: unknown, uri: unknown) =>
+    requireSession().mcp.readResource(
+      requireString(server, "MCP server"),
+      requireString(uri, "Resource URI"),
+    ),
+  );
+  handle(IPC_CHANNELS.mcpPrompts, (_event, server: unknown) =>
+    requireSession().mcp.listPrompts(requireString(server, "MCP server")),
+  );
+  handle(IPC_CHANNELS.mcpGetPrompt, (_event, server: unknown, name: unknown, args: unknown) => {
+    const promptArgs: Record<string, string> = {};
+    if (args !== undefined) {
+      if (typeof args !== "object" || args === null || Array.isArray(args)) {
+        throw new Error("Prompt arguments must be an object.");
+      }
+      for (const [key, value] of Object.entries(args as Record<string, unknown>)) {
+        promptArgs[key] = String(value);
+      }
+    }
+    return requireSession().mcp.getPrompt(
+      requireString(server, "MCP server"),
+      requireString(name, "Prompt name"),
+      promptArgs,
+    );
+  });
+  handle(IPC_CHANNELS.mcpOauthStart, async (_event, server: unknown) => {
+    const session = requireSession();
+    const name = requireString(server, "MCP server");
+    const target = session.mcp.oauthTarget(name);
+    if (!target) throw new Error(`MCP server ${name} has no remote URL for OAuth.`);
+    const config = await discoverOAuthConfig(target.resourceUrl, target.config);
+    const pkce = createPkce();
+    const state = createOAuthState();
+    oauthPending.set(`${session.root}\u0000${name}`, {
+      config,
+      resourceUrl: target.resourceUrl,
+      verifier: pkce.verifier,
+      state,
+      createdAt: Date.now(),
+    });
+    return {
+      authorizationUrl: buildAuthorizationUrl({
+        config,
+        resourceUrl: target.resourceUrl,
+        state,
+        pkce,
+      }),
+      redirectUri: config.redirectUri ?? DEFAULT_REDIRECT_URI,
+    };
+  });
+  handle(
+    IPC_CHANNELS.mcpOauthComplete,
+    async (_event, server: unknown, callbackUrl: unknown): Promise<ToolsInfo> => {
+      const session = requireSession();
+      const name = requireString(server, "MCP server");
+      const pending = oauthPending.get(`${session.root}\u0000${name}`);
+      if (!pending || Date.now() - pending.createdAt > 15 * 60_000) {
+        throw new Error("OAuth flow expired; start authorization again.");
+      }
+      oauthPending.delete(`${session.root}\u0000${name}`);
+      const { code } = parseOAuthCallback(
+        requireString(callbackUrl, "Callback URL"),
+        pending.state,
+        pending.config.redirectUri ?? DEFAULT_REDIRECT_URI,
+      );
+      const tokens = await exchangeAuthorizationCode({
+        config: pending.config,
+        code,
+        verifier: pending.verifier,
+        resourceUrl: pending.resourceUrl,
+      });
+      mcpTokenStore().save(name, tokens, oauthOrigin(pending.resourceUrl));
+      return session.refreshTools();
+    },
+  );
+
+  handle(IPC_CHANNELS.userProfile, (): UserProfileInfo => profileInfo());
+  handle(IPC_CHANNELS.userConstraintAdd, (_event, draft: unknown): UserProfileInfo => {
+    if (typeof draft !== "object" || draft === null) throw new Error(t("error.constraintUnknown"));
+    const typed = draft as ConstraintRuleDraft;
+    const base = {
+      id: randomUUID(),
+      name: requireString(typed.name, "Rule name").slice(0, 200),
+      enabled: true,
+      source: "manual-user",
+      createdAt: new Date().toISOString(),
+    };
+    const rule: ConstraintRule =
+      typed.kind === "forbidden-import"
+        ? { ...base, kind: typed.kind, from: typed.from.trim(), to: typed.to.trim() }
+        : typed.kind === "forbidden-pattern"
+          ? {
+              ...base,
+              kind: typed.kind,
+              pattern: typed.pattern,
+              ...(typed.paths?.length ? { paths: typed.paths } : {}),
+            }
+          : {
+              ...base,
+              kind: "command",
+              command: typed.command.trim(),
+              ...(typed.expectExitCode !== undefined
+                ? { expectExitCode: typed.expectExitCode }
+                : {}),
+            };
+    requireUserProfile().addUserConstraint(rule);
+    return profileInfo();
+  });
+  handle(
+    IPC_CHANNELS.userConstraintToggle,
+    (_event, id: unknown, enabled: unknown): UserProfileInfo => {
+      requireUserProfile().toggleUserConstraint(requireString(id, "Rule id"), enabled === true);
+      return profileInfo();
+    },
+  );
+  handle(IPC_CHANNELS.userConstraintDelete, (_event, id: unknown): UserProfileInfo => {
+    requireUserProfile().deleteUserConstraint(requireString(id, "Rule id"));
+    return profileInfo();
+  });
+  handle(IPC_CHANNELS.preferenceConfirm, (_event, id: unknown): UserProfileInfo => {
+    requireUserProfile().setPreferenceStatus(requireString(id, "Preference id"), "confirmed");
+    return profileInfo();
+  });
+  handle(IPC_CHANNELS.preferenceReject, (_event, id: unknown): UserProfileInfo => {
+    requireUserProfile().setPreferenceStatus(requireString(id, "Preference id"), "rejected");
+    return profileInfo();
+  });
+  handle(IPC_CHANNELS.crossProjectSearch, (_event, query: unknown) =>
+    requireUserProfile().searchCrossProject(requireString(query, "Query"), {
+      excludeRoot: activeSession()?.root,
+    }),
+  );
+  handle(
+    IPC_CHANNELS.crossProjectShareCode,
+    (_event, root: unknown, shareCode: unknown): UserProfileInfo => {
+      requireUserProfile().setShareCode(requireString(root, "Project root"), shareCode === true);
+      return profileInfo();
+    },
+  );
+
   handle(IPC_CHANNELS.mergeInstructions, (): string => {
     const session = activeSession();
     if (!session) return t("dialog.openProjectFirst");
@@ -1775,10 +2427,34 @@ function registerIpcHandlers(): void {
   });
 }
 
+/** https anywhere, http only loopback — the only URLs handed to the OS. */
+function isSafeExternalUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    if (parsed.username || parsed.password) return false;
+    if (parsed.protocol === "https:") return true;
+    return (
+      parsed.protocol === "http:" && ["localhost", "127.0.0.1", "::1"].includes(parsed.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+
 function createWindow(): BrowserWindow {
+  // Reuse the smallest free slot: slots used to only grow, so bounds
+  // entries accumulated forever and late windows spawned off-screen.
+  const usedSlots = new Set(windowSlots.values());
+  let slot = 0;
+  while (usedSlots.has(slot)) slot += 1;
+  nextWindowSlot = Math.max(nextWindowSlot, slot + 1);
+  const displays = screen.getAllDisplays().map((d) => d.workArea);
+  const bounds = boundsStore?.get(slot, displays) ?? { x: 80, y: 60, width: 1480, height: 920 };
   const win = new BrowserWindow({
-    width: 1480,
-    height: 920,
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
     minWidth: 920,
     minHeight: 640,
     show: false,
@@ -1789,41 +2465,58 @@ function createWindow(): BrowserWindow {
     ),
     backgroundColor: "#0a0d14",
     autoHideMenuBar: false,
-    webPreferences: {
-      preload: join(__dirname, "preload.cjs"),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: false,
-      spellcheck: true,
-    },
+    // D14: sandboxed renderer (preload uses only contextBridge/ipcRenderer/webUtils).
+    webPreferences: rendererWebPreferences(join(__dirname, "preload.cjs")),
   });
-
+  if (bounds.maximized) win.maximize();
   windows.set(win.id, win);
+  windowSlots.set(win.id, slot);
+  const persistBounds = (): void => {
+    if (win.isDestroyed()) return;
+    const normal = win.getNormalBounds();
+    boundsStore?.set(slot, { ...normal, maximized: win.isMaximized() });
+  };
+  win.on("resize", persistBounds);
+  win.on("move", persistBounds);
+  win.on("maximize", persistBounds);
+  win.on("unmaximize", persistBounds);
+  win.on("close", persistBounds);
 
   win.once("ready-to-show", () => {
     win.show();
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:/i.test(url)) void shell.openExternal(url);
+    // Only plain https (or loopback http) leaves the app; custom schemes
+    // must not reach OS protocol handlers from renderer content.
+    if (isSafeExternalUrl(url)) void shell.openExternal(url);
     return { action: "deny" };
   });
 
   win.webContents.on("will-navigate", (event, url) => {
-    const current = win.webContents.getURL();
-    if (url === current) return;
+    if (isAppNavigation(url, VITE_DEV_SERVER_URL)) return;
     event.preventDefault();
-    if (/^https?:/i.test(url)) void shell.openExternal(url);
+    if (isSafeExternalUrl(url)) void shell.openExternal(url);
   });
 
   win.on("closed", () => {
     windows.delete(win.id);
+    taskTrackers.delete(win.id);
+    badgeByWindow.delete(win.id);
+    refreshBadge();
+    windowSlots.delete(win.id);
     // Closing a window closes only its own session; parallel projects in
     // other windows keep running.
     sessionRegistry.detach(win.id);
     rebuildApplicationMenu();
   });
-  win.on("focus", () => rebuildApplicationMenu());
+  win.on("focus", () => {
+    rebuildApplicationMenu();
+    if ((badgeByWindow.get(win.id) ?? 0) > 0) {
+      badgeByWindow.set(win.id, nextBadgeCount(badgeByWindow.get(win.id) ?? 0, "focused"));
+      refreshBadge();
+    }
+  });
 
   if (VITE_DEV_SERVER_URL) {
     void win.loadURL(VITE_DEV_SERVER_URL);
@@ -1882,6 +2575,21 @@ function runPackagedSmoke(win: BrowserWindow): void {
 }
 
 function initializeApplication(): void {
+  boundsStore = new WindowBoundsStore(join(app.getPath("userData"), "window-bounds.json"));
+  // D14: strict CSP on every renderer response (dev relaxes for Vite HMR only).
+  // Deny web permission requests by default (audit L12): the renderer
+  // needs no camera/mic/geolocation/notifications web APIs.
+  electronSession.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+    callback(permission === "clipboard-sanitized-write");
+  });
+  electronSession.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    callback({
+      responseHeaders: {
+        ...details.responseHeaders,
+        "Content-Security-Policy": [rendererCsp(Boolean(VITE_DEV_SERVER_URL))],
+      },
+    });
+  });
   initLlmLog(join(app.getPath("userData"), "logs"));
   appDatabase = openAppDatabase(join(app.getPath("userData"), "jin.db"));
   settingsStore = new SettingsStore(appDatabase);
@@ -1891,6 +2599,12 @@ function initializeApplication(): void {
   // always visible in Settings even when no project is open.
   globalSkills = new SkillManager(homedir(), defaultUserSkillRoots());
   globalMcp = new McpManager(join(homedir(), ".config", "jin"));
+  globalMcp.setTokenProvider(
+    oauthTokenProvider({
+      store: mcpTokenStore(),
+      configFor: (serverName) => globalMcp?.oauthTarget(serverName) ?? null,
+    }),
+  );
   const settings = settingsStore.get();
   applyNativeTheme(settings.theme);
   updateService = new UpdateService({
@@ -1905,6 +2619,11 @@ function initializeApplication(): void {
   registerIpcHandlers();
   rebuildApplicationMenu();
   const win = createWindow();
+  // D15: `jin <dir>` opens that project in the first window.
+  const argvProject = projectPathFromArgv(process.argv, isDirectoryPath);
+  if (argvProject && process.env.JIN_SMOKE_TEST !== "1") {
+    void runInWindow(win.id, () => openProjectPath(argvProject)).catch(() => undefined);
+  }
   applicationInitialized = true;
   if (appDatabase.schemaWarning) {
     void showMessage({
@@ -1968,19 +2687,31 @@ const hasLock = app.requestSingleInstanceLock();
 if (!hasLock) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
+  const openExternalProjectPath = (path: string | null): void => {
+    // D15: a folder passed by a second launch / Finder open-file opens in
+    // its own window when the current one already holds a project.
+    const existing = currentWindow();
+    const target =
+      existing && !sessionRegistry.sessionForWindow(existing.id) ? existing : createWindow();
+    if (target.isMinimized()) target.restore();
+    target.show();
+    target.focus();
+    if (path) {
+      void runInWindow(target.id, () => openProjectPath(path)).catch(() => undefined);
+    }
+  };
+  app.on("second-instance", (_event, argv) => {
     if (!applicationInitialized) {
       initializeApplicationOrReport();
       return;
     }
-    const win = currentWindow();
-    if (!win) {
-      createWindow();
-      return;
-    }
-    if (win.isMinimized()) win.restore();
-    win.show();
-    win.focus();
+    openExternalProjectPath(projectPathFromArgv(argv, isDirectoryPath));
+  });
+  // macOS: folder dropped on the Dock icon / opened with Jin.
+  app.on("open-file", (event, path) => {
+    event.preventDefault();
+    if (!applicationInitialized) return;
+    openExternalProjectPath(isDirectoryPath(path) ? path : null);
   });
 
   void app.whenReady().then(() => {
@@ -2019,6 +2750,7 @@ if (!hasLock) {
   });
 
   app.on("before-quit", () => {
+    for (const manager of devServers.values()) void manager.stop();
     sessionRegistry.closeAll();
     if (appDatabase) {
       try {

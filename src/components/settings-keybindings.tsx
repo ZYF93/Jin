@@ -1,10 +1,13 @@
-import { useEffect, useState } from "react";
-import { RotateCcw, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Download, RotateCcw, Upload, X } from "lucide-react";
 import type { AppSettings, SettingsPatch } from "../../shared/ipc";
 import {
   KEYBINDING_COMMANDS,
   acceleratorFromKeyEvent,
   formatAccelerator,
+  keybindingsExportPayload,
+  parseKeybindingsExport,
+  reservedAcceleratorReason,
   resolveKeybindings,
   type KeybindingCommand,
   type KeybindingOverrides,
@@ -31,6 +34,9 @@ const LABELS: Record<KeybindingCommand, [string, string]> = {
   reject: ["拒绝提案", "Reject proposal"],
   toggleIntents: ["切换意图面板", "Toggle intent panel"],
   settings: ["设置", "Settings"],
+  sendMessage: ["发送消息（回车仍可发送）", "Send message (Enter still sends)"],
+  stopAgent: ["停止 agent", "Stop agent"],
+  toggleMode: ["切换改动/只读模式", "Toggle change/read-only mode"],
 };
 
 function platform(): "darwin" | "other" {
@@ -52,6 +58,8 @@ export function KeybindingsGroup({
   const resolved = resolveKeybindings(overrides);
   const [recording, setRecording] = useState<KeybindingCommand | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const importRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!recording) return;
@@ -83,6 +91,17 @@ export function KeybindingsGroup({
             lang,
             "需要带修饰键的组合（或功能键），单独按键会与输入冲突。",
             "Use a modifier combination (or a function key); bare keys conflict with typing.",
+          ),
+        );
+        return;
+      }
+      const reserved = reservedAcceleratorReason(accelerator);
+      if (reserved) {
+        setError(
+          L(
+            lang,
+            `${formatAccelerator(accelerator, platform())} 是系统保留键（${reserved}），绑了也不会生效，换一个。`,
+            `${formatAccelerator(accelerator, platform())} is system-reserved (${reserved}) and would never fire; pick another.`,
           ),
         );
         return;
@@ -181,6 +200,75 @@ export function KeybindingsGroup({
           {error}
         </div>
       ) : null}
+      <div className="flex flex-wrap items-center gap-1.5 px-4 py-2.5">
+        <button
+          type="button"
+          className="btn h-8 text-[11.5px]"
+          onClick={() => {
+            const blob = new Blob([JSON.stringify(keybindingsExportPayload(overrides), null, 2)], {
+              type: "application/json",
+            });
+            const url = URL.createObjectURL(blob);
+            const anchor = document.createElement("a");
+            anchor.href = url;
+            anchor.download = "jin-keybindings.json";
+            anchor.click();
+            URL.revokeObjectURL(url);
+            setNotice(L(lang, "快捷键已导出。", "Keybindings exported."));
+          }}
+        >
+          <Download size={11} />
+          {L(lang, "导出快捷键", "Export keybindings")}
+        </button>
+        <input
+          ref={importRef}
+          type="file"
+          accept="application/json,.json"
+          aria-label={L(lang, "导入快捷键文件", "Import keybindings file")}
+          className="hidden"
+          onChange={(event) => {
+            const file = event.target.files?.[0];
+            event.target.value = "";
+            if (!file) return;
+            void file
+              .text()
+              .then((text) => {
+                const parsed = parseKeybindingsExport(JSON.parse(text) as unknown);
+                if (!parsed) {
+                  setError(
+                    L(
+                      lang,
+                      "这不是 Jin 快捷键导出文件，未做任何改动。",
+                      "Not a Jin keybindings export; nothing changed.",
+                    ),
+                  );
+                  return;
+                }
+                setError(null);
+                save({ keybindings: parsed });
+                setNotice(
+                  L(
+                    lang,
+                    "快捷键已导入（未知/冲突/系统保留键已丢弃）。",
+                    "Keybindings imported (unknown/conflicting/system-reserved chords dropped).",
+                  ),
+                );
+              })
+              .catch(() =>
+                setError(L(lang, "导入文件无法解析。", "Import file could not be parsed.")),
+              );
+          }}
+        />
+        <button
+          type="button"
+          className="btn h-8 text-[11.5px]"
+          onClick={() => importRef.current?.click()}
+        >
+          <Upload size={11} />
+          {L(lang, "导入快捷键", "Import keybindings")}
+        </button>
+        {notice ? <span className="text-[11.5px] text-[var(--muted)]">{notice}</span> : null}
+      </div>
     </Group>
   );
 }

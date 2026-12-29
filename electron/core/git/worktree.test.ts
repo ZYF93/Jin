@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  dirtyPorcelainLines,
   parseWorktreeList,
+  uniqueWorktreeSlug,
   WorktreeError,
   WorktreeService,
   worktreeBranch,
@@ -19,6 +21,11 @@ function fakeGit(handlers: Record<string, string>): { run: GitRunner; calls: str
     calls.push(args);
     const key = args.slice(0, 2).join(" ");
     const stdout = handlers[key] ?? handlers[args[0]] ?? "";
+    // show-ref --verify fails (code 1) when the branch does not exist;
+    // a handler entry for it means "branch exists".
+    if (args[0] === "show-ref" && handlers[key] === undefined && handlers[args[0]] === undefined) {
+      return { stdout: "", stderr: "", code: 1 };
+    }
     return { stdout, stderr: "", code: 0 };
   };
   return { run, calls };
@@ -148,5 +155,30 @@ describe("WorktreeService", () => {
       "/home/dev/repo-jin-worktrees/fix-login",
     ]);
     expect(calls.flat()).not.toContain("branch");
+  });
+});
+
+describe("H12 worktree self-lock / slug reuse", () => {
+  it("ignored .jin/cache does not count as dirty; other work does", () => {
+    expect(dirtyPorcelainLines("!! .jin/cache/\n!! .jin/cache/worktree-task.json\n")).toEqual([]);
+    expect(dirtyPorcelainLines(" M src/a.ts\n!! .jin/cache/\n")).toEqual([" M src/a.ts"]);
+    expect(dirtyPorcelainLines("!! node_modules/\n")).toEqual(["!! node_modules/"]);
+    expect(dirtyPorcelainLines(" M .jin/cache/tracked.json\n")).toHaveLength(1);
+  });
+
+  it("unique slug skips kept branches and Windows-separator paths", () => {
+    expect(uniqueWorktreeSlug("fix-login", [], ["jin/fix-login"])).toBe("fix-login-2");
+    expect(uniqueWorktreeSlug("fix-login", ["C:\\dev\\repo-jin-worktrees\\fix-login"], [])).toBe(
+      "fix-login-2",
+    );
+    expect(uniqueWorktreeSlug("fresh", [], ["jin/other"])).toBe("fresh");
+  });
+
+  it("create reports already-exists when the kept branch remains", async () => {
+    const { run } = fakeGit({ "worktree list": LIST, "show-ref --verify": "abc" });
+    const service = new WorktreeService(ROOT, run);
+    await expect(service.create({ slug: "fix-login" })).rejects.toMatchObject({
+      code: "already-exists",
+    });
   });
 });

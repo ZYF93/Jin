@@ -2,6 +2,15 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <!-- Production CSP: file:// responses carry no HTTP headers, so the
+         policy must live in the document (audit H2). Keep in sync with
+         rendererCsp(false) in electron/core/window/security.ts. Dev HMR
+         additionally needs the header relaxation in main; if the dev
+         server breaks, strip/relax this meta via a Vite transform. -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: jin-image:; font-src 'self' data:; connect-src 'self'; media-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
     <link rel="icon" type="image/svg+xml" href="/jin.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="dark light" />

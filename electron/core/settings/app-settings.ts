@@ -18,6 +18,7 @@ import { deleteSetting, getSetting, setSetting, type AppDatabase } from "../db/a
 import { normalizeKeybindingOverrides } from "../../../shared/keybindings";
 import { ulid } from "../ids/ulid";
 import { sandboxStatus, type SandboxStatus } from "../agent/sandbox";
+import { normalizeModelTiers } from "../agent/phase-routing";
 
 const SETTINGS_KEY = "app.settings.v1";
 const API_KEY = "app.provider.apiKey.v1";
@@ -32,6 +33,9 @@ interface StoredProvider {
   compactionRatio: number;
   inputPricePerMillion: number;
   outputPricePerMillion: number;
+  /** Absent = unconfigured (cached tokens bill at input rate, no savings). */
+  cacheReadPricePerMillion?: number;
+  cacheWritePricePerMillion?: number;
   searchEndpoint: string;
   customHeaders: Record<string, string>;
   compactionMode: "auto" | "trim" | "llm";
@@ -94,6 +98,8 @@ function defaults(): StoredSettings {
       compactionRatio: DEFAULT_COMPACTION_RATIO,
       inputPricePerMillion: 0,
       outputPricePerMillion: 0,
+      cacheReadPricePerMillion: undefined,
+      cacheWritePricePerMillion: undefined,
       searchEndpoint: "",
       customHeaders: {},
       compactionMode: "auto",
@@ -106,6 +112,9 @@ function defaults(): StoredSettings {
       maxWorkers: 0,
       rtkCompression: false,
       smokeTest: "off",
+      pixelDiffMode: "warn",
+      pixelUpdateBaselines: false,
+      visionVerify: "auto",
       // Default ON (evaluated in docs/sandbox.md): agent shell/checks run
       // with env whitelist + isolation unless the user opts out. A stored
       // explicit false is preserved; only unset/new installs get the default.
@@ -119,6 +128,9 @@ function defaults(): StoredSettings {
       l0MaxAttempts: 3,
       scanEstimateNotice: true,
       scanProgressTokens: true,
+      modelTiers: { cheap: "", standard: "", strong: "" },
+      implementationTokenBudget: 2_000_000,
+      implementationBudgetUsd: 0,
     },
     identity: {
       actorId: `user:${currentUserName()}:${ulid()}`,
@@ -129,6 +141,7 @@ function defaults(): StoredSettings {
       reduceMotion: false,
       fontScale: 1,
       keybindings: {},
+      taskNotifications: true,
     },
     updates: {
       autoCheck: true,
@@ -256,6 +269,18 @@ function normalize(raw: unknown): StoredSettings {
         10_000,
         fallback.provider.outputPricePerMillion,
       ),
+      // Cache prices stay ABSENT when unconfigured: 0 would claim free
+      // cache reads and invent savings in the usage ledger.
+      cacheReadPricePerMillion:
+        typeof provider.cacheReadPricePerMillion === "number" &&
+        Number.isFinite(provider.cacheReadPricePerMillion)
+          ? clamp(provider.cacheReadPricePerMillion, 0, 10_000, 0)
+          : undefined,
+      cacheWritePricePerMillion:
+        typeof provider.cacheWritePricePerMillion === "number" &&
+        Number.isFinite(provider.cacheWritePricePerMillion)
+          ? clamp(provider.cacheWritePricePerMillion, 0, 10_000, 0)
+          : undefined,
       searchEndpoint:
         typeof provider.searchEndpoint === "string"
           ? provider.searchEndpoint.trim()
@@ -302,6 +327,20 @@ function normalize(raw: unknown): StoredSettings {
         agent.smokeTest === "auto" || agent.smokeTest === "off"
           ? agent.smokeTest
           : fallback.agent.smokeTest,
+      pixelDiffMode:
+        agent.pixelDiffMode === "off" ||
+        agent.pixelDiffMode === "warn" ||
+        agent.pixelDiffMode === "hard"
+          ? agent.pixelDiffMode
+          : fallback.agent.pixelDiffMode,
+      pixelUpdateBaselines:
+        typeof agent.pixelUpdateBaselines === "boolean"
+          ? agent.pixelUpdateBaselines
+          : fallback.agent.pixelUpdateBaselines,
+      visionVerify:
+        agent.visionVerify === "auto" || agent.visionVerify === "on" || agent.visionVerify === "off"
+          ? agent.visionVerify
+          : fallback.agent.visionVerify,
       // Default-on migration: settings written before sandbox defaulted
       // ON carry an explicit-looking `sandbox: false` that was really
       // just the old default, so existing installs never got the new
@@ -369,6 +408,25 @@ function normalize(raw: unknown): StoredSettings {
         typeof agent.scanProgressTokens === "boolean"
           ? agent.scanProgressTokens
           : fallback.agent.scanProgressTokens,
+      modelTiers: normalizeModelTiers(agent.modelTiers),
+      implementationTokenBudget: Math.round(
+        clamp(
+          typeof agent.implementationTokenBudget === "number"
+            ? agent.implementationTokenBudget
+            : (fallback.agent.implementationTokenBudget ?? 2_000_000),
+          10_000,
+          20_000_000,
+          fallback.agent.implementationTokenBudget ?? 2_000_000,
+        ),
+      ),
+      implementationBudgetUsd: clamp(
+        typeof agent.implementationBudgetUsd === "number"
+          ? agent.implementationBudgetUsd
+          : (fallback.agent.implementationBudgetUsd ?? 0),
+        0,
+        100_000,
+        fallback.agent.implementationBudgetUsd ?? 0,
+      ),
     },
     identity: {
       actorId:
@@ -391,6 +449,10 @@ function normalize(raw: unknown): StoredSettings {
         fallback.ui.fontScale,
       ),
       keybindings: normalizeKeybindingOverrides(ui.keybindings),
+      taskNotifications:
+        typeof ui.taskNotifications === "boolean"
+          ? ui.taskNotifications
+          : fallback.ui.taskNotifications,
     },
     updates: {
       autoCheck:
@@ -398,6 +460,25 @@ function normalize(raw: unknown): StoredSettings {
       feedUrl: normalizeFeedUrlSetting(updates.feedUrl) ?? fallback.updates.feedUrl,
     },
   };
+}
+
+export interface SecretStorageStatus {
+  /** OS-backed encryption (keychain/DPAPI/libsecret) is available. */
+  encryptionAvailable: boolean;
+  /** Secrets are (or would be) stored as base64 — plaintext-equivalent. */
+  degraded: boolean;
+  /** Stored secrets currently in the degraded b64 form. */
+  degradedSecretCount: number;
+  /** UI-visible warning when degraded secrets exist, else null. */
+  warning: string | null;
+}
+
+export function secretEncryptionAvailable(): boolean {
+  try {
+    return safeStorage?.isEncryptionAvailable?.() === true;
+  } catch {
+    return false;
+  }
 }
 
 function encodeSecret(value: string): string {
@@ -490,6 +571,39 @@ export class SettingsStore {
     return this.corrupt?.warning ?? null;
   }
 
+  /**
+   * Backend state for the base64 secret fallback (audit H3): when OS
+   * encryption is unavailable (e.g. Linux without a keyring), secrets are
+   * stored base64 — plaintext-equivalent. That must be visible, never
+   * silent: `warning` is non-null once any degraded secret is on disk and
+   * is folded into `get().storageWarning` for the Settings UI.
+   */
+  secretStorageStatus(): SecretStorageStatus {
+    const encryptionAvailable = secretEncryptionAvailable();
+    let degradedSecretCount = 0;
+    try {
+      const row = this.app.db
+        .prepare("SELECT COUNT(*) AS n FROM settings WHERE value LIKE 'b64:%'")
+        .get() as { n?: number } | undefined;
+      degradedSecretCount = typeof row?.n === "number" ? row.n : 0;
+    } catch {
+      degradedSecretCount = 0;
+    }
+    const degraded = !encryptionAvailable || degradedSecretCount > 0;
+    return {
+      encryptionAvailable,
+      degraded,
+      degradedSecretCount,
+      warning:
+        degradedSecretCount > 0
+          ? `Secret storage is DEGRADED: OS encryption is unavailable, so ${degradedSecretCount} ` +
+            `stored secret(s) (provider/GitHub/MCP tokens) are kept base64-encoded in the local ` +
+            `database — readable by anyone with access to your user profile. Install/enable a ` +
+            `system keyring (or use a platform with DPAPI/Keychain), then re-save your keys.`
+          : null,
+    };
+  }
+
   private writeRaw(settings: StoredSettings): void {
     setSetting(this.app, SETTINGS_KEY, JSON.stringify(settings));
   }
@@ -550,7 +664,16 @@ export class SettingsStore {
         autoCheck: raw.updates.autoCheck,
         feedUrl: raw.updates.feedUrl,
       },
-      storageWarning: this.corrupt?.warning ?? null,
+      storageWarning:
+        [this.corrupt?.warning, this.secretStorageStatus().warning].filter(Boolean).join(" ") ||
+        null,
+      secretStorage: (() => {
+        const s = this.secretStorageStatus();
+        return {
+          encrypted: s.encryptionAvailable && s.degradedSecretCount === 0,
+          warning: s.warning,
+        };
+      })(),
     };
   }
 
@@ -562,6 +685,34 @@ export class SettingsStore {
   getSearchApiKey(): string | null {
     const stored = getSetting(this.app, SEARCH_API_KEY);
     return stored ? decodeSecret(stored) : null;
+  }
+
+  /**
+   * Named secrets (GitHub import token, MCP OAuth tokens): same
+   * safeStorage encoding as provider keys, main-process only. The
+   * renderer only ever learns whether one exists (`hasSecret`), never
+   * the value. Names are allowlisted to a safe key shape.
+   */
+  private secretKey(name: string): string {
+    if (!/^[a-z0-9][a-z0-9._-]{0,80}$/i.test(name)) {
+      throw new Error(`Invalid secret name: ${name}`);
+    }
+    return `app.secret.${name}.v1`;
+  }
+
+  getSecret(name: string): string | null {
+    const stored = getSetting(this.app, this.secretKey(name));
+    return stored ? decodeSecret(stored) : null;
+  }
+
+  hasSecret(name: string): boolean {
+    return Boolean(this.getSecret(name));
+  }
+
+  setSecret(name: string, value: string | null): void {
+    const key = this.secretKey(name);
+    if (value === null || value.trim() === "") deleteSetting(this.app, key);
+    else setSetting(this.app, key, encodeSecret(value.trim()));
   }
 
   /**
@@ -652,6 +803,18 @@ export class SettingsStore {
         10_000,
         raw.provider.outputPricePerMillion,
       );
+    }
+    if (patch.providerCacheReadPrice !== undefined) {
+      raw.provider.cacheReadPricePerMillion =
+        patch.providerCacheReadPrice === null
+          ? undefined
+          : clamp(patch.providerCacheReadPrice, 0, 10_000, 0);
+    }
+    if (patch.providerCacheWritePrice !== undefined) {
+      raw.provider.cacheWritePricePerMillion =
+        patch.providerCacheWritePrice === null
+          ? undefined
+          : clamp(patch.providerCacheWritePrice, 0, 10_000, 0);
     }
     if (typeof patch.providerSearchEndpoint === "string") {
       raw.provider.searchEndpoint = patch.providerSearchEndpoint.trim();
@@ -751,6 +914,26 @@ export class SettingsStore {
     if (typeof patch.agentSandbox === "boolean") {
       raw.agent.sandbox = patch.agentSandbox;
     }
+    if (
+      patch.agentPixelDiffMode === "off" ||
+      patch.agentPixelDiffMode === "warn" ||
+      patch.agentPixelDiffMode === "hard"
+    ) {
+      raw.agent.pixelDiffMode = patch.agentPixelDiffMode;
+    }
+    if (typeof patch.agentPixelUpdateBaselines === "boolean") {
+      raw.agent.pixelUpdateBaselines = patch.agentPixelUpdateBaselines;
+    }
+    if (
+      patch.agentVisionVerify === "auto" ||
+      patch.agentVisionVerify === "on" ||
+      patch.agentVisionVerify === "off"
+    ) {
+      raw.agent.visionVerify = patch.agentVisionVerify;
+    }
+    if (typeof patch.uiTaskNotifications === "boolean") {
+      raw.ui.taskNotifications = patch.uiTaskNotifications;
+    }
     if (typeof patch.agentMaxSteps === "number") {
       raw.agent.maxSteps = Math.round(clamp(patch.agentMaxSteps, 4, 128, raw.agent.maxSteps));
     }
@@ -782,6 +965,30 @@ export class SettingsStore {
     }
     if (typeof patch.agentScanProgressTokens === "boolean") {
       raw.agent.scanProgressTokens = patch.agentScanProgressTokens;
+    }
+    if (patch.agentModelTiers && typeof patch.agentModelTiers === "object") {
+      raw.agent.modelTiers = normalizeModelTiers({
+        ...normalizeModelTiers(raw.agent.modelTiers),
+        ...patch.agentModelTiers,
+      });
+    }
+    if (typeof patch.agentImplementationTokenBudget === "number") {
+      raw.agent.implementationTokenBudget = Math.round(
+        clamp(
+          patch.agentImplementationTokenBudget,
+          10_000,
+          20_000_000,
+          raw.agent.implementationTokenBudget ?? 2_000_000,
+        ),
+      );
+    }
+    if (typeof patch.agentImplementationBudgetUsd === "number") {
+      raw.agent.implementationBudgetUsd = clamp(
+        patch.agentImplementationBudgetUsd,
+        0,
+        100_000,
+        raw.agent.implementationBudgetUsd ?? 0,
+      );
     }
     if (typeof patch.uiFontScale === "number") {
       raw.ui.fontScale = clamp(patch.uiFontScale, 0.85, 1.3, raw.ui.fontScale);
@@ -832,6 +1039,8 @@ export class SettingsStore {
     compactionMode: "auto" | "trim" | "llm";
     inputPricePerMillion: number;
     outputPricePerMillion: number;
+    cacheReadPricePerMillion?: number;
+    cacheWritePricePerMillion?: number;
     searchEndpoint: string;
     searchApiKey: string | null;
     customHeaders: Record<string, string>;
@@ -848,6 +1057,8 @@ export class SettingsStore {
       compactionMode: settings.provider.compactionMode ?? "auto",
       inputPricePerMillion: settings.provider.inputPricePerMillion ?? 0,
       outputPricePerMillion: settings.provider.outputPricePerMillion ?? 0,
+      cacheReadPricePerMillion: settings.provider.cacheReadPricePerMillion,
+      cacheWritePricePerMillion: settings.provider.cacheWritePricePerMillion,
       searchEndpoint: settings.provider.searchEndpoint ?? "",
       searchApiKey: this.getSearchApiKey(),
       customHeaders: settings.provider.customHeaders ?? {},

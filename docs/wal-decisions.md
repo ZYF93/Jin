@@ -52,30 +52,20 @@ must read the old history forever, not a rewrite of it.
   clone re-cloned), a human decision outside the app, never an app
   feature.
 
-## Retired panel stubs: deleting them locally
+## Retired panel stubs: removed
 
-`src/components/SettingsDialog.tsx`, `src/components/GitPanel.tsx` and
-`src/components/ConstraintPanel.tsx` are empty stubs (`export {}`).
-The panels were retired (settings moved to `SettingsPage` /
-`SettingsSections`, git to `GitPage`), and nothing imports the stubs.
-They still exist because the snapshot push channel used to publish
-this repository cannot delete remote files; overwriting them with
-stubs was the strongest deletion it could express.
+The retired panels (`SettingsDialog`, `GitPanel`, `ConstraintPanel`)
+once survived as empty stubs (`export {}`) because the snapshot push
+channel used to publish this repository cannot delete remote files.
+That is no longer the state of the tree: `SettingsDialog.tsx` and
+`GitPanel.tsx` have been deleted locally, `ConstraintPanel.tsx` never
+existed in this tree, and nothing imports any of the three names
+(`builder-config.test.ts` guards both facts). Settings live in
+`SettingsPage` / `SettingsSections`, git in `GitPage`.
 
-To remove them for real, in a normal local clone:
-
-```sh
-git rm src/components/SettingsDialog.tsx \
-       src/components/GitPanel.tsx \
-       src/components/ConstraintPanel.tsx
-# verify nothing referenced them (only a historical comment should remain)
-grep -rn "SettingsDialog\|GitPanel\|ConstraintPanel" src electron shared
-git commit -m "chore: remove retired panel stubs"
-git push
-```
-
-Do not delete them in a tree that will be published through the
-snapshot channel: the deletion would not reach the remote, and the
-next snapshot would silently resurrect the stubs. After the local
-`git rm` lands on the remote, the stubs are gone for everyone and this
-section can be deleted with them.
+One caveat remains for whoever publishes the deletion: it must reach
+the remote through a channel that can actually delete files (a normal
+`git push` of the deletion). Publishing through the snapshot channel
+alone would leave the remote stubs in place, and a later snapshot
+taken from the remote could resurrect them locally. Once the deletion
+is on the remote, this section is pure history and can be dropped.

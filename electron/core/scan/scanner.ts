@@ -3,6 +3,8 @@ import { basename, dirname, extname, join, relative, resolve, sep } from "node:p
 import type { ArchEdgeDraft, ArchNodeDraft, L1Kind, NodeKind } from "../../../shared/ledger/types";
 import { stableIds } from "../ids/stable";
 import type { JinConfig } from "../project/config";
+import { PerfRecorder, type PerfReport } from "../perf/perf";
+import { binaryDocumentKind, extractBinaryDocument } from "../documents/extract";
 
 const SOURCE_EXTENSIONS = new Set([
   ".ts",
@@ -17,6 +19,15 @@ const SOURCE_EXTENSIONS = new Set([
   ".kt",
   ".kts",
   ".go",
+  ".rs",
+  ".c",
+  ".h",
+  ".cc",
+  ".cpp",
+  ".cxx",
+  ".hpp",
+  ".hxx",
+  ".hh",
 ]);
 
 /**
@@ -25,7 +36,7 @@ const SOURCE_EXTENSIONS = new Set([
  * way code is organized by exports/imports. Extractors stay isolated per
  * file type; the architecture pipeline above them is one.
  */
-const DOCUMENT_EXTENSIONS = new Set([".md", ".markdown", ".txt"]);
+const DOCUMENT_EXTENSIONS = new Set([".md", ".markdown", ".txt", ".docx", ".pdf", ".epub"]);
 
 const DEFAULT_IGNORES = new Set([
   ".git",
@@ -45,6 +56,8 @@ const DEFAULT_IGNORES = new Set([
 
 const MAX_FILES = 5000;
 const MAX_BYTES = 512 * 1024;
+/** Binary documents (PDF/DOCX/EPUB) are routinely larger than source files. */
+const MAX_DOCUMENT_BYTES = 16 * 1024 * 1024;
 
 export interface ScanMember {
   name: string;
@@ -102,6 +115,12 @@ export interface ScanResult {
   stats: ScanStats;
   scannedAt: string;
   manifest: ScanManifest;
+  /**
+   * Segment timings (batch B item 40): collect / parse / graph, plus
+   * manifest cache hits/misses — a slow scan names its segment instead
+   * of one opaque total. Always recorded; see perf/perf.ts.
+   */
+  perf?: PerfReport & { cacheHits: number; cacheMisses: number };
   /** Extension counts of files seen but not scannable (empty-scan diagnosis). */
   discoveredExtensions?: Record<string, number>;
 }
@@ -123,7 +142,7 @@ export interface ScanOptions {
   >;
 }
 
-const SCANNER_PARSER_VERSION = 4;
+const SCANNER_PARSER_VERSION = 5;
 
 function isSourceFile(path: string): boolean {
   return SOURCE_EXTENSIONS.has(extname(path).toLowerCase());
@@ -413,6 +432,14 @@ function classifyKind(path: string, exports: readonly string[], source: string):
   }
   if (lower.endsWith(".py") && /^class\s+[A-Za-z_]\w*/m.test(code)) return "entity";
   if (lower.endsWith(".go") && /^type\s+[A-Za-z_]\w*\s+struct\b/m.test(code)) return "entity";
+  if (lower.endsWith(".rs")) {
+    if (/^\s*(?:pub\s+)?(?:struct|enum|trait|union)\s+/m.test(code)) return "entity";
+    if (/^\s*(?:pub\s+)?(?:async\s+)?fn\s+/m.test(code)) return "function";
+  }
+  if (/\.(?:c|h|cc|cpp|cxx|hpp|hxx|hh)$/.test(lower)) {
+    if (/^\s*(?:class|struct|union|enum)\s+[A-Za-z_]\w*/m.test(code)) return "entity";
+    if (/^[A-Za-z_][\w:<>*&\s]*\b[A-Za-z_]\w*\s*\([^;]*\)\s*\{/m.test(code)) return "function";
+  }
   return "module";
 }
 
@@ -559,6 +586,92 @@ function parseGo(text: string): {
 }
 
 /**
+ * Rust extractor (item 28): `use` paths and `mod` declarations are the
+ * edges (`crate::a::b` is encoded `crate:a/b` for resolveImport, `mod foo`
+ * as `./foo`), pub items are exports, every fn is a member. Structural
+ * only — rust-analyzer facts merge on top when available.
+ */
+function parseRust(text: string): {
+  imports: string[];
+  exports: string[];
+  members: ScanMember[];
+} {
+  const code = stripComments(text);
+  const imports = unique([
+    ...[...code.matchAll(/^\s*(?:pub\s+)?use\s+([A-Za-z_][\w:]*)/gm)].map((match) => {
+      const path = match[1] ?? "";
+      if (path.startsWith("crate::")) return `crate:${path.slice(7).replace(/::/g, "/")}`;
+      if (path.startsWith("self::")) return `./${path.slice(6).replace(/::/g, "/")}`;
+      if (path.startsWith("super::")) return `../${path.slice(7).replace(/::/g, "/")}`;
+      return path.split("::")[0] ?? path;
+    }),
+    ...[...code.matchAll(/^\s*(?:pub\s+)?mod\s+([A-Za-z_]\w*)\s*;/gm)].map(
+      (match) => `./${match[1]}`,
+    ),
+    ...[...code.matchAll(/^\s*extern\s+crate\s+([A-Za-z_]\w*)/gm)].map((match) => match[1] ?? ""),
+  ]).filter(Boolean);
+  const exports = unique(
+    [
+      ...code.matchAll(
+        /^\s*pub\s+(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|type|const|static|mod|union)\s+([A-Za-z_]\w*)/gm,
+      ),
+      ...code.matchAll(/^\s*pub\s+use\s+[\w:]+::([A-Za-z_]\w*)/gm),
+    ]
+      .map((match) => match[1])
+      .filter((value): value is string => Boolean(value)),
+  );
+  const members: ScanMember[] = [];
+  const seen = new Set<string>();
+  for (const match of code.matchAll(
+    /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?fn\s+([A-Za-z_]\w*)/gm,
+  )) {
+    const name = match[1];
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    members.push({ name, kind: "method" });
+    if (members.length >= 60) break;
+  }
+  return { imports, exports: exports.slice(0, 80), members };
+}
+
+/**
+ * C/C++ extractor (item 28): quoted includes are local edges, angle
+ * includes are external, classes/structs/enums/namespaces and free
+ * functions are exports/members. clangd facts merge on top.
+ */
+function parseCpp(text: string): {
+  imports: string[];
+  exports: string[];
+  members: ScanMember[];
+} {
+  const code = stripComments(text);
+  const imports = unique([
+    ...[...code.matchAll(/^\s*#\s*include\s*"([^"]+)"/gm)].map((match) =>
+      (match[1] ?? "").startsWith(".") ? (match[1] ?? "") : `./${match[1]}`,
+    ),
+    ...[...code.matchAll(/^\s*#\s*include\s*<([^>]+)>/gm)].map((match) => match[1] ?? ""),
+  ]).filter(Boolean);
+  const types = [
+    ...code.matchAll(/^\s*(?:class|struct|union|enum(?:\s+class)?|namespace)\s+([A-Za-z_]\w*)/gm),
+  ].map((match) => match[1] as string);
+  const funcMatches = [
+    ...code.matchAll(
+      /^[A-Za-z_][\w:<>*&,\s]*?\b([A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept\s*)?\{/gm,
+    ),
+  ].filter((match) => !["if", "for", "while", "switch", "return"].includes(match[1] ?? ""));
+  const funcs = funcMatches.map((match) => match[1] as string);
+  const members: ScanMember[] = [];
+  const seen = new Set<string>();
+  for (const name of funcs) {
+    if (seen.has(name)) continue;
+    seen.add(name);
+    members.push({ name, kind: "method" });
+    if (members.length >= 60) break;
+  }
+  return { imports, exports: unique([...types, ...funcs]).slice(0, 80), members };
+}
+
+/**
  * Document extractor: headings are the structure (exports = top headings,
  * members = sections with lines), relative links/references are the edges.
  * Plain text falls back to chapter/numbered heading lines.
@@ -665,6 +778,12 @@ function parseFile(
   if (extension === ".go") {
     return { ...parseGo(text), language: "go" };
   }
+  if (extension === ".rs") {
+    return { ...parseRust(text), language: "rust" };
+  }
+  if ([".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hxx", ".hh"].includes(extension)) {
+    return { ...parseCpp(text), language: extension === ".c" || extension === ".h" ? "c" : "cpp" };
+  }
   return {
     ...parseTypeScript(text),
     language: extension === ".tsx" ? "tsx" : extension === ".jsx" ? "jsx" : "typescript",
@@ -677,6 +796,25 @@ function resolveImport(
   specifier: string,
   files: ReadonlySet<string>,
 ): string | null {
+  if (specifier.startsWith("crate:")) {
+    // Rust crate-relative path: resolve against src/ then the project root.
+    const rest = specifier.slice("crate:".length);
+    for (const base of [`src/${rest}`, rest]) {
+      for (const candidate of [base, `${base}.rs`, `${base}/mod.rs`]) {
+        if (files.has(candidate)) return candidate;
+      }
+      // `use crate::foo::Bar` names a symbol in foo.rs: drop trailing segments.
+      const parts = base.split("/");
+      while (parts.length > 1) {
+        parts.pop();
+        const trimmed = parts.join("/");
+        for (const candidate of [`${trimmed}.rs`, `${trimmed}/mod.rs`]) {
+          if (files.has(candidate)) return candidate;
+        }
+      }
+    }
+    return null;
+  }
   if (
     !specifier.startsWith(".") &&
     !specifier.startsWith("/") &&
@@ -705,6 +843,7 @@ function resolveImport(
     for (const ext of SOURCE_EXTENSIONS) candidates.push(`${base}/index${ext}`);
     for (const ext of DOCUMENT_EXTENSIONS) candidates.push(`${base}/index${ext}`);
     candidates.push(`${base}/README.md`);
+    candidates.push(`${base}/mod.rs`);
   }
   for (const candidate of candidates) {
     const normalized = candidate.replace(/^\.\//, "");
@@ -757,7 +896,11 @@ export function scanProject(
   config: JinConfig,
   options: ScanOptions = {},
 ): ScanResult {
-  const collected = collectFiles(root, config, options);
+  const perf = new PerfRecorder();
+  const collected = perf.measure("collect", () => collectFiles(root, config, options));
+  const parseStartedAt = performance.now();
+  let cacheHits = 0;
+  let cacheMisses = 0;
   const fileSet = new Set(collected.files.map((file) => relativePath(root, file)));
   const warnings = [...collected.warnings];
   const files: ScannedFile[] = [];
@@ -772,7 +915,8 @@ export function scanProject(
       continue;
     }
     const path = relativePath(root, absolute);
-    if (stats.size > MAX_BYTES) {
+    const binaryKind = binaryDocumentKind(path);
+    if (stats.size > (binaryKind ? MAX_DOCUMENT_BYTES : MAX_BYTES)) {
       warnings.push(`Skipped large file: ${path}`);
       continue;
     }
@@ -782,6 +926,8 @@ export function scanProject(
       cached.parserVersion === SCANNER_PARSER_VERSION &&
       cached.mtimeMs === stats.mtimeMs &&
       cached.size === stats.size;
+    if (cacheHit) cacheHits += 1;
+    else cacheMisses += 1;
     let structural: {
       imports: string[];
       exports: string[];
@@ -808,13 +954,51 @@ export function scanProject(
       responsibility = cached.responsibility;
     } else {
       let text: string;
-      try {
-        text = readFileSync(absolute, "utf8");
-      } catch {
-        warnings.push(`Could not read ${path}`);
-        continue;
+      if (binaryKind) {
+        // DOCX/PDF/EPUB: outline sections are members, links are imports —
+        // the same document shape markdown produces (item 30).
+        try {
+          const extracted = extractBinaryDocument(path, readFileSync(absolute));
+          text = extracted.text;
+          for (const warning of extracted.warnings) warnings.push(`${path}: ${warning}`);
+          structural = {
+            imports: unique(
+              extracted.links
+                .filter(
+                  (link) => link && !/^[a-z][a-z0-9+.-]*:/i.test(link) && !link.startsWith("//"),
+                )
+                .map((link) => {
+                  const clean = link.split("#")[0] ?? link;
+                  return clean.startsWith(".") || clean.startsWith("/") ? clean : `./${clean}`;
+                })
+                .filter((link) => link.length > 2),
+            ),
+            exports: unique(
+              extracted.sections.filter((section) => section.level <= 2).map((s2) => s2.title),
+            ).slice(0, 24),
+            members: extracted.sections.slice(0, 60).map((section) => ({
+              name: section.title,
+              kind: "section" as const,
+              line: section.line,
+            })),
+            language: binaryKind,
+            title: extracted.title || undefined,
+          };
+        } catch (error) {
+          warnings.push(
+            `Could not extract ${path}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          continue;
+        }
+      } else {
+        try {
+          text = readFileSync(absolute, "utf8");
+        } catch {
+          warnings.push(`Could not read ${path}`);
+          continue;
+        }
+        structural = parseFile(path, text);
       }
-      structural = parseFile(path, text);
       lines = text.split("\n").length;
       exports = unique(structural.exports);
       kind = classifyKind(path, exports, text);
@@ -891,6 +1075,8 @@ export function scanProject(
     });
   }
 
+  perf.record("parse", performance.now() - parseStartedAt);
+  const graphStartedAt = performance.now();
   const systemId = stableIds.system(config.project.name);
   const nodes: ArchNodeDraft[] = [
     {
@@ -1021,6 +1207,7 @@ export function scanProject(
       }
       if (specifier.startsWith(".") || specifier.startsWith("/")) continue;
       if (specifier.startsWith("@/") || specifier.startsWith("~/")) continue;
+      if (specifier.startsWith("crate:")) continue;
       const name = packageName(specifier);
       if (!name) continue;
       let external = externalNodes.get(name);
@@ -1054,7 +1241,7 @@ export function scanProject(
       .map(([ext, count]) => `${ext}×${count}`)
       .join(", ");
     warnings.push(
-      `没有可扫描文件：项目里没有代码或文档（.md/.txt）文件${found ? `，发现的文件类型：${found}` : ""}。未调用模型。/ No scannable code or document files found${found ? ` (found: ${found})` : ""}; no model call was made.`,
+      `没有可扫描文件：项目里没有代码或文档（.md/.txt/.docx/.pdf/.epub）文件${found ? `，发现的文件类型：${found}` : ""}。未调用模型。/ No scannable code or document files found${found ? ` (found: ${found})` : ""}; no model call was made.`,
     );
   }
   const languageCounts: Record<string, number> = {};
@@ -1077,6 +1264,10 @@ export function scanProject(
     },
     scannedAt: new Date().toISOString(),
     manifest,
+    perf: (() => {
+      perf.record("graph", performance.now() - graphStartedAt);
+      return { ...perf.report(), cacheHits, cacheMisses };
+    })(),
     discoveredExtensions: collected.discoveredExtensions,
   };
 }

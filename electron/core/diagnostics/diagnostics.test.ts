@@ -71,6 +71,28 @@ describe("diagnostics bundle", () => {
   });
 });
 
+describe("diagnostics bundle sections (A batch)", () => {
+  it("includes sandbox/usage/agent/windowCount, redacted", () => {
+    const bundle = buildDiagnosticsBundle({
+      generatedAt: "2026-12-29T00:00:00Z",
+      appVersion: "0.3.0",
+      packaged: false,
+      platform: "linux",
+      arch: "x64",
+      versions: {},
+      settings: {},
+      sandbox: { enabled: true, degraded: true, networkIsolation: "none" },
+      usage: { calls: 3, cacheHitRate: 0.5, cacheSavingsUsd: 1.2 },
+      agent: { phase: "idle", message: "ready" },
+      windowCount: 2,
+    });
+    expect(bundle.sandbox).toMatchObject({ degraded: true });
+    expect(bundle.usage).toMatchObject({ cacheHitRate: 0.5 });
+    expect(bundle.agent).toMatchObject({ phase: "idle" });
+    expect(bundle.windowCount).toBe(2);
+  });
+});
+
 describe("signing check", () => {
   it("flags missing hardened runtime as error and missing identity as warn", () => {
     const report = checkSigningConfig({ appId: "dev.jin", mac: {}, win: {}, publish: [{}] }, {});
@@ -97,5 +119,34 @@ describe("signing check", () => {
     );
     expect(report.releasable).toBe(true);
     expect(report.findings.every((f) => f.level === "ok")).toBe(true);
+  });
+});
+
+describe("diagnostics scrub expansion (audit M24)", () => {
+  it("scrubs quoted JSON/header assignments and query secrets", () => {
+    const samples = [
+      '{"apiKey":"supersecretvalue1"}',
+      'apiKey: "supersecretvalue2"',
+      '{"Authorization":"supersecretvalue3"}',
+      "https://x.example/cb?sig=supersecretvalue4&ok=1",
+      'pwd = "supersecretvalue5"',
+      "contact user@example.com please",
+    ];
+    for (const sample of samples) {
+      expect(scrubText(sample)).not.toContain("supersecretvalue");
+      expect(scrubText(sample)).not.toContain("user@example.com");
+    }
+  });
+
+  it("identity/endpoint values are reduced to origin or redacted", () => {
+    const out = redactValue({
+      identity: { actorId: "user:bob:123", email: "bob@example.com", name: "Bob" },
+      provider: { baseUrl: "https://api.example.com/v1?key=x" },
+      updates: { feedUrl: "https://feed.example.com/releases" },
+    }) as Record<string, Record<string, string>>;
+    expect(JSON.stringify(out)).not.toContain("bob@example.com");
+    expect(JSON.stringify(out)).not.toContain("user:bob");
+    expect(out.provider?.baseUrl).toBe("https://api.example.com");
+    expect(out.updates?.feedUrl).toBe("https://feed.example.com");
   });
 });

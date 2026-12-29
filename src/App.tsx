@@ -9,10 +9,13 @@ import { ReviewDialog } from "./components/ReviewDialog";
 import { SettingsPage } from "./components/SettingsPage";
 import { GitPage } from "./components/GitPage";
 import { TopBar } from "./components/TopBar";
+import { WorkspaceTools } from "./components/WorkspaceTools";
 import { BrandMark, LoadingScreen, ToastStack } from "./components/ui";
 import { WelcomeScreen } from "./components/WelcomeScreen";
 import { useJin } from "./state/useJin";
-import { useT } from "./lib/i18n";
+import { getLanguage, useT } from "./lib/i18n";
+import { decideProjectDrop, projectDropConfirmText } from "./lib/drop-project";
+import { isAgentWorkingPhase } from "./lib/utils";
 
 function Workspace() {
   const page = useJin((state) => state.page);
@@ -35,6 +38,7 @@ function Workspace() {
           <>
             <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
               <ReviewBar />
+              <WorkspaceTools />
               <div className="relative min-h-0 flex-1 overflow-hidden">
                 <ArchitectureCanvas />
               </div>
@@ -161,6 +165,46 @@ export default function App() {
         String(fontScale);
     }
   }, [fontScale]);
+
+  // D15: dropping a folder anywhere opens it as a project. Files dropped
+  // for chat attachments are handled by the composer (it stops propagation
+  // via its own drop target); here only directory drops with a real path
+  // are claimed — a dropped regular file is never opened as a project,
+  // and switching away from running work asks first (drop-project.ts).
+  useEffect(() => {
+    const onDragOver = (event: DragEvent) => {
+      if (event.dataTransfer?.types.includes("Files")) event.preventDefault();
+    };
+    const onDrop = (event: DragEvent) => {
+      const file = event.dataTransfer?.files?.[0];
+      if (!file) return;
+      const path = window.jin?.getPathForFile?.(file) ?? "";
+      const entry = event.dataTransfer?.items?.[0]?.webkitGetAsEntry?.() ?? null;
+      const state = useJin.getState();
+      const decision = decideProjectDrop({
+        path,
+        isDirectoryEntry: entry ? entry.isDirectory : null,
+        mimeType: file.type,
+        currentRoot: state.app?.project?.root ?? null,
+        running:
+          Boolean(state.busy) ||
+          isAgentWorkingPhase(state.app?.agent.phase) ||
+          state.app?.scan.phase === "scanning",
+      });
+      if (decision === "ignore") return;
+      event.preventDefault();
+      if (decision === "confirm" && !window.confirm(projectDropConfirmText(path, getLanguage()))) {
+        return;
+      }
+      void state.openProject(path);
+    };
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, []);
 
   return (
     <>

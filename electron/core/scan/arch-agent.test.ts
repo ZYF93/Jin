@@ -1804,3 +1804,224 @@ describe("A批: single-owner files, facet budget/dedup, truncation split", () =>
     expect(result.complete).toBe(true);
   });
 });
+
+describe("incremental rescan scope (item 5)", () => {
+  function countingComplete() {
+    const calls: string[] = [];
+    const complete = async (system: string, user: string) => {
+      if (/L0 module layer/i.test(system)) {
+        calls.push("l0");
+        return {
+          modules: [{ path: "src", name: "src", kind: "module", responsibility: "Holds things." }],
+        };
+      }
+      if (/L1 entity layer/i.test(system)) {
+        calls.push(
+          `l1:${user.includes("billing") ? "billing" : ""}${user.includes("router") ? "router" : ""}`,
+        );
+        return {
+          entities: [
+            {
+              name: "BillingService",
+              kind: "service",
+              responsibility: "Charges.",
+              files: ["src/billing.ts"],
+            },
+          ],
+        };
+      }
+      if (/design facets/i.test(system)) {
+        calls.push("facet");
+        return { facets: [] };
+      }
+      return {};
+    };
+    return { calls, complete };
+  }
+
+  it("scope narrows L1/facet work; out-of-scope files stay pending, pass not complete", async () => {
+    const { calls, complete } = countingComplete();
+    const input = baseInput(complete as never);
+    const result = await runArchitectureDesignAgent({
+      ...input,
+      incrementalScopeFiles: ["src/billing.ts"],
+    } as never);
+    expect(result.scan.nodes.some((n) => n.name === "BillingService")).toBe(true);
+    expect(result.complete).toBe(false);
+    expect(result.pending.l1Files).toContain("src/router.ts");
+    expect(calls.some((call) => call.startsWith("l1:"))).toBe(true);
+  });
+
+  it("scope never bypasses the L0 hard gate: no usable L0 means zero L1/facet calls", async () => {
+    const calls: string[] = [];
+    const complete = async (system: string) => {
+      if (/L0 module layer/i.test(system)) {
+        calls.push("l0");
+        return { modules: [] };
+      }
+      if (/L1 entity layer/i.test(system)) calls.push("l1");
+      if (/design facets/i.test(system)) calls.push("facet");
+      return {};
+    };
+    const input = baseInput(complete as never);
+    const result = await runArchitectureDesignAgent({
+      ...input,
+      incrementalScopeFiles: ["src/billing.ts"],
+    } as never);
+    expect(result.complete).toBe(false);
+    expect(calls).not.toContain("l1");
+    expect(calls).not.toContain("facet");
+    expect(calls).toContain("l0");
+  });
+});
+
+describe("H13 incremental rescan is not a no-op", () => {
+  function committedGraph() {
+    const l0 = scanFixture()
+      .nodes.filter((n) => n.level === "L0" && n.path === "src")
+      .map((n) => ({ ...n, metadata: { ...n.metadata, semantic: true } }));
+    const l1 = (id: string, name: string, file: string, responsibility: string) => ({
+      id,
+      level: "L1" as const,
+      kind: "service" as const,
+      parentId: null,
+      name,
+      path: file,
+      file,
+      symbol: "",
+      responsibility,
+      intentId: null,
+      status: "active" as const,
+      metadata: { origin: "scan", scanned: true, semantic: true, files: [file], module: "src" },
+    });
+    const facet = {
+      id: "facet-charge",
+      level: "facet" as const,
+      kind: "method" as const,
+      parentId: "l1-billing",
+      name: "charge",
+      path: "src/billing.ts",
+      file: "src/billing.ts",
+      symbol: "charge",
+      responsibility: "Issues a charge (old).",
+      intentId: null,
+      status: "active" as const,
+      metadata: { origin: "scan", scanned: true, semantic: true, parent: "BillingService" },
+    };
+    return [
+      ...l0,
+      l1("l1-billing", "BillingService", "src/billing.ts", "Charges cards (old)."),
+      l1("l1-router", "RouterService", "src/router.ts", "Routes."),
+      facet,
+    ] as never[];
+  }
+
+  it("changed covered file is re-authored (L1 + facet), not skipped as complete", async () => {
+    const calls: string[] = [];
+    const complete = async (system: string) => {
+      if (/L0 module layer/i.test(system)) {
+        calls.push("l0");
+        return {
+          modules: [{ path: "src", name: "src", kind: "module", responsibility: "Holds." }],
+        };
+      }
+      if (/L1 entity layer/i.test(system)) {
+        calls.push("l1");
+        return {
+          entities: [
+            {
+              name: "BillingService",
+              kind: "service",
+              responsibility: "Charges cards (new).",
+              module: "src",
+              files: ["src/billing.ts"],
+            },
+          ],
+        };
+      }
+      if (/design facets/i.test(system)) {
+        calls.push("facet");
+        return {
+          facets: [
+            {
+              parent: "BillingService",
+              name: "charge",
+              symbol: "charge",
+              kind: "method",
+              file: "src/billing.ts",
+              responsibility: "Issues a charge (new).",
+            },
+          ],
+        };
+      }
+      return {};
+    };
+    const input = baseInput(complete as never);
+    const result = await runArchitectureDesignAgent({
+      ...input,
+      existingNodes: committedGraph(),
+      attempted: {
+        l1Files: { "src/billing.ts": "", "src/router.ts": "" },
+        facetEntities: { BillingService: "src/billing.ts@", RouterService: "src/router.ts@" },
+      },
+      incrementalScopeFiles: ["src/billing.ts"],
+    } as never);
+    expect(calls).toContain("l1");
+    expect(calls).toContain("facet");
+    expect(result.scan.nodes.find((n) => n.name === "BillingService")?.responsibility).toContain(
+      "(new)",
+    );
+    expect(result.scan.nodes.find((n) => n.level === "facet")?.responsibility).toContain("(new)");
+    expect(result.complete).toBe(true);
+  });
+
+  it("deleted file prunes its orphan L1 + facet deterministically", async () => {
+    const complete = completeStub({
+      modules: [{ path: "src", name: "src", kind: "module", responsibility: "Holds." }],
+      entities: [],
+      facets: [],
+    });
+    const input = baseInput(complete);
+    input.scan = {
+      ...scanFixture(),
+      files: scanFixture().files.filter((file) => file.path !== "src/billing.ts"),
+    };
+    const result = await runArchitectureDesignAgent({
+      ...input,
+      existingNodes: committedGraph(),
+      attempted: {
+        l1Files: { "src/router.ts": "" },
+        facetEntities: { RouterService: "src/router.ts@" },
+      },
+      incrementalScopeFiles: ["src/billing.ts"],
+    } as never);
+    expect(result.scan.nodes.some((n) => n.name === "BillingService")).toBe(false);
+    expect(result.scan.nodes.some((n) => n.level === "facet")).toBe(false);
+    expect(result.warnings.join(" ")).toContain("orphaned");
+  });
+
+  it("scope batch failure keeps old graph and never reports complete", async () => {
+    const complete = async (system: string) => {
+      if (/L0 module layer/i.test(system)) {
+        return {
+          modules: [{ path: "src", name: "src", kind: "module", responsibility: "Holds." }],
+        };
+      }
+      throw Object.assign(new Error("provider down"), { retryAfterSeconds: 0 });
+    };
+    const input = baseInput(complete as never);
+    const result = await runArchitectureDesignAgent({
+      ...input,
+      existingNodes: committedGraph(),
+      attempted: {
+        l1Files: { "src/router.ts": "" },
+        facetEntities: { RouterService: "src/router.ts@" },
+      },
+      incrementalScopeFiles: ["src/billing.ts"],
+    } as never);
+    expect(result.complete).toBe(false);
+    expect(result.pending.l1Files).toContain("src/billing.ts");
+    // Old entity retained: a failed batch must not delete the graph.
+    expect(result.scan.nodes.some((n) => n.name === "BillingService")).toBe(true);
+  });
+});

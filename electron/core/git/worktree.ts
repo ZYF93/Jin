@@ -105,6 +105,52 @@ export function assertWorktreeSlug(slug: string): void {
   }
 }
 
+/**
+ * First free slug for a task (H12): a slug is taken when a registered
+ * worktree path ends with it (either separator — Windows paths broke
+ * the old `endsWith("/"+slug)` check) OR when its `jin/<slug>` branch
+ * already exists (removal keeps the branch, so re-creating the same
+ * title used to fail on the branch with no rename retry).
+ */
+export function uniqueWorktreeSlug(
+  baseSlug: string,
+  existingPaths: readonly string[],
+  existingBranches: readonly string[],
+): string {
+  const takenPaths = new Set(
+    existingPaths.map((path) => path.replace(/\\/g, "/").replace(/\/+$/, "").split("/").pop()),
+  );
+  const takenBranches = new Set(existingBranches);
+  let slug = baseSlug || "task";
+  for (
+    let suffix = 2;
+    takenPaths.has(slug) || takenBranches.has(worktreeBranch(slug));
+    suffix += 1
+  ) {
+    slug = `${baseSlug || "task"}-${suffix}`;
+  }
+  return slug;
+}
+
+/**
+ * Porcelain lines that count as dirty for removal. Jin's own ignored
+ * `.jin/cache/` (worktree-task.json, usage, checkpoints…) is exempt
+ * (H12): Jin writes it into every worktree it opens, so counting it
+ * made non-force removal impossible — a self-lock. Tracked/modified
+ * files under .jin/cache still count; only ignored (`!!`) cache
+ * entries are Jin's disposable state.
+ */
+export function dirtyPorcelainLines(porcelain: string): string[] {
+  return porcelain
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .filter((line) => {
+      if (!line.startsWith("!! ")) return true;
+      const path = line.slice(3).trim().replace(/\\/g, "/").replace(/^"|"$/g, "");
+      return !(path === ".jin/cache" || path === ".jin/cache/" || path.startsWith(".jin/cache/"));
+    });
+}
+
 /** Default branch for a Jin worktree: `jin/<slug>`. */
 export function worktreeBranch(slug: string): string {
   assertWorktreeSlug(slug);
@@ -230,6 +276,26 @@ export class WorktreeService {
     return result;
   }
 
+  /** All local branch names (for slug de-duplication after removal). */
+  async listBranches(): Promise<string[]> {
+    const { stdout } = await this.git(["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
+    return stdout
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+  }
+
+  /**
+   * Uncommitted entries in the MAIN tree (M11): a worktree branches
+   * from HEAD, so these do not travel with it — callers must say so
+   * instead of letting the user discover missing work in the new tree.
+   */
+  async mainTreeChangeCount(): Promise<number> {
+    const status = await this.run(this.root, ["status", "--porcelain"]);
+    if (status.code !== 0) return 0;
+    return dirtyPorcelainLines(status.stdout).length;
+  }
+
   async list(): Promise<WorktreeInfo[]> {
     const { stdout } = await this.git(["worktree", "list", "--porcelain"]);
     return parseWorktreeList(stdout, this.root);
@@ -274,6 +340,23 @@ export class WorktreeService {
         `Branch ${branch} is already checked out in another worktree.`,
         "already-exists",
       );
+    }
+    if (!input.existingBranch) {
+      // A kept branch from a removed same-title worktree (H12) must be a
+      // clear already-exists, not an opaque git failure; callers rename
+      // via uniqueWorktreeSlug.
+      const probe = await this.run(this.root, [
+        "show-ref",
+        "--verify",
+        "--quiet",
+        `refs/heads/${branch}`,
+      ]);
+      if (probe.code === 0) {
+        throw new WorktreeError(
+          `Branch ${branch} already exists (kept from a removed worktree); pick a different slug or check it out explicitly.`,
+          "already-exists",
+        );
+      }
     }
     const args = input.existingBranch
       ? ["worktree", "add", path, branch]
@@ -330,9 +413,14 @@ export class WorktreeService {
           "git-failed",
         );
       }
-      if (status.stdout.trim()) {
+      const dirty = dirtyPorcelainLines(status.stdout);
+      if (dirty.length > 0) {
         throw new WorktreeError(
-          `Worktree ${path} has uncommitted or ignored files; commit, stash, move them, or force-remove.`,
+          `Worktree ${path} has uncommitted or ignored files (${dirty
+            .slice(0, 5)
+            .join(
+              "; ",
+            )}${dirty.length > 5 ? "; …" : ""}); commit, stash, move them, or force-remove.`,
           "dirty",
         );
       }

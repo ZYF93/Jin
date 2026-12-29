@@ -172,6 +172,22 @@ function ProposalCard({ proposal }: { proposal: ProposalView }) {
         <div className="mt-3">
           <DiffStat proposal={proposal} />
         </div>
+        {proposal.costEstimate ? (
+          <div
+            className={`mt-2 flex items-center gap-1.5 text-[11.5px] ${
+              proposal.costEstimate.overTokenBudget || proposal.costEstimate.overUsdBudget
+                ? "text-[var(--danger)]"
+                : "text-[var(--muted)]"
+            }`}
+            title={proposal.costEstimate.basis.join("; ")}
+          >
+            <Gauge size={12} className="shrink-0" />
+            {t("intent.costEstimate")}: {proposal.costEstimate.summary}
+            {proposal.costEstimate.overTokenBudget || proposal.costEstimate.overUsdBudget
+              ? ` (${t("intent.costOverBudget")})`
+              : ""}
+          </div>
+        ) : null}
 
         {whitelist.size > 0 ? (
           <div className="mt-3">
@@ -675,6 +691,7 @@ function ProjectHealth() {
   const busy = useJin((state) => state.busy);
   const mergeIntent = useJin((state) => state.mergeIntent);
   const retrySemantic = useJin((state) => state.retrySemantic);
+  const scan = useJin((state) => state.scan);
   if (!app) return null;
   const missing = app.lsp.filter((server) => server.status === "missing");
   const warnings = [...new Set([...app.wal.warnings, ...(app.fold?.warnings ?? [])])];
@@ -716,6 +733,30 @@ function ProjectHealth() {
         <ScanSearch size={12} />
         {app.scan.message}
       </div>
+      {app.scan.drift ? (
+        <div className="rounded-lg border border-[var(--warning)]/30 bg-[var(--warning)]/[0.06] p-2.5">
+          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--warning)]">
+            <AlertTriangle size={13} className="shrink-0" />
+            {t("intent.driftBanner", { severity: app.scan.drift.severity })} ·{" "}
+            {t("intent.driftScope", { count: app.scan.drift.scopeFiles.length })}
+          </div>
+          <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--muted)]">
+            {app.scan.drift.warning}
+          </p>
+          <button
+            className="btn mt-2 h-7 w-full text-[11px]"
+            onClick={() => void scan({ incremental: app.scan.drift?.recommendation !== "full" })}
+            disabled={
+              Boolean(busy) || isAgentWorkingPhase(app.agent.phase) || app.scan.phase === "scanning"
+            }
+          >
+            <ScanSearch size={12} />
+            {app.scan.drift.recommendation === "full"
+              ? t("intent.fullRescan")
+              : t("intent.incrementalRescan")}
+          </button>
+        </div>
+      ) : null}
       {app.scan.semanticRetryPending ? (
         <button
           className="flex w-full items-center gap-2 rounded-lg border border-[var(--warning)]/30 bg-[var(--warning)]/[0.06] px-2.5 py-2 text-left text-[11.5px] text-[var(--muted)] transition-colors hover:border-[var(--warning)]/50 hover:bg-[var(--warning)]/[0.1] disabled:opacity-50"

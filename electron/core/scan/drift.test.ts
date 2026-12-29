@@ -211,3 +211,20 @@ describe("assessArchitectureStaleness", () => {
     expect(verdict.warning).toContain("orphaned");
   });
 });
+
+describe("architectureStalenessCheck entry (L1)", () => {
+  it("stale is skip+WARN, fresh is pass", async () => {
+    const { architectureStalenessCheck } = await import("./drift");
+    const now = Date.parse("2026-12-28T00:00:00Z");
+    const stale = architectureStalenessCheck({ lastScanAt: "2026-12-01T00:00:00Z", now });
+    expect(stale.status).toBe("skip");
+    expect(stale.detail).toContain("WARN (not a pass)");
+    expect(stale.verdict.reason).toBe("too-old");
+    expect(architectureStalenessCheck({ lastScanAt: null, now }).verdict.reason).toBe(
+      "never-scanned",
+    );
+    expect(architectureStalenessCheck({ lastScanAt: "2026-12-27T00:00:00Z", now }).status).toBe(
+      "pass",
+    );
+  });
+});

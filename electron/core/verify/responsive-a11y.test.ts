@@ -170,7 +170,11 @@ describe("aria subset", () => {
       text: "x",
     }));
     const result = evaluateDomSnapshot(snapshot(nodes));
-    expect(result.status).toBe("pass");
+    // Truncated evidence is warn, never pass (M2), and maps to skip.
+    expect(result.status).toBe("warn");
+    expect(result.truncated).toBe(true);
+    expect(domResultToCheck(snapshot(nodes), result).status).toBe("skip");
+    expect(domResultToCheck(snapshot(nodes), result).detail).toContain("not a pass");
     expect(result.warnCount).toBe(1);
     expect(result.findings[0]?.rule).toBe("dom-snapshot/capped");
   });
@@ -190,5 +194,28 @@ describe("aria subset", () => {
     expect(result.status).toBe("pass");
     expect(domResultToCheck(snap, result)).toMatchObject({ status: "pass" });
     expect(domResultToCheck(snap, result).name).toContain("dom:mobile:");
+  });
+});
+
+describe("explicit DOM truncated flag (A batch)", () => {
+  it("truncated=true warns with counts; exactly-cap complete snapshot does not", () => {
+    const nodes = Array.from({ length: 3000 }, (_, i) => ({
+      tag: "div",
+      selector: `div.n${i}`,
+      text: "x",
+    }));
+    const complete = evaluateDomSnapshot(
+      snapshot(nodes, { truncated: false, totalNodeCount: 3000 }),
+    );
+    expect(complete.findings.some((f) => f.rule === "dom-snapshot/capped")).toBe(false);
+
+    const truncated = evaluateDomSnapshot(
+      snapshot(nodes.slice(0, 10), { truncated: true, totalNodeCount: 4321 }),
+    );
+    const finding = truncated.findings.find((f) => f.rule === "dom-snapshot/capped");
+    expect(finding?.severity).toBe("warn");
+    expect(finding?.message).toContain("10 of 4321");
+    expect(truncated.status).toBe("warn");
+    expect(complete.status).toBe("pass");
   });
 });

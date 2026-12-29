@@ -470,3 +470,59 @@ describe("findBuildOutput", () => {
     expect(found.dir).toBe(join(workspace, "packages", "web", "dist"));
   });
 });
+
+describe("pixel blessing blockers + vision skip (H9/L4)", () => {
+  const decodePng = () => ({ width: 1, height: 1, data: new Uint8Array([0, 0, 0, 255]) });
+  it(
+    "bundle-budget failure blocks baseline update; no-judge visual is explicit skip",
+    { timeout: 30_000 },
+    async () => {
+      const { root, workspace } = await tempProject();
+      await writeConfig(root, {
+        version: 1,
+        routes: ["/"],
+        pixelDiff: { mode: "warn", threshold: 0.01, baselineDir: "baselines" },
+        bundleBudgets: { totalBytes: 10 },
+      });
+      const checks = await runFrontendVerify({
+        projectRoot: root,
+        workspaceRoot: workspace,
+        changedPaths: ["src/App.tsx"],
+        artifactDir: join(root, "artifacts"),
+        driverFactory: fakeFactory({ mobileOverflow: false }),
+        pixelBaseline: { update: true, decodePng, environment: "test-env" },
+      });
+      const pixel = checks.filter((c) => c.name.startsWith("pixel:"));
+      expect(pixel.length).toBeGreaterThan(0);
+      expect(pixel.every((c) => c.status === "fail")).toBe(true);
+      expect(pixel[0]?.detail).toContain("bundle-budget");
+      expect(existsSync(join(root, "baselines", "manifest.json"))).toBe(false);
+      const visual = checks.filter((c) => c.name.startsWith("visual:"));
+      expect(visual.length).toBeGreaterThan(0);
+      expect(visual.every((c) => c.status === "skip")).toBe(true);
+      expect(visual[0]?.detail).toContain("does not count as a visual pass");
+    },
+  );
+
+  it("failed same-batch project check blocks baseline update", { timeout: 30_000 }, async () => {
+    const { root, workspace } = await tempProject();
+    await writeConfig(root, {
+      version: 1,
+      routes: ["/"],
+      pixelDiff: { mode: "warn", threshold: 0.01, baselineDir: "baselines" },
+    });
+    const checks = await runFrontendVerify({
+      projectRoot: root,
+      workspaceRoot: workspace,
+      changedPaths: ["src/App.tsx"],
+      artifactDir: join(root, "artifacts"),
+      driverFactory: fakeFactory({ mobileOverflow: false }),
+      pixelBaseline: { update: true, decodePng, environment: "test-env" },
+      projectChecks: [{ name: "test", status: "fail", detail: "1 failing" }],
+    });
+    const pixel = checks.filter((c) => c.name.startsWith("pixel:"));
+    expect(pixel.every((c) => c.status === "fail")).toBe(true);
+    expect(pixel[0]?.detail).toContain("project check test fail");
+    expect(existsSync(join(root, "baselines", "manifest.json"))).toBe(false);
+  });
+});

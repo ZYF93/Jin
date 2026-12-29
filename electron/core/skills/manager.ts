@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import type { SkillInfo } from "../../../shared/ipc";
+import { verifySkillBundle } from "./install";
 
 export interface SkillDocument {
   info: SkillInfo;
@@ -45,8 +46,17 @@ function readSkill(path: string, scope: SkillInfo["scope"]): SkillDocument | nul
             .split("\n")
             .find((line) => line.trim())
             ?.slice(0, 300) ?? "Project skill");
+    let version: string | null = null;
+    let signed = false;
+    try {
+      const check = verifySkillBundle(join(path, ".."));
+      version = check.manifest?.version ?? null;
+      signed = check.signed && check.verified;
+    } catch {
+      /* manifest problems surface at install time */
+    }
     return {
-      info: { name, description, scope, path },
+      info: { name, description, scope, path, version, signed },
       content: parsed.body,
     };
   } catch {
@@ -84,11 +94,14 @@ export function defaultUserSkillRoots(): string[] {
 }
 
 /**
- * Skills are local instruction/tool bundles. They are always available to the
- * agent and audited by the session; enabling one never opens an approval modal.
+ * Skills are local instruction/tool bundles.
  *
- * Project skills win name collisions, followed by the user roots in priority
- * order. Symlinked duplicates are deduplicated by their resolved path.
+ * Trust boundary (audit H5): a project skill arrives with the cloned repo,
+ * so it is NOT auto-injected into prompts and does NOT shadow a user skill
+ * unless its bundle is signed and verifies. Unsigned project skills are
+ * still listed (visible in Settings) but inert. User-scope skills (the
+ * user installed them) keep the default-approved behaviour.
+ * Symlinked duplicates are deduplicated by their resolved path.
  */
 export class SkillManager {
   private readonly roots: Array<{ path: string; scope: SkillInfo["scope"] }>;
@@ -108,7 +121,13 @@ export class SkillManager {
     const seenPaths = new Set<string>();
     const seenNames = new Set<string>();
     const documents: SkillDocument[] = [];
-    for (const root of this.roots) {
+    // User roots first for name ownership: an unsigned project skill must
+    // not shadow a user skill of the same name. A signed+verified project
+    // skill may still win (it carries a publisher signature).
+    const ordered = [...this.roots].sort((a, b) =>
+      a.scope === b.scope ? 0 : a.scope === "user" ? -1 : 1,
+    );
+    for (const root of ordered) {
       for (const directory of listDirectories(root.path)) {
         const path = resolve(directory, "SKILL.md");
         if (seenPaths.has(path)) continue;
@@ -116,7 +135,17 @@ export class SkillManager {
         const document = readSkill(path, root.scope);
         if (!document) continue;
         const name = document.info.name.toLowerCase();
-        if (seenNames.has(name)) continue;
+        if (seenNames.has(name)) {
+          const existing = documents.findIndex((doc) => doc.info.name.toLowerCase() === name);
+          const canShadow =
+            document.info.scope === "project" &&
+            document.info.signed === true &&
+            existing >= 0 &&
+            documents[existing]!.info.scope === "user";
+          if (!canShadow) continue;
+          documents[existing] = document;
+          continue;
+        }
         seenNames.add(name);
         documents.push(document);
       }
@@ -144,6 +173,8 @@ export class SkillManager {
       .split(/[^a-z0-9_\u3400-\u9fff]+/g)
       .filter((term) => term.length > 2);
     const scored = this.listDocuments()
+      // Gate: only user skills and signed+verified project skills inject.
+      .filter((document) => document.info.scope === "user" || document.info.signed === true)
       .map((document) => {
         const haystack =
           `${document.info.name}\n${document.info.description}\n${document.content}`.toLowerCase();

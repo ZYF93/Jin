@@ -14,6 +14,7 @@ import {
   isToolCallRejection,
   isTruncationFinishReason,
   requestHasTools,
+  resetGatewayDowngrades,
   resilientProviderFetch,
   parseJsonObject,
   parseRetryAfterSeconds,
@@ -1091,14 +1092,15 @@ describe("idle timeout and Retry-After cap (mid-change 17)", () => {
 
   it("IdleTimeout only fires after a full silence budget", async () => {
     let fired = 0;
-    const idle = new IdleTimeout(50, () => {
+    // Margins scaled x4: 30/40ms sleeps flake under parallel load.
+    const idle = new IdleTimeout(200, () => {
       fired += 1;
     });
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await new Promise((resolve) => setTimeout(resolve, 120));
     idle.touch();
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await new Promise((resolve) => setTimeout(resolve, 120));
     expect(fired).toBe(0);
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await new Promise((resolve) => setTimeout(resolve, 160));
     expect(fired).toBe(1);
     expect(idle.timedOut).toBe(true);
     idle.dispose();
@@ -1337,5 +1339,168 @@ describe("finishReason truncation", () => {
     });
     expect(text).toBe("partial answer");
     expect(reasons).toEqual(["length"]);
+  });
+});
+
+describe("Anthropic prompt caching (A batch)", () => {
+  const anthropicOk = (): Response =>
+    new Response(
+      JSON.stringify({
+        content: [{ type: "text", text: "ok" }],
+        usage: { input_tokens: 30, output_tokens: 4 },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+
+  it("marks long system prompts with cache_control, short stay plain", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+      bodies.push(requestBody(init));
+      return anthropicOk();
+    }) as typeof fetch;
+    const longSystem = "stable instructions ".repeat(400);
+    await completeText(
+      config({ kind: "anthropic", baseUrl: "https://api.anthropic.test" }),
+      longSystem,
+      "user",
+    );
+    expect(bodies[0]?.system).toEqual([
+      { type: "text", text: longSystem, cache_control: { type: "ephemeral" } },
+    ]);
+    await completeText(
+      config({ kind: "anthropic", baseUrl: "https://api.anthropic.test" }),
+      "short",
+      "user",
+    );
+    expect(bodies[1]?.system).toBe("short");
+  });
+
+  it("retries with plain system string when a gateway rejects cache_control", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+      bodies.push(requestBody(init));
+      if (bodies.length === 1) {
+        return new Response("cache_control unsupported", {
+          status: 400,
+          statusText: "Bad Request",
+        });
+      }
+      return anthropicOk();
+    }) as typeof fetch;
+    const longSystem = "stable instructions ".repeat(400);
+    const text = await completeText(
+      config({ kind: "anthropic", baseUrl: "https://api.anthropic.test" }),
+      longSystem,
+      "user",
+    );
+    expect(text).toBe("ok");
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1]?.system).toBe(longSystem);
+  });
+});
+
+describe("usage forwarding + fallback + gateway memory (M10/M17/M9)", () => {
+  it("forwards usage from BOTH attempts of an empty-body retry", async () => {
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      return calls === 1
+        ? success("", { prompt_tokens: 100, completion_tokens: 5 })
+        : success("done", { prompt_tokens: 120, completion_tokens: 9 });
+    }) as typeof fetch;
+    const usage: ProviderTokenUsage[] = [];
+    const text = await completeText(
+      config({ baseUrl: "https://empty-retry.provider.test/v1" }),
+      "s",
+      "u",
+      { onUsage: (value) => usage.push(value) },
+    );
+    expect(text).toBe("done");
+    expect(usage).toEqual([
+      { promptTokens: 100, completionTokens: 5 },
+      { promptTokens: 120, completionTokens: 9 },
+    ]);
+  });
+
+  it("forwards billed usage even when the request ultimately fails", async () => {
+    globalThis.fetch = (async () =>
+      success("", { prompt_tokens: 77, completion_tokens: 3 })) as typeof fetch;
+    const usage: ProviderTokenUsage[] = [];
+    await expect(
+      completeText(config({ baseUrl: "https://empty-fail.provider.test/v1" }), "s", "u", {
+        onUsage: (value) => usage.push(value),
+      }),
+    ).rejects.toThrow(/no text/);
+    expect(usage.length).toBeGreaterThanOrEqual(1);
+    expect(usage[0]).toEqual({ promptTokens: 77, completionTokens: 3 });
+  });
+
+  it("falls back to the next model on 404 and reports its model in usage", async () => {
+    const models: string[] = [];
+    globalThis.fetch = (async (_input, init) => {
+      const body = requestBody(init);
+      models.push(String(body.model));
+      if (body.model === "gone-model") return new Response("no such model", { status: 404 });
+      return success("via fallback", { prompt_tokens: 10, completion_tokens: 2 });
+    }) as typeof fetch;
+    const seen: Array<[ProviderTokenUsage, string | undefined]> = [];
+    const text = await completeText(
+      config({ baseUrl: "https://fallback.provider.test/v1", model: "gone-model" }),
+      "s",
+      "u",
+      {
+        fallbackModels: ["backup-model"],
+        onUsage: (value, model) => seen.push([value, model]),
+      },
+    );
+    expect(text).toBe("via fallback");
+    expect(models).toEqual(["gone-model", "backup-model"]);
+    expect(seen).toEqual([[{ promptTokens: 10, completionTokens: 2 }, "backup-model"]]);
+  });
+
+  it("does not fall back on a 400 request-shape error", async () => {
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      return new Response("bad request shape", { status: 400 });
+    }) as typeof fetch;
+    await expect(
+      completeText(config({ baseUrl: "https://no-fallback.provider.test/v1" }), "s", "u", {
+        fallbackModels: ["backup-model"],
+      }),
+    ).rejects.toThrow(/400/);
+    expect(calls).toBe(1);
+  });
+
+  it("remembers a gateway cache_control rejection (422) across calls", async () => {
+    resetGatewayDowngrades();
+    const systems: unknown[] = [];
+    globalThis.fetch = (async (_input, init) => {
+      const body = requestBody(init);
+      systems.push(body.system);
+      if (Array.isArray(body.system)) {
+        return new Response("cache_control unsupported", { status: 422 });
+      }
+      return new Response(
+        JSON.stringify({
+          content: [{ type: "text", text: "ok" }],
+          usage: { input_tokens: 30, output_tokens: 4 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+    const anthropic = config({
+      kind: "anthropic",
+      baseUrl: "https://gateway-memory.test",
+      model: "gw-model",
+    });
+    const longSystem = "stable instructions ".repeat(400);
+    await completeText(anthropic, longSystem, "user");
+    expect(systems).toHaveLength(2);
+    await completeText(anthropic, longSystem, "user");
+    // Second call goes straight to the plain form: no doomed first try.
+    expect(systems).toHaveLength(3);
+    expect(systems[2]).toBe(longSystem);
+    resetGatewayDowngrades();
   });
 });

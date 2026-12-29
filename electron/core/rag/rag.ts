@@ -32,7 +32,7 @@ export interface RagVectorizerStatus {
   vectorizer: "bge" | "feature-hash";
   degraded: boolean;
   /** Null only when BGE is live; otherwise why feature-hash is in use. */
-  reason: "missing" | "lfs-pointer" | "too-small" | "load-failed" | null;
+  reason: "missing" | "lfs-pointer" | "too-small" | "invalid-onnx" | "load-failed" | null;
 }
 
 function clamp(value: number, min: number, max: number): number {

@@ -91,6 +91,144 @@ export interface ProposalFileParse {
  * corrupt or old-format file must not silently vanish: the session backs
  * the original up, tells the user, and refuses to overwrite it.
  */
+const isStringArray = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((entry) => typeof entry === "string");
+const isString = (value: unknown): value is string => typeof value === "string";
+
+/**
+ * Deep shape validation (H16). The shallow check (intent/ops/touches/
+ * snapshots are records) let a file with missing intent.tasks or
+ * baseSnapshot.versions restore "successfully", after which every
+ * emitState threw in proposalView/costEstimate and the project could
+ * not open — never reaching the corrupt-backup path. Anything the
+ * session dereferences unconditionally is validated here, so malformed
+ * files take the corrupt path (backup + warning) instead.
+ */
+function proposalShapeError(proposal: Record<string, unknown>): string | null {
+  const intent = proposal.intent;
+  if (!isRecord(intent)) return "proposal.intent is malformed";
+  for (const key of ["id", "versionId", "title", "goal", "createdAt"] as const) {
+    if (!isString(intent[key])) return `proposal.intent.${key} is missing`;
+  }
+  if (!isRecord(intent.author)) return "proposal.intent.author is malformed";
+  if (!Array.isArray(intent.tasks)) return "proposal.intent.tasks is malformed";
+  for (const [index, task] of intent.tasks.entries()) {
+    if (!isRecord(task)) return `proposal.intent.tasks[${index}] is malformed`;
+    if (!isString(task.id) || !isString(task.title))
+      return `proposal.intent.tasks[${index}] is missing id/title`;
+    if (!["pending", "in_progress", "done", "blocked"].includes(String(task.status)))
+      return `proposal.intent.tasks[${index}].status is malformed`;
+    if (!isStringArray(task.dependsOn) || !isStringArray(task.acceptance))
+      return `proposal.intent.tasks[${index}] dependsOn/acceptance are malformed`;
+    if (task.files !== undefined && !isStringArray(task.files))
+      return `proposal.intent.tasks[${index}].files is malformed`;
+    if (task.assertions !== undefined && !Array.isArray(task.assertions))
+      return `proposal.intent.tasks[${index}].assertions is malformed`;
+    if (task.browserAssertions !== undefined && !Array.isArray(task.browserAssertions))
+      return `proposal.intent.tasks[${index}].browserAssertions is malformed`;
+  }
+  if (!Array.isArray(intent.nodeIntents)) return "proposal.intent.nodeIntents is malformed";
+  for (const [index, nodeIntent] of intent.nodeIntents.entries()) {
+    if (!isRecord(nodeIntent) || !isString(nodeIntent.nodeId) || !isString(nodeIntent.statement))
+      return `proposal.intent.nodeIntents[${index}] is malformed`;
+    if (!isStringArray(nodeIntent.invariants) || !isStringArray(nodeIntent.acceptance))
+      return `proposal.intent.nodeIntents[${index}] invariants/acceptance are malformed`;
+  }
+  if (!Array.isArray(proposal.ops)) return "proposal.ops is malformed";
+  for (const [index, op] of proposal.ops.entries()) {
+    if (!isRecord(op)) return `proposal.ops[${index}] is malformed`;
+    switch (op.op) {
+      case "node.add":
+        if (!isRecord(op.node) || !isString(op.node.id) || !isString(op.node.name))
+          return `proposal.ops[${index}].node is malformed`;
+        break;
+      case "node.update":
+        if (!isString(op.id) || !isRecord(op.patch) || !isString(op.beforeHash))
+          return `proposal.ops[${index}] is malformed`;
+        break;
+      case "node.remove":
+      case "edge.remove":
+        if (!isString(op.id) || !isString(op.beforeHash))
+          return `proposal.ops[${index}] is malformed`;
+        break;
+      case "edge.add":
+        if (!isRecord(op.edge) || !isString(op.edge.id))
+          return `proposal.ops[${index}].edge is malformed`;
+        break;
+      default:
+        return `proposal.ops[${index}].op ${JSON.stringify(op.op ?? null)} is unknown`;
+    }
+  }
+  if (!Array.isArray(proposal.touches)) return "proposal.touches is malformed";
+  for (const [index, touch] of proposal.touches.entries()) {
+    if (
+      !isRecord(touch) ||
+      !isString(touch.id) ||
+      !isString(touch.nodeId) ||
+      !isString(touch.reason) ||
+      !isStringArray(touch.codeRefs)
+    )
+      return `proposal.touches[${index}] is malformed`;
+  }
+  for (const label of ["baseSnapshot", "targetSnapshot"] as const) {
+    const snapshot = proposal[label];
+    if (!isRecord(snapshot)) return `proposal.${label} is malformed`;
+    for (const key of [
+      "nodes",
+      "edges",
+      "intents",
+      "touches",
+      "versions",
+      "decisions",
+      "implementations",
+    ] as const) {
+      if (!isRecord(snapshot[key])) return `proposal.${label}.${key} is malformed`;
+    }
+    for (const [id, node] of Object.entries(snapshot.nodes as Record<string, unknown>)) {
+      if (!isRecord(node) || !isString(node.id) || !isString(node.name) || !isString(node.level))
+        return `proposal.${label}.nodes[${JSON.stringify(id)}] is malformed`;
+    }
+    for (const [id, version] of Object.entries(snapshot.versions as Record<string, unknown>)) {
+      if (
+        !isRecord(version) ||
+        (version.ordinal !== undefined &&
+          version.ordinal !== null &&
+          typeof version.ordinal !== "number")
+      )
+        return `proposal.${label}.versions[${JSON.stringify(id)}] is malformed`;
+    }
+    if (snapshot.lastRecordId !== null && !isString(snapshot.lastRecordId))
+      return `proposal.${label}.lastRecordId is malformed`;
+    if (typeof snapshot.recordCount !== "number")
+      return `proposal.${label}.recordCount is malformed`;
+  }
+  if (!isRecord(proposal.diff)) return "proposal.diff is malformed";
+  if (!isRecord(proposal.diff.colors) || !isRecord(proposal.diff.summary))
+    return "proposal.diff colors/summary are malformed";
+  for (const key of ["added", "removed", "modified", "affected"] as const) {
+    if (typeof (proposal.diff.summary as Record<string, unknown>)[key] !== "number")
+      return `proposal.diff.summary.${key} is malformed`;
+  }
+  if (!Array.isArray(proposal.risks)) return "proposal.risks is malformed";
+  if (
+    proposal.reusePlan !== null &&
+    proposal.reusePlan !== undefined &&
+    (!isRecord(proposal.reusePlan) || !Array.isArray(proposal.reusePlan.candidates))
+  )
+    return "proposal.reusePlan is malformed";
+  if (proposal.warnings !== undefined && !isStringArray(proposal.warnings))
+    return "proposal.warnings is malformed";
+  if (proposal.codeBaseline !== undefined) {
+    if (!isRecord(proposal.codeBaseline)) return "proposal.codeBaseline is malformed";
+    for (const value of Object.values(proposal.codeBaseline)) {
+      if (value !== null && !isString(value)) return "proposal.codeBaseline is malformed";
+    }
+  }
+  if (proposal.driftedPaths !== undefined && !isStringArray(proposal.driftedPaths))
+    return "proposal.driftedPaths is malformed";
+  return null;
+}
+
 export function parseProposalFileDetailed(text: string): ProposalFileParse {
   let parsed: unknown;
   try {
@@ -112,12 +250,8 @@ export function parseProposalFileDetailed(text: string): ProposalFileParse {
   const proposal = parsed.proposal;
   if (typeof proposal.id !== "string" || !proposal.id)
     return { proposal: null, error: "proposal.id is missing" };
-  if (!isRecord(proposal.intent)) return { proposal: null, error: "proposal.intent is malformed" };
-  if (!Array.isArray(proposal.ops) || !Array.isArray(proposal.touches))
-    return { proposal: null, error: "proposal.ops/touches are malformed" };
-  if (!isRecord(proposal.baseSnapshot) || !isRecord(proposal.targetSnapshot))
-    return { proposal: null, error: "proposal snapshots are malformed" };
-  if (!isRecord(proposal.diff)) return { proposal: null, error: "proposal.diff is malformed" };
+  const shapeError = proposalShapeError(proposal);
+  if (shapeError) return { proposal: null, error: shapeError };
   for (const key of ["baseHash", "targetHash", "diffHash", "createdAt"] as const) {
     if (typeof proposal[key] !== "string")
       return { proposal: null, error: `proposal.${key} is missing` };

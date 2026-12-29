@@ -83,17 +83,41 @@ function stripExtension(path: string): string {
   return path.replace(/\.[a-z0-9]+$/i, "");
 }
 
-/** Convention candidates for a source file, as comparable stems. */
+/**
+ * Convention candidates for a source file, as comparable stems.
+ * Path-aware only (audit M6): the old basename fallback let ANY
+ * directory's same-named test (other/foo.test.ts) "cover" src/foo.ts
+ * and suppress the uncovered->full-suite safety valve. Mirrored test
+ * trees are still recognized by path: src/a/foo.ts pairs with
+ * tests/a/foo.test.ts / test/a/foo.test.ts / __tests__/a/foo.test.ts,
+ * and a package-local tests/ tree mirrors its package src/.
+ */
 function conventionStems(sourcePath: string): string[] {
   const stem = stripExtension(sourcePath);
   const dir = stem.includes("/") ? stem.slice(0, stem.lastIndexOf("/")) : "";
   const base = stem.slice(stem.lastIndexOf("/") + 1);
-  return [
+  const stems = [
     stem,
     dir ? `${dir}/__tests__/${base}` : `__tests__/${base}`,
     dir ? `${dir}/test_${base}` : `test_${base}`,
     `${stem}_test`,
   ];
+  // Mirror the path under a sibling test tree: replace a leading or
+  // package-local "src/" segment with tests/ test/ __tests__/, keeping
+  // the rest of the path (never just the basename).
+  const segments = stem.split("/");
+  const srcAt = segments.indexOf("src");
+  if (srcAt >= 0) {
+    for (const tree of ["tests", "test", "__tests__"]) {
+      const mirrored = [...segments];
+      mirrored[srcAt] = tree;
+      stems.push(mirrored.join("/"));
+    }
+  } else if (segments.length > 1) {
+    // lib/foo.ts -> tests/lib/foo.test.ts style root test tree mirror.
+    for (const tree of ["tests", "test"]) stems.push(`${tree}/${stem}`);
+  }
+  return [...new Set(stems)];
 }
 
 function testStem(testPath: string): string {
@@ -128,17 +152,11 @@ export function selectImpactedTests(input: TestImpactInput): TestImpactSelection
 
   // 1. Changed tests run themselves; convention pairs.
   const stemsToTests = new Map<string, string[]>();
-  const baseStemsToTests = new Map<string, string[]>();
   for (const test of tests) {
     const stem = testStem(test);
     const list = stemsToTests.get(stem) ?? [];
     list.push(test);
     stemsToTests.set(stem, list);
-    // tests/foo.test.ts for src/foo.ts: same basename stem in a test tree.
-    const base = stem.slice(stem.lastIndexOf("/") + 1);
-    const baseList = baseStemsToTests.get(base) ?? [];
-    baseList.push(test);
-    baseStemsToTests.set(base, baseList);
   }
   for (const path of changed) {
     if (isTestFile(path)) {
@@ -150,15 +168,6 @@ export function selectImpactedTests(input: TestImpactInput): TestImpactSelection
     }
     for (const stem of conventionStems(path)) {
       for (const test of stemsToTests.get(stem) ?? []) {
-        if (!selected.has(test)) {
-          selected.set(test, { path: test, reason: "convention", via: path });
-        }
-        coveredChanged.add(path);
-      }
-    }
-    if (!coveredChanged.has(path)) {
-      const base = stripExtension(path).slice(stripExtension(path).lastIndexOf("/") + 1);
-      for (const test of baseStemsToTests.get(base) ?? []) {
         if (!selected.has(test)) {
           selected.set(test, { path: test, reason: "convention", via: path });
         }
@@ -206,10 +215,13 @@ export function selectImpactedTests(input: TestImpactInput): TestImpactSelection
   const uncoveredChangedFiles = changedSources.filter((path) => !coveredChanged.has(path));
 
   if (selected.size === 0 && changedSources.length > 0) {
-    return full(
-      "No test is linked to the changed files by convention or imports; " +
-        "running the full suite rather than guessing.",
-    );
+    return {
+      ...full(
+        "No test is linked to the changed files by convention or imports; " +
+          "running the full suite rather than guessing.",
+      ),
+      uncoveredChangedFiles,
+    };
   }
   // A changed code file no selected test covers may still break tests
   // through edges the graph does not know (dynamic import, DI, globals).

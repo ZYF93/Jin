@@ -55,6 +55,20 @@ import {
   ordinalLabel,
 } from "../lib/utils";
 import { useJin } from "../state/useJin";
+import {
+  archAncestors,
+  archEditCount,
+  archTimeline,
+  describeArchEdits,
+  EMPTY_ARCH_EDITS,
+  exportMarkdown,
+  exportMermaid,
+  exportSvg,
+  legalParent,
+  searchArchNodes,
+  validateArchEdits,
+  type ArchEditSet,
+} from "../../shared/arch-edit";
 
 const NODE_TYPES = { arch: ArchitectureNodeView };
 
@@ -1008,8 +1022,23 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
       }
     : storeToggleExpandedL0;
   const [showFacets, setShowFacets] = useState(false);
-  const { getViewport, getInternalNode, getNodes, setCenter, setViewport, zoomIn, zoomOut } =
-    useReactFlow();
+  // Item 29: editable graph proposals. Edits accumulate locally and are
+  // submitted as an architecture-only proposal; the WAL is never touched
+  // directly from the canvas.
+  const [editMode, setEditMode] = useState(false);
+  const [pendingEdits, setPendingEdits] = useState<ArchEditSet>(EMPTY_ARCH_EDITS);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [nodeQuery, setNodeQuery] = useState("");
+  const {
+    getViewport,
+    getInternalNode,
+    getIntersectingNodes,
+    getNodes,
+    setCenter,
+    setViewport,
+    zoomIn,
+    zoomOut,
+  } = useReactFlow();
   const canvasRef = useRef<HTMLDivElement>(null);
   const proposal = app?.proposal ?? null;
   const demo = useMemo(
@@ -1226,6 +1255,73 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
       null)
     : null;
   const toggleFocus = (id: string): void => setFocusNode(focusNodeId === id ? null : id);
+  const liveSnapshot = app?.snapshot ?? null;
+  const canEdit = !compact && !demo && model.mode === "live" && Boolean(liveSnapshot) && !proposal;
+  const searchHits = useMemo(
+    () => (liveSnapshot && nodeQuery.trim() ? searchArchNodes(liveSnapshot, nodeQuery, 8) : []),
+    [liveSnapshot, nodeQuery],
+  );
+  const timeline = useMemo(
+    () => (liveSnapshot ? archTimeline(liveSnapshot).slice(-12) : []),
+    [liveSnapshot],
+  );
+  const jumpToNode = (nodeId: string): void => {
+    if (!liveSnapshot) return;
+    const ancestors = [...archAncestors(liveSnapshot, nodeId)];
+    if (ancestors.length > 0) {
+      applyExpandAll([...Object.keys(appliedExpanded), ...ancestors]);
+    }
+    if (liveSnapshot.nodes[nodeId]?.level === "facet") setShowFacets(true);
+    setSelectedNode(nodeId);
+    window.setTimeout(() => setCenterNodeId(nodeId), 90);
+  };
+  const download = (name: string, content: string, type: string): void => {
+    const url = URL.createObjectURL(new Blob([content], { type }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = name;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  };
+  const exportPng = (): void => {
+    if (!liveSnapshot) return;
+    const svg = exportSvg(liveSnapshot, { title: app?.project?.name ?? "architecture" });
+    const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+    const image = new Image();
+    image.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, image.naturalWidth * 2);
+      canvas.height = Math.max(1, image.naturalHeight * 2);
+      const context = canvas.getContext("2d");
+      if (context) {
+        context.fillStyle = "#ffffff";
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob((blob) => {
+          if (!blob) return;
+          const pngUrl = URL.createObjectURL(blob);
+          const anchor = document.createElement("a");
+          anchor.href = pngUrl;
+          anchor.download = "architecture.png";
+          anchor.click();
+          URL.revokeObjectURL(pngUrl);
+        }, "image/png");
+      }
+      URL.revokeObjectURL(url);
+    };
+    image.src = url;
+  };
+  const submitEdits = async (): Promise<void> => {
+    try {
+      const next = await window.jin.proposeArchitectureEdit(pendingEdits);
+      useJin.setState({ app: next });
+      setPendingEdits(EMPTY_ARCH_EDITS);
+      setEditMode(false);
+      setEditError(null);
+    } catch (error) {
+      setEditError(error instanceof Error ? error.message : String(error));
+    }
+  };
 
   return (
     <div className="relative flex h-full min-h-0 w-full overflow-hidden">
@@ -1261,8 +1357,52 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
             nodeTypes={NODE_TYPES}
             minZoom={0.08}
             maxZoom={1.8}
-            nodesConnectable={false}
-            nodesDraggable={false}
+            nodesConnectable={editMode && canEdit}
+            nodesDraggable={editMode && canEdit}
+            onConnect={(connection) => {
+              if (!liveSnapshot || !connection.source || !connection.target) return;
+              if (connection.source === connection.target) return;
+              setPendingEdits((current) => ({
+                ...current,
+                addEdges: [
+                  ...current.addEdges.filter(
+                    (edge) => !(edge.from === connection.source && edge.to === connection.target),
+                  ),
+                  { from: connection.source!, to: connection.target!, kind: "depends_on" as const },
+                ],
+              }));
+            }}
+            onEdgeClick={(_event, edge) => {
+              if (!editMode || !canEdit || !liveSnapshot?.edges[edge.id]) return;
+              setPendingEdits((current) => ({
+                ...current,
+                removeEdgeIds: [...new Set([...current.removeEdgeIds, edge.id])],
+              }));
+            }}
+            onNodeDragStop={(_event, node) => {
+              if (!editMode || !canEdit || !liveSnapshot) return;
+              const dragged = liveSnapshot.nodes[node.id];
+              if (!dragged) return;
+              const intersecting = getIntersectingNodes(node)
+                .map((candidate) => liveSnapshot.nodes[candidate.id])
+                .filter(
+                  (candidate) =>
+                    candidate &&
+                    candidate.id !== dragged.id &&
+                    legalParent(dragged, candidate) &&
+                    candidate.id !== dragged.parentId,
+                )
+                .sort((a, b) => b!.level.localeCompare(a!.level));
+              const target = intersecting[0];
+              if (!target) return;
+              setPendingEdits((current) => ({
+                ...current,
+                reparent: [
+                  ...current.reparent.filter((edit) => edit.nodeId !== dragged.id),
+                  { nodeId: dragged.id, newParentId: target.id },
+                ],
+              }));
+            }}
             elementsSelectable
             selectNodesOnDrag={false}
             onlyRenderVisibleElements
@@ -1458,6 +1598,130 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
             </div>
           ) : null}
         </div>
+
+        {!compact && liveSnapshot ? (
+          <div className="absolute top-12 left-3 z-20 flex max-w-[min(560px,90%)] flex-col gap-2">
+            <div className="glass-strong flex flex-wrap items-center gap-1.5 rounded-xl px-2 py-1.5">
+              <input
+                className="field h-7 w-44 text-[11.5px]"
+                placeholder={t("graph.searchNodes")}
+                value={nodeQuery}
+                onChange={(event) => setNodeQuery(event.target.value)}
+                aria-label={t("graph.searchNodes")}
+              />
+              <button
+                className={`btn h-7 px-2 text-[11px] ${editMode ? "btn-primary" : ""}`}
+                disabled={!canEdit}
+                onClick={() => setEditMode((value) => !value)}
+                title={t("graph.editHint")}
+              >
+                {t("graph.editMode")}
+              </button>
+              <button
+                className="btn h-7 px-2 text-[11px]"
+                onClick={() =>
+                  download("architecture.mmd", exportMermaid(liveSnapshot), "text/plain")
+                }
+              >
+                {t("graph.exportMermaid")}
+              </button>
+              <button
+                className="btn h-7 px-2 text-[11px]"
+                onClick={() =>
+                  download("architecture.md", exportMarkdown(liveSnapshot), "text/markdown")
+                }
+              >
+                {t("graph.exportMarkdown")}
+              </button>
+              <button className="btn h-7 px-2 text-[11px]" onClick={exportPng}>
+                {t("graph.exportPng")}
+              </button>
+            </div>
+            {searchHits.length > 0 ? (
+              <div className="glass-strong flex flex-col rounded-xl p-1.5">
+                {searchHits.map((hit) => (
+                  <button
+                    key={hit.node.id}
+                    className="btn justify-start border-0 bg-transparent px-2 py-1 text-left text-[11.5px]"
+                    onClick={() => {
+                      jumpToNode(hit.node.id);
+                      setNodeQuery("");
+                    }}
+                  >
+                    <span className="chip px-1 text-[10px]">{hit.node.level}</span>
+                    <span className="truncate">{hit.node.name}</span>
+                    <span className="truncate text-[var(--faint)]">{hit.matched}</span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            {editMode && canEdit ? (
+              <div className="glass-strong rounded-xl p-2.5 text-[11.5px]">
+                <p className="text-[var(--muted)]">{t("graph.editHint")}</p>
+                {archEditCount(pendingEdits) > 0 ? (
+                  <>
+                    <div className="mt-1.5 font-semibold">
+                      {t("graph.pendingEdits", { count: archEditCount(pendingEdits) })}
+                    </div>
+                    <ul className="mt-1 list-disc pl-4 text-[var(--muted)]">
+                      {describeArchEdits(liveSnapshot, pendingEdits).map((line, index) => (
+                        <li key={index}>{line}</li>
+                      ))}
+                    </ul>
+                    {validateArchEdits(liveSnapshot, pendingEdits).map((problem) => (
+                      <p key={problem} className="mt-1 text-[var(--danger)]">
+                        {problem}
+                      </p>
+                    ))}
+                  </>
+                ) : null}
+                {editError ? <p className="mt-1 text-[var(--danger)]">{editError}</p> : null}
+                <div className="mt-2 flex gap-1.5">
+                  <button
+                    className="btn btn-primary h-7 px-2.5 text-[11px]"
+                    disabled={
+                      archEditCount(pendingEdits) === 0 ||
+                      validateArchEdits(liveSnapshot, pendingEdits).length > 0
+                    }
+                    onClick={() => void submitEdits()}
+                  >
+                    {t("graph.submitEdits")}
+                  </button>
+                  <button
+                    className="btn h-7 px-2.5 text-[11px]"
+                    onClick={() => setPendingEdits(EMPTY_ARCH_EDITS)}
+                  >
+                    {t("graph.clearEdits")}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+            {timeline.length > 0 ? (
+              <div
+                className="glass-strong flex max-w-full items-center gap-1 overflow-x-auto rounded-xl px-2 py-1.5"
+                aria-label={t("graph.timeline")}
+              >
+                <span className="shrink-0 text-[10.5px] text-[var(--faint)]">
+                  {t("graph.timeline")}
+                </span>
+                {timeline.map((entry) => (
+                  <button
+                    key={entry.versionId}
+                    className={`chip shrink-0 ${selectedVersionId === entry.versionId ? "chip-accent" : ""}`}
+                    title={`${entry.title} · ${entry.createdAt}`}
+                    onClick={() =>
+                      void selectVersion(
+                        selectedVersionId === entry.versionId ? null : entry.versionId,
+                      )
+                    }
+                  >
+                    {ordinalLabel(entry.ordinal)}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         {reviewing && !(selected && !compact) ? (
           <div className="graph-legend absolute top-3 right-3 z-20">

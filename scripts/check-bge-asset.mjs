@@ -14,12 +14,60 @@
  *
  * Usage: node scripts/check-bge-asset.mjs [path-to-bge-small.onnx] [path-to-vocab.txt]
  */
+import { createHash } from "node:crypto";
 import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const LFS_POINTER_PREFIX = "version https://git-lfs.github.com/spec/v1";
 const BGE_MIN_MODEL_BYTES = 1024 * 1024;
+const BGE_FULL_SHA256 =
+  process.env.JIN_BGE_SHA256 ?? "828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35";
+const BGE_FULL_BYTES = 133_093_490;
+
+/** Mirror of validateOnnxHeader in electron/core/rag/bge.ts. */
+function validateOnnxHeader(head) {
+  let offset = 0;
+  const readVarint = () => {
+    let value = 0;
+    let shift = 0;
+    while (offset < head.length && shift < 35) {
+      const byte = head[offset++];
+      value += (byte & 0x7f) * 2 ** shift;
+      if ((byte & 0x80) === 0) return value;
+      shift += 7;
+    }
+    return null;
+  };
+  let irVersion;
+  let sawGraphOrOpset = false;
+  for (let fields = 0; fields < 16 && offset < head.length; fields++) {
+    const tag = readVarint();
+    if (tag === null || tag === 0) break;
+    const field = Math.floor(tag / 8);
+    const wire = tag % 8;
+    if (field === 1 && wire === 0) {
+      irVersion = readVarint();
+      if (irVersion === null) return "truncated ir_version";
+    } else if (wire === 0) {
+      if (readVarint() === null) break;
+    } else if (wire === 2) {
+      const length = readVarint();
+      if (length === null) break;
+      if (field === 7 || field === 8) {
+        sawGraphOrOpset = true;
+        break;
+      }
+      offset += length;
+    } else {
+      return `unexpected protobuf wire type ${wire} at field ${field}`;
+    }
+  }
+  if (irVersion === undefined) return "no ir_version field (not ONNX ModelProto)";
+  if (irVersion < 1 || irVersion > 12) return `implausible ir_version ${irVersion}`;
+  if (!sawGraphOrOpset) return "no graph/opset field in ONNX header window";
+  return null;
+}
 
 const path = process.argv[2]
   ? resolve(process.argv[2])
@@ -33,7 +81,7 @@ try {
   process.exit(1);
 }
 try {
-  const head = Buffer.alloc(64);
+  const head = Buffer.alloc(4096);
   const read = readSync(fd, head, 0, head.length, 0);
   if (head.subarray(0, read).toString("utf8").startsWith(LFS_POINTER_PREFIX)) {
     console.error(
@@ -50,7 +98,31 @@ try {
     );
     process.exit(1);
   }
-  console.log(`BGE model asset OK: ${path} (${(size / 1024 / 1024).toFixed(1)} MiB)`);
+  const headerProblem = validateOnnxHeader(head.subarray(0, read));
+  if (headerProblem) {
+    console.error(
+      `BGE model asset at ${path} is not a valid ONNX model (${headerProblem}); ` +
+        "refusing to package garbage weights. Run `git lfs pull` before packaging.",
+    );
+    process.exit(1);
+  }
+  if (!process.env.JIN_BGE_SHA256 && size !== BGE_FULL_BYTES) {
+    console.error(
+      `BGE model asset at ${path} is ${size} bytes, expected ${BGE_FULL_BYTES} (pinned full model); ` +
+        "truncated, quantized, or wrong file. Set JIN_BGE_SHA256 only for a deliberate model switch.",
+    );
+    process.exit(1);
+  }
+  const sha256 = createHash("sha256").update(readFileSync(path)).digest("hex");
+  if (sha256 !== BGE_FULL_SHA256) {
+    console.error(
+      `BGE model asset sha256 mismatch at ${path}: got ${sha256}, expected ${BGE_FULL_SHA256}; refusing to package.`,
+    );
+    process.exit(1);
+  }
+  console.log(
+    `BGE model asset OK: ${path} (${(size / 1024 / 1024).toFixed(1)} MiB, sha256 verified)`,
+  );
 } finally {
   closeSync(fd);
 }

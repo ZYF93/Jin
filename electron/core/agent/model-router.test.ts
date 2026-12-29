@@ -164,3 +164,19 @@ describe("TokenBudget", () => {
     expect(() => new TokenBudget(0)).toThrow();
   });
 });
+
+describe("TokenBudget in-flight reservation (H14)", () => {
+  it("parallel reservations cannot each pass against the same remainder", () => {
+    const budget = new TokenBudget(1_000);
+    const releaseA = budget.reserve(600);
+    expect(budget.snapshot().reservedTokens).toBe(600);
+    expect(budget.remainingTokens).toBe(400);
+    expect(() => budget.reserve(500)).toThrow(TokenBudgetExceededError);
+    expect(() => budget.assertCanSpend(401)).toThrow(TokenBudgetExceededError);
+    releaseA();
+    releaseA(); // idempotent
+    expect(budget.snapshot().reservedTokens).toBe(0);
+    const releaseB = budget.reserve(500);
+    releaseB();
+  });
+});

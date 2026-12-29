@@ -105,7 +105,7 @@ function facetKind(kind: number): ScanMember["kind"] | null {
   return "method";
 }
 
-function languageId(path: string): string {
+export function languageIdForPath(path: string): string {
   const extension = extname(path).toLowerCase();
   if (extension === ".tsx") return "typescriptreact";
   if (extension === ".jsx") return "javascriptreact";
@@ -115,6 +115,10 @@ function languageId(path: string): string {
   if (extension === ".java") return "java";
   if (extension === ".kt" || extension === ".kts") return "kotlin";
   if (extension === ".go") return "go";
+  if (extension === ".rs") return "rust";
+  if (extension === ".c") return "c";
+  if (extension === ".h") return "c";
+  if ([".cc", ".cpp", ".cxx", ".hpp", ".hxx", ".hh"].includes(extension)) return "cpp";
   return "typescript";
 }
 
@@ -446,7 +450,7 @@ export class LspClient {
     this.openedDocuments.set(uri, version);
     if (version === 1) {
       this.notify("textDocument/didOpen", {
-        textDocument: { uri, languageId: languageId(path), version, text },
+        textDocument: { uri, languageId: languageIdForPath(path), version, text },
       });
     } else {
       this.notify("textDocument/didChange", {
@@ -596,6 +600,7 @@ export class LspClient {
     }
     return applyRenameEdits(edits, contents, {
       expectedOldText: options.expectedOldText,
+      expectedNewText: newName,
     });
   }
 

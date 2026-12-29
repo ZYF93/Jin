@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { ProviderConfig } from "../agent/provider";
-import { createProviderVisionJudge, judgeScreenshot, pngDataUrl } from "./vision-judge";
+import {
+  createProviderVisionJudge,
+  judgeScreenshot,
+  pngDataUrl,
+  visionCapabilityFor,
+  visionNotJudgedCheck,
+} from "./vision-judge";
 import { planScreenshots } from "./visual-verify";
 
 const item = planScreenshots({ routes: [{ path: "/", expectText: ["Hello"] }] }).items[0];
@@ -74,5 +80,27 @@ describe("vision judge wiring", () => {
     });
     expect(check.status).toBe("fail");
     expect(check.detail).toContain("button clipped");
+  });
+});
+
+describe("vision capability gate (L4)", () => {
+  it("text-only model fails closed without calling the judge", async () => {
+    let called = false;
+    const check = await judgeScreenshot({
+      judge: async () => {
+        called = true;
+        return '{"pass": true, "issues": []}';
+      },
+      item,
+      imagePng: png,
+      capability: "text-only",
+    });
+    expect(check.status).toBe("fail");
+    expect(check.detail).toContain("text-only");
+    expect(called).toBe(false);
+    expect(visionCapabilityFor(true)).toBe("vision");
+    expect(visionCapabilityFor(false)).toBe("text-only");
+    expect(visionCapabilityFor(undefined)).toBe("unknown");
+    expect(visionNotJudgedCheck(item, "vision off").status).toBe("skip");
   });
 });

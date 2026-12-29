@@ -45,8 +45,15 @@ describe("bge", () => {
       ).toBe("lfs-pointer");
       expect(bgeModelStatus(asset("small.onnx", Buffer.alloc(1024)))).toBe("too-small");
       const realSized = Buffer.alloc(BGE_MIN_MODEL_BYTES + 1);
-      realSized.write("\x08\x01", 0, "latin1");
+      // ONNX ModelProto header: ir_version=8 (08 08), graph field 7 (3a ..).
+      realSized.set([0x08, 0x08, 0x3a, 0x00], 0);
       expect(bgeModelStatus(asset("real.onnx", realSized))).toBe("available");
+      // >1MiB of garbage is NOT available (M3).
+      const garbage = Buffer.alloc(BGE_MIN_MODEL_BYTES + 1, 0x41);
+      expect(bgeModelStatus(asset("garbage.onnx", garbage))).toBe("invalid-onnx");
+      const badIr = Buffer.alloc(BGE_MIN_MODEL_BYTES + 1);
+      badIr.set([0x08, 0x63, 0x3a, 0x00], 0);
+      expect(bgeModelStatus(asset("badir.onnx", badIr))).toBe("invalid-onnx");
     });
 
     it("RagService reports degradation instead of silently falling back", () => {
@@ -108,23 +115,23 @@ describe("bge", () => {
     expect(builder).not.toContain("@huggingface");
   });
 
-  it("loads the ONNX runtime and produces a normalized 384-d vector", async () => {
-    if (!bgeAvailable()) {
-      // No asset, or only an unpulled LFS pointer (CI without `lfs: true`).
-      // Skip rather than fail: the RAG service falls back to feature-hash.
-      expect(true).toBe(true);
-      return;
-    }
-    const pipeline = await bgePipeline();
-    expect(pipeline.dims).toBe(384);
-    const vector = await pipeline.embed("calculate invoice total tax");
-    expect(vector).toBeInstanceOf(Float32Array);
-    expect(vector.length).toBe(BGE_DIMS);
-    let norm = 0;
-    for (let i = 0; i < vector.length; i += 1) {
-      norm += (vector[i] ?? 0) * (vector[i] ?? 0);
-    }
-    // L2-normalized to unit length.
-    expect(Math.sqrt(norm)).toBeCloseTo(1, 2);
-  }, 60_000);
+  // L7: conditional fake-green removed — absent weights report as a
+  // real skip in the runner count, not a pass.
+  it.skipIf(!bgeAvailable())(
+    "loads the ONNX runtime and produces a normalized 384-d vector",
+    async () => {
+      const pipeline = await bgePipeline();
+      expect(pipeline.dims).toBe(384);
+      const vector = await pipeline.embed("calculate invoice total tax");
+      expect(vector).toBeInstanceOf(Float32Array);
+      expect(vector.length).toBe(BGE_DIMS);
+      let norm = 0;
+      for (let i = 0; i < vector.length; i += 1) {
+        norm += (vector[i] ?? 0) * (vector[i] ?? 0);
+      }
+      // L2-normalized to unit length.
+      expect(Math.sqrt(norm)).toBeCloseTo(1, 2);
+    },
+    60_000,
+  );
 });

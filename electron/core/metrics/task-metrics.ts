@@ -42,6 +42,10 @@ export type TaskMetricEvent =
       acceptance: "pass" | "fail" | "none";
       /** Provider tokens consumed by the attempt (usage-ledger delta). */
       tokens: number;
+      /** Implementation (strong-tier) model, for model-selection insights. */
+      model?: string;
+      /** USD burned by the attempt when prices were known. */
+      costUsd?: number;
     }
   | {
       id: string;
@@ -83,7 +87,9 @@ function isEvent(value: unknown): value is TaskMetricEvent {
         (event.acceptance === "pass" ||
           event.acceptance === "fail" ||
           event.acceptance === "none") &&
-        typeof event.tokens === "number"
+        typeof event.tokens === "number" &&
+        (event.model === undefined || typeof event.model === "string") &&
+        (event.costUsd === undefined || typeof event.costUsd === "number")
       );
     case "scan":
       return (

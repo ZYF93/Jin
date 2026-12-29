@@ -192,8 +192,17 @@ export function bgePipeline(): Promise<BgePipeline> {
   return cached;
 }
 
-async function loadBgeModel(): Promise<BgePipeline> {
-  const modelPath = modelAssetPath();
+/**
+ * Load a pipeline for an explicit model file (quantized variant
+ * verification, audit M3): same tokenizer/embed path as the bundled
+ * asset, so "downloaded" can be followed by real inference instead of
+ * an unverified exit 0.
+ */
+export async function bgePipelineForModel(modelPath: string): Promise<BgePipeline> {
+  return loadBgeModel(modelPath);
+}
+
+async function loadBgeModel(modelPath: string = modelAssetPath()): Promise<BgePipeline> {
   const status = bgeModelStatus(modelPath);
   if (status !== "available") {
     throw new Error(
@@ -270,7 +279,70 @@ export const LFS_POINTER_PREFIX = "version https://git-lfs.github.com/spec/v1";
  */
 export const BGE_MIN_MODEL_BYTES = 1024 * 1024;
 
-export type BgeModelStatus = "available" | "missing" | "lfs-pointer" | "too-small";
+export type BgeModelStatus = "available" | "missing" | "lfs-pointer" | "too-small" | "invalid-onnx";
+
+/** Pinned full-model identity (Git LFS oid); packaging guard verifies sha256. */
+export const BGE_FULL_SHA256 = "828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35";
+export const BGE_FULL_BYTES = 133_093_490;
+
+/**
+ * Validate an ONNX ModelProto header (audit M3: >1MiB of garbage used
+ * to count as "available"). Protobuf field order for a PyTorch export
+ * is ir_version (field 1, varint), producer_name/version (2/3,
+ * length-delimited), graph (7, length-delimited), opset_import (8).
+ * We require a sane ir_version and a graph/opset field inside the
+ * header window; anything else is not the model we ship.
+ */
+export function validateOnnxHeader(head: Uint8Array): {
+  ok: boolean;
+  irVersion?: number;
+  reason?: string;
+} {
+  let offset = 0;
+  const readVarint = (): number | null => {
+    let value = 0;
+    let shift = 0;
+    while (offset < head.length && shift < 35) {
+      const byte = head[offset++]!;
+      value += (byte & 0x7f) * 2 ** shift;
+      if ((byte & 0x80) === 0) return value;
+      shift += 7;
+    }
+    return null;
+  };
+  let irVersion: number | undefined;
+  let sawGraphOrOpset = false;
+  for (let fields = 0; fields < 16 && offset < head.length; fields++) {
+    const tag = readVarint();
+    if (tag === null || tag === 0) break;
+    const field = Math.floor(tag / 8);
+    const wire = tag % 8;
+    if (field === 1 && wire === 0) {
+      const value = readVarint();
+      if (value === null) return { ok: false, reason: "truncated ir_version" };
+      irVersion = value;
+    } else if (wire === 0) {
+      if (readVarint() === null) break;
+    } else if (wire === 2) {
+      const length = readVarint();
+      if (length === null) break;
+      if (field === 7 || field === 8) {
+        sawGraphOrOpset = true;
+        break; // graph body follows; header proven
+      }
+      offset += length;
+    } else {
+      return { ok: false, reason: `unexpected protobuf wire type ${wire} at field ${field}` };
+    }
+  }
+  if (irVersion === undefined)
+    return { ok: false, reason: "no ir_version field (not ONNX ModelProto)" };
+  if (irVersion < 1 || irVersion > 12)
+    return { ok: false, irVersion, reason: `implausible ir_version ${irVersion}` };
+  if (!sawGraphOrOpset)
+    return { ok: false, irVersion, reason: "no graph/opset field in ONNX header window" };
+  return { ok: true, irVersion };
+}
 
 /**
  * Classify the model asset at `path` (default: the bundled asset) by
@@ -289,12 +361,13 @@ export function bgeModelStatus(path: string = modelAssetPath()): BgeModelStatus 
     return "missing";
   }
   try {
-    const head = Buffer.alloc(64);
+    const head = Buffer.alloc(4096);
     const read = readSync(fd, head, 0, head.length, 0);
     if (head.subarray(0, read).toString("utf8").startsWith(LFS_POINTER_PREFIX)) {
       return "lfs-pointer";
     }
-    return statSync(path).size < BGE_MIN_MODEL_BYTES ? "too-small" : "available";
+    if (statSync(path).size < BGE_MIN_MODEL_BYTES) return "too-small";
+    return validateOnnxHeader(head.subarray(0, read)).ok ? "available" : "invalid-onnx";
   } catch {
     return "missing";
   } finally {

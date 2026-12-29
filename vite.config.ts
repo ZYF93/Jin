@@ -26,6 +26,20 @@ export default defineConfig({
     options: { typeAware: true, typeCheck: true },
   },
   plugins: lazyPlugins(() => [
+    {
+      // Dev only: relax the production CSP meta (index.html) so Vite HMR
+      // (inline preamble + ws) works; production file:// keeps strict CSP.
+      name: "jin-dev-csp",
+      apply: "serve" as const,
+      transformIndexHtml(html: string) {
+        return html
+          .replace(/script-src 'self'/, "script-src 'self' 'unsafe-inline' 'unsafe-eval'")
+          .replace(
+            /connect-src 'self'/,
+            "connect-src 'self' ws: wss: http://localhost:* http://127.0.0.1:*",
+          );
+      },
+    },
     react(),
     tailwindcss(),
     electron({

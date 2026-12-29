@@ -71,6 +71,9 @@ const settings = {
     maxWorkers: 0,
     rtkCompression: false,
     smokeTest: "off",
+    pixelDiffMode: "warn",
+    pixelUpdateBaselines: false,
+    visionVerify: "auto",
     sandbox: false,
     maxSteps: 32,
     repairRounds: 2,
@@ -82,7 +85,7 @@ const settings = {
     scanProgressTokens: true,
   },
   identity: { actorId: "user:x:1", name: "tester", email: "" },
-  ui: { reduceMotion: false, fontScale: 1, keybindings: {} },
+  ui: { reduceMotion: false, fontScale: 1, keybindings: {}, taskNotifications: true },
   updates: { autoCheck: true, feedUrl: "https://example.com/feed" },
 } as AppSettings;
 

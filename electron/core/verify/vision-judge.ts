@@ -72,8 +72,38 @@ export type VisionCompleteText = (
  * as an image part on the user turn; the reply must be the JSON verdict
  * object the system prompt demands.
  */
+export type VisionCapability = "vision" | "text-only" | "unknown";
+
+/**
+ * Decide whether a vision judge may be wired at all (audit L4).
+ * "on" with a text-only model previously let the model answer pass
+ * from the prompt alone. Callers pass the model-catalog vision flag:
+ * true -> vision, false -> text-only (never wire / fail closed),
+ * undefined -> unknown (wire only in auto mode, detail must say the
+ * capability was not confirmed).
+ */
+export function visionCapabilityFor(catalogVision: boolean | undefined): VisionCapability {
+  return catalogVision === true ? "vision" : catalogVision === false ? "text-only" : "unknown";
+}
+
+/** Explicit not-judged check so acceptance counting sees the skip (L4). */
+export function visionNotJudgedCheck(
+  item: ScreenshotPlanItem,
+  reason: string,
+): ImplementationCheck {
+  return {
+    name: `visual:${item.id}`,
+    status: "skip",
+    detail:
+      `${item.fileName}: screenshot NOT judged by a vision model (${reason}); ` +
+      "evidence-only, does not count as a visual pass.",
+  };
+}
+
 export function createProviderVisionJudge(input: {
   provider: ProviderConfig;
+  /** Catalog capability; "text-only" judges refuse without calling the model. */
+  capability?: VisionCapability;
   /** Injectable completion primitive; defaults to provider completeText. */
   complete?: VisionCompleteText;
   maxTokens?: number;
@@ -81,8 +111,13 @@ export function createProviderVisionJudge(input: {
   onUsage?: CompletionOptions["onUsage"];
 }): VisionJudge {
   const complete = input.complete ?? completeText;
-  return async (request, options) =>
-    complete(
+  return async (request, options) => {
+    if (input.capability === "text-only") {
+      throw new Error(
+        "configured model is text-only (no vision capability); refusing to let it judge a screenshot from the prompt alone",
+      );
+    }
+    return complete(
       input.provider,
       request.input.systemPrompt,
       request.input.userPrompt,
@@ -95,6 +130,7 @@ export function createProviderVisionJudge(input: {
       },
       [{ dataUrl: request.imageDataUrl, label: request.item.fileName }],
     );
+  };
 }
 
 /**
@@ -109,8 +145,20 @@ export async function judgeScreenshot(input: {
   criteria?: readonly string[];
   domSummary?: string;
   signal?: AbortSignal;
+  /** "text-only" fails closed without calling the judge (L4). */
+  capability?: VisionCapability;
 }): Promise<ImplementationCheck> {
   const { item } = input;
+  if (input.capability === "text-only") {
+    return {
+      name: `visual:${item.id}`,
+      status: "fail",
+      detail:
+        `${item.fileName}: vision judging forced on but the configured model is text-only; ` +
+        "a pass from the prompt alone would be fabricated (failed closed). " +
+        "Pick a vision-capable acceptance model or set vision to auto/off.",
+    };
+  }
   if (input.imagePng.length === 0) {
     return {
       name: `visual:${item.id}`,

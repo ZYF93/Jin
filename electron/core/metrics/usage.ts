@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import type { UsageMetrics } from "../../../shared/ipc";
 import { ulid } from "../ids/ulid";
@@ -25,6 +33,8 @@ export interface UsageEntry extends ProviderTokenUsage {
   model: string;
   costUsd: number;
   priced: boolean;
+  /** USD saved by cache reads at record-time rates (0 when unconfigured). */
+  cacheSavingsUsd: number;
 }
 
 export interface PriceRates {
@@ -114,6 +124,8 @@ function isEntry(value: unknown): value is UsageEntry {
  */
 export class UsageLedger {
   private entries: UsageEntry[] = [];
+  /** Backup path when the on-disk ledger was corrupt at load (M19). */
+  corruptBackup: string | null = null;
   private readonly root: string;
 
   constructor(root: string) {
@@ -139,11 +151,27 @@ export class UsageLedger {
           ...entry,
           cachedPromptTokens: counter(entry.cachedPromptTokens),
           cacheWriteTokens: counter(entry.cacheWriteTokens),
+          // Entries recorded before savings tracking read as 0, never
+          // reconstructed from today's rates.
+          cacheSavingsUsd:
+            typeof entry.cacheSavingsUsd === "number" &&
+            Number.isFinite(entry.cacheSavingsUsd) &&
+            entry.cacheSavingsUsd > 0
+              ? entry.cacheSavingsUsd
+              : 0,
         }))
         .slice(-MAX_ENTRIES);
     } catch {
-      // A corrupt telemetry cache must never prevent a project from opening.
+      // A corrupt telemetry cache must never prevent a project from
+      // opening — but silently zeroing history hides the loss (M19).
+      // Keep a one-time backup beside it and flag it for the session.
       this.entries = [];
+      this.corruptBackup = `${path}.corrupt-${Date.now()}`;
+      try {
+        copyFileSync(path, this.corruptBackup);
+      } catch {
+        this.corruptBackup = null;
+      }
     }
   }
 
@@ -151,7 +179,12 @@ export class UsageLedger {
     try {
       const dir = cachePath(this.root);
       mkdirSync(dir, { recursive: true });
-      writeFileSync(this.filePath(), JSON.stringify({ version: 1, entries: this.entries }), "utf8");
+      // Atomic tmp+rename (M19): a crash mid-write used to truncate
+      // usage.json, and the next load silently zeroed all history.
+      const target = this.filePath();
+      const temp = `${target}.${process.pid}.${ulid()}.tmp`;
+      writeFileSync(temp, JSON.stringify({ version: 1, entries: this.entries }), "utf8");
+      renameSync(temp, target);
     } catch {
       // Usage is best-effort; the WAL and implementation work continue.
     }
@@ -186,6 +219,10 @@ export class UsageLedger {
         rates,
       ),
       priced,
+      cacheSavingsUsd: cacheSavingsOf(
+        { promptTokens, completionTokens, cachedPromptTokens, cacheWriteTokens },
+        rates,
+      ),
     });
     if (this.entries.length > MAX_ENTRIES) {
       this.entries = this.entries.slice(-MAX_ENTRIES);
@@ -203,6 +240,8 @@ export class UsageLedger {
       pricedCalls: 0,
       cachedPromptTokens: 0,
       cacheWriteTokens: 0,
+      cacheHitRate: null,
+      cacheSavingsUsd: 0,
     };
     for (const entry of this.entries) {
       totals.promptTokens += entry.promptTokens;
@@ -210,10 +249,16 @@ export class UsageLedger {
       totals.cachedPromptTokens = (totals.cachedPromptTokens ?? 0) + entry.cachedPromptTokens;
       totals.cacheWriteTokens = (totals.cacheWriteTokens ?? 0) + entry.cacheWriteTokens;
       totals.costUsd += entry.costUsd;
+      totals.cacheSavingsUsd = (totals.cacheSavingsUsd ?? 0) + (entry.cacheSavingsUsd ?? 0);
       if (entry.priced) totals.pricedCalls += 1;
     }
     totals.totalTokens = totals.promptTokens + totals.completionTokens;
     totals.costUsd = Math.round(totals.costUsd * 1e8) / 1e8;
+    totals.cacheSavingsUsd = Math.round((totals.cacheSavingsUsd ?? 0) * 1e8) / 1e8;
+    totals.cacheHitRate =
+      totals.promptTokens > 0
+        ? Math.min(1, (totals.cachedPromptTokens ?? 0) / totals.promptTokens)
+        : null;
     return totals;
   }
 

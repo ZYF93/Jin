@@ -1,4 +1,12 @@
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import {
   parseConstraintProposal,
@@ -76,11 +84,35 @@ export function loadConstraints(root: string): LoadedConstraints {
     };
   }
   const record = parsed as Record<string, unknown>;
+  // M13: a wrong version or non-array rules/proposals used to read as an
+  // empty store — approved standing rules silently stopped being
+  // enforced and the next mutate rewrote the file empty, unrecoverable.
+  // That is corrupt, not empty: surface it and refuse to overwrite.
+  if (record.version !== 1) {
+    return {
+      file: structuredClone(EMPTY_FILE),
+      error:
+        `.jin/constraints.json has unsupported version ${JSON.stringify(record.version ?? null)} ` +
+        "(expected 1); constraint rules are not being enforced until it is fixed.",
+      dropped: 0,
+      corrupt: true,
+    };
+  }
+  if (!Array.isArray(record.rules) || !Array.isArray(record.proposals)) {
+    return {
+      file: structuredClone(EMPTY_FILE),
+      error:
+        ".jin/constraints.json rules/proposals must be arrays; constraint rules are " +
+        "not being enforced until it is fixed.",
+      dropped: 0,
+      corrupt: true,
+    };
+  }
   const rules: ConstraintRule[] = [];
   const proposals: ConstraintProposal[] = [];
   let dropped = 0;
   const seenRuleIds = new Set<string>();
-  for (const raw of Array.isArray(record.rules) ? record.rules : []) {
+  for (const raw of record.rules) {
     const rule = parseConstraintRule(raw);
     if (!rule || seenRuleIds.has(rule.id)) {
       dropped += 1;
@@ -90,7 +122,7 @@ export function loadConstraints(root: string): LoadedConstraints {
     rules.push(rule);
   }
   const seenProposalIds = new Set<string>();
-  for (const raw of Array.isArray(record.proposals) ? record.proposals : []) {
+  for (const raw of record.proposals) {
     const proposal = parseConstraintProposal(raw);
     if (!proposal || seenProposalIds.has(proposal.id)) {
       dropped += 1;
@@ -163,11 +195,29 @@ export function mutateConstraints<T>(
 ): { result: T; state: ConstraintState } {
   const loaded = loadConstraints(root);
   if (loaded.corrupt && loaded.error) throw new Error(loaded.error);
+  // M13: rewriting a file that had malformed entries would permanently
+  // delete them. Back the original up first and keep the warning in the
+  // returned state so the loss is visible and recoverable.
+  let backupNote: string | null = null;
+  if (loaded.dropped > 0 && existsSync(constraintsPath(root))) {
+    const backup = `${constraintsPath(root)}.bak-${Date.now()}`;
+    try {
+      copyFileSync(constraintsPath(root), backup);
+      backupNote =
+        `${loaded.dropped} malformed constraint entr${loaded.dropped === 1 ? "y was" : "ies were"} ` +
+        `dropped; the original file was backed up to ${backup}.`;
+    } catch {
+      throw new Error(
+        ".jin/constraints.json contains malformed entries and could not be backed up; " +
+          "refusing to rewrite it and lose them.",
+      );
+    }
+  }
   const result = mutate(loaded.file);
   writeConstraints(root, loaded.file);
   return {
     result,
-    state: { rules: loaded.file.rules, proposals: loaded.file.proposals, error: null },
+    state: { rules: loaded.file.rules, proposals: loaded.file.proposals, error: backupNote },
   };
 }
 

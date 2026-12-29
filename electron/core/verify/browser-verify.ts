@@ -81,6 +81,10 @@ export interface BrowserPageSnapshot {
   bodyText: string;
   elementCount: number;
   visibleElementCount: number;
+  /** True when bodyText hit the driver cap and is a prefix of the page text. */
+  bodyTextTruncated?: boolean;
+  /** True when the visible-element scan hit its cap (count is a floor). */
+  visibleCountTruncated?: boolean;
 }
 
 export interface BrowserActionResult {
@@ -284,23 +288,55 @@ interface CollectedEvidence {
   console: BrowserConsoleEntry[];
   pageErrors: BrowserPageError[];
   networkFailures: BrowserNetworkFailure[];
+  /** Non-error entries dropped at the cap. */
   overflow: number;
+  /** Error-class entries dropped even after error priority (hard cap). */
+  droppedErrors: number;
 }
 
+/** Absolute ceiling per evidence class, error priority included (OOM guard). */
+const MAX_EVIDENCE_HARD_CAP = 1_000;
+
+/**
+ * Evidence collection with error priority (audit M2): the old FIFO cap
+ * dropped a console error that arrived after 100 info entries, and the
+ * check could pass. Error-class entries (console error, page error,
+ * network failure) now evict the oldest non-error entry or extend past
+ * the soft cap up to a hard ceiling; anything error-class still dropped
+ * is counted in droppedErrors and makes the verdict incomplete, never
+ * a pass.
+ */
 function collect(driver: BrowserDriver): CollectedEvidence {
   const evidence: CollectedEvidence = {
     console: [],
     pageErrors: [],
     networkFailures: [],
     overflow: 0,
+    droppedErrors: 0,
   };
-  const push = <T>(list: T[], item: T): void => {
-    if (list.length >= MAX_EVIDENCE_ENTRIES) evidence.overflow += 1;
-    else list.push(item);
+  const push = <T>(list: T[], item: T, isError: (entry: T) => boolean): void => {
+    if (list.length < MAX_EVIDENCE_ENTRIES) {
+      list.push(item);
+      return;
+    }
+    if (!isError(item)) {
+      evidence.overflow += 1;
+      return;
+    }
+    const evictAt = list.findIndex((entry) => !isError(entry));
+    if (evictAt >= 0) {
+      list.splice(evictAt, 1);
+      evidence.overflow += 1;
+      list.push(item);
+    } else if (list.length < MAX_EVIDENCE_HARD_CAP) {
+      list.push(item);
+    } else {
+      evidence.droppedErrors += 1;
+    }
   };
-  driver.onConsole((entry) => push(evidence.console, entry));
-  driver.onPageError((error) => push(evidence.pageErrors, error));
-  driver.onNetworkFailure((failure) => push(evidence.networkFailures, failure));
+  driver.onConsole((entry) => push(evidence.console, entry, (e) => e.level === "error"));
+  driver.onPageError((error) => push(evidence.pageErrors, error, () => true));
+  driver.onNetworkFailure((failure) => push(evidence.networkFailures, failure, () => true));
   return evidence;
 }
 
@@ -719,6 +755,12 @@ export function sanitizeDomSnapshot(value: unknown): DomSnapshot | null {
       : {}),
     ...(str(record.lang, 40) ? { lang: str(record.lang, 40) } : {}),
     nodes,
+    // Truncation is explicit data, not inferred from length downstream:
+    // the collector flag, or the raw list exceeding the cap here.
+    truncated: record.truncated === true || (record.nodes as unknown[]).length > MAX_DOM_NODES,
+    ...(num(record.totalNodeCount) !== undefined
+      ? { totalNodeCount: Math.max(0, Math.round(num(record.totalNodeCount) as number)) }
+      : {}),
   };
 }
 
@@ -740,6 +782,8 @@ async function verifyOne(
   const evidence = collect(driver);
   const hardFailures: string[] = [];
   const warnings: string[] = [];
+  /** Evidence known incomplete: verdict is warn/skip, never pass (M2). */
+  const incomplete: string[] = [];
   const stepLog: string[] = [];
   let snapshot: BrowserPageSnapshot | null = null;
   let domSnapshot: DomSnapshot | null = null;
@@ -808,8 +852,17 @@ async function verifyOne(
           const result = evaluateDomSnapshot(collected);
           domNote =
             `responsive/a11y subset @${collected.viewport.name}: ${result.errorCount} error(s), ` +
-            `${result.warnCount} warning(s) over ${collected.nodes.length} node(s) ` +
-            "(subset rules, not full WCAG)";
+            `${result.warnCount} warning(s) over ${collected.nodes.length} node(s)` +
+            (collected.truncated
+              ? ` [TRUNCATED at node cap${collected.totalNodeCount !== undefined ? `: ${collected.nodes.length}/${collected.totalNodeCount} nodes` : ""}; remainder unchecked]`
+              : "") +
+            " (subset rules, not full WCAG)";
+          if (result.truncated) {
+            incomplete.push(
+              "responsive/a11y DOM snapshot truncated at the collector cap; " +
+                "nodes past the cap were not checked",
+            );
+          }
           for (const finding of result.findings) {
             const line = `[${finding.severity}] ${finding.rule} at ${finding.selector}: ${finding.message}`;
             if (finding.severity === "error") hardFailures.push(line);
@@ -855,7 +908,13 @@ async function verifyOne(
   }
   if (evidence.overflow > 0) {
     warnings.push(
-      `${evidence.overflow} further console/error/network entries were dropped at the ${MAX_EVIDENCE_ENTRIES}-entry cap`,
+      `${evidence.overflow} further non-error console/network entries were dropped at the ${MAX_EVIDENCE_ENTRIES}-entry cap (error entries are retained with priority)`,
+    );
+  }
+  if (evidence.droppedErrors > 0) {
+    incomplete.push(
+      `${evidence.droppedErrors} error-class evidence entr${evidence.droppedErrors === 1 ? "y was" : "ies were"} ` +
+        `dropped at the ${MAX_EVIDENCE_HARD_CAP}-entry hard cap; the full error set is unknown`,
     );
   }
   let finalUrl = "";
@@ -919,6 +978,8 @@ async function verifyOne(
               networkFailures: evidence.networkFailures,
               hardFailures,
               warnings,
+              incomplete,
+              droppedErrors: evidence.droppedErrors,
               steps: stepLog,
             },
             null,
@@ -945,7 +1006,12 @@ async function verifyOne(
             "dom-snapshot",
             assertion.route,
             `url: ${snapshot.url}\ntitle: ${snapshot.title}\n` +
-              `elements: ${snapshot.elementCount} (${snapshot.visibleElementCount} visible)\n\n` +
+              `elements: ${snapshot.elementCount} (${snapshot.visibleElementCount} visible` +
+              `${snapshot.visibleCountTruncated ? ", visible scan TRUNCATED at cap" : ""})\n` +
+              (snapshot.bodyTextTruncated
+                ? "bodyText: TRUNCATED at 8000 chars (prefix only)\n"
+                : "") +
+              `\n` +
               snapshot.bodyText,
           ),
         );
@@ -957,11 +1023,15 @@ async function verifyOne(
     }
   }
 
-  const status = hardFailures.length > 0 ? "fail" : "pass";
+  const status = hardFailures.length > 0 ? "fail" : incomplete.length > 0 ? "skip" : "pass";
   const lines: string[] = [
     status === "pass"
       ? `Loaded ${assertion.route} in a hidden browser window; no console/page/network hard errors and DOM is non-empty.`
-      : `Loaded ${assertion.route} in a hidden browser window; ${hardFailures.length} hard failure(s).`,
+      : status === "skip"
+        ? `WARN (not a pass): loaded ${assertion.route} with no hard errors in the collected ` +
+          `evidence, but the evidence is incomplete: ${incomplete.join("; ")}. ` +
+          "This does not count as verified."
+        : `Loaded ${assertion.route} in a hidden browser window; ${hardFailures.length} hard failure(s).`,
   ];
   if (stepLog.length > 0) lines.push(`steps:\n${stepLog.map((line) => `  ${line}`).join("\n")}`);
   if (hardFailures.length > 0) {
@@ -973,6 +1043,11 @@ async function verifyOne(
         .slice(0, 20)
         .map((line) => `  - ${line}`)
         .join("\n")}`,
+    );
+  }
+  if (snapshot?.bodyTextTruncated) {
+    lines.push(
+      "body text TRUNCATED at the 8000-char driver cap; text assertions saw a prefix only.",
     );
   }
   if (domNote) lines.push(domNote);
@@ -1183,12 +1258,15 @@ export function buildSnapshotScript(): string {
         if (style.display !== "none" && style.visibility !== "hidden") visible += 1;
       }
     }
+    const fullText = document.body ? document.body.innerText : "";
     return {
       url: location.href,
       title: document.title || "",
-      bodyText: document.body ? document.body.innerText.slice(0, 8000) : "",
+      bodyText: fullText.slice(0, 8000),
+      bodyTextTruncated: fullText.length > 8000,
       elementCount: all.length,
       visibleElementCount: visible,
+      visibleCountTruncated: all.length > limit,
     };
   })()`;
 }
@@ -1272,6 +1350,8 @@ export function buildDomSnapshotScript(viewportName: string): string {
       documentClientWidth: document.documentElement ? document.documentElement.clientWidth : undefined,
       lang: document.documentElement ? document.documentElement.lang || undefined : undefined,
       nodes,
+      truncated: all.length > limit,
+      totalNodeCount: all.length,
     };
   })()`;
 }

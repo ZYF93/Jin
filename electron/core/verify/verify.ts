@@ -9,6 +9,32 @@ import type {
 } from "../../../shared/ledger/types";
 import type { ScanResult } from "../scan/scanner";
 import { buildSandboxEnv, wrapSandboxedCommand } from "../agent/sandbox";
+import {
+  backendAcceptanceChecksForProject,
+  runBackendAcceptanceChecks,
+  type BackendAcceptanceInput,
+} from "./backend-acceptance";
+import {
+  coverageArgsFor,
+  discoverTestFiles,
+  normalizeCoverageConfig,
+  planTestRun,
+  selectionImportGraph,
+  validateTestRunConfig,
+  type JinVerifyConfig,
+} from "./test-run-plan";
+
+export {
+  runBackendAcceptanceChecks,
+  backendAcceptanceChecksForProject,
+  type BackendAcceptanceInput,
+} from "./backend-acceptance";
+export {
+  loadJinVerifyConfig,
+  type CoverageVerifyConfig,
+  type JinVerifyConfig,
+  type TestImpactMode,
+} from "./test-run-plan";
 
 export interface VerifyInput {
   root: string;
@@ -175,7 +201,7 @@ export interface VerifyPackageJson {
    * `"build": false` to waive the build gate explicitly (reported as a skip,
    * never silent), or `"scripts": ["typecheck", "build"]` to pin the list.
    */
-  jin?: { verify?: { build?: string | false; scripts?: string[] } };
+  jin?: { verify?: JinVerifyConfig };
 }
 
 type PackageJson = VerifyPackageJson;
@@ -247,10 +273,14 @@ export function selectVerifyScripts(pkg: VerifyPackageJson): SelectedVerifyScrip
       failConfig("jin.verify must be an object.");
     } else {
       for (const key of Object.keys(config)) {
-        if (key !== "build" && key !== "scripts") {
-          failConfig(`jin.verify.${key} is not a known field (known: build, scripts).`);
+        if (key !== "build" && key !== "scripts" && key !== "testImpact" && key !== "coverage") {
+          failConfig(
+            `jin.verify.${key} is not a known field (known: build, scripts, testImpact, coverage).`,
+          );
         }
       }
+      const testRunError = validateTestRunConfig(config, has);
+      if (testRunError) failConfig(testRunError);
       if (
         config.build !== undefined &&
         config.build !== false &&
@@ -551,10 +581,15 @@ function runScript(
   timeoutMs = 180_000,
   signal?: AbortSignal,
   sandbox = false,
-  options: { cwd?: string; label?: string } = {},
+  options: { cwd?: string; label?: string; extraArgs?: readonly string[] } = {},
 ): Promise<ImplementationCheck> {
   const label = options.label ?? script;
-  const baseArgs = ["run", script];
+  // Extra argv (impacted test files / coverage flags) goes after `--`
+  // so every package manager forwards it to the script instead of
+  // consuming it as its own flags.
+  const baseArgs = options.extraArgs?.length
+    ? ["run", script, "--", ...options.extraArgs]
+    : ["run", script];
   const baseCommand = process.platform === "win32" ? `${manager}.cmd` : manager;
   // Sandbox mode: same env whitelist + best-effort network/filesystem
   // isolation as agent shell commands, so a test script cannot read
@@ -632,6 +667,297 @@ function abortError(): Error {
   return error;
 }
 
+/* ------------------------------------------------------------------ */
+/* Non-JS project checks + no-checks verdict (audit H7).               */
+/* runProjectChecks used to recognize only package.json: a Rust/Go/   */
+/* Python project got one skip and the pipeline (which blocks only on  */
+/* fail) called it verified. Backend toolchains are now detected from */
+/* their own markers and run for real; when NOTHING ran, the result   */
+/* is an explicit fail the pipeline must block on, unless the caller  */
+/* explicitly waives checks (empty/docs project) with a reason.       */
+/* ------------------------------------------------------------------ */
+
+export interface BackendCheckCommand {
+  name: string;
+  /** Marker file that selected this command, project-relative. */
+  marker: string;
+  /** Project-relative working directory ("" = root). */
+  dir: string;
+  /** Command sequence; every step must exit 0. */
+  steps: Array<{ command: string; args: string[] }>;
+}
+
+const winExe = (name: string): string => (process.platform === "win32" ? `${name}.exe` : name);
+
+function backendCommandsInDir(root: string, dir: string): BackendCheckCommand[] {
+  const abs = dir ? join(root, dir) : root;
+  const has = (name: string): boolean => existsSync(join(abs, name));
+  const prefix = dir ? `${dir}: ` : "";
+  const marker = (name: string): string => (dir ? `${dir}/${name}` : name);
+  const commands: BackendCheckCommand[] = [];
+  if (has("Cargo.toml")) {
+    commands.push({
+      name: `${prefix}cargo test`,
+      marker: marker("Cargo.toml"),
+      dir,
+      steps: [{ command: winExe("cargo"), args: ["test"] }],
+    });
+  }
+  if (has("go.mod")) {
+    commands.push({
+      name: `${prefix}go test`,
+      marker: marker("go.mod"),
+      dir,
+      steps: [
+        { command: winExe("go"), args: ["vet", "./..."] },
+        { command: winExe("go"), args: ["test", "./..."] },
+      ],
+    });
+  }
+  if (has("pyproject.toml") || has("pytest.ini") || has("tox.ini") || has("setup.py")) {
+    const python = process.platform === "win32" ? "python" : "python3";
+    commands.push({
+      name: `${prefix}pytest`,
+      marker: marker(
+        has("pyproject.toml")
+          ? "pyproject.toml"
+          : has("pytest.ini")
+            ? "pytest.ini"
+            : has("tox.ini")
+              ? "tox.ini"
+              : "setup.py",
+      ),
+      dir,
+      steps: [{ command: python, args: ["-m", "pytest", "-q"] }],
+    });
+  }
+  if (has("pom.xml")) {
+    commands.push({
+      name: `${prefix}mvn test`,
+      marker: marker("pom.xml"),
+      dir,
+      steps: [{ command: process.platform === "win32" ? "mvn.cmd" : "mvn", args: ["-q", "test"] }],
+    });
+  }
+  if (has("build.gradle") || has("build.gradle.kts")) {
+    const wrapper = has(process.platform === "win32" ? "gradlew.bat" : "gradlew");
+    commands.push({
+      name: `${prefix}gradle test`,
+      marker: marker(has("build.gradle") ? "build.gradle" : "build.gradle.kts"),
+      dir,
+      steps: [
+        {
+          command: wrapper
+            ? join(abs, process.platform === "win32" ? "gradlew.bat" : "gradlew")
+            : winExe("gradle"),
+          args: ["test"],
+        },
+      ],
+    });
+  }
+  if (has("CMakeLists.txt")) {
+    commands.push({
+      name: `${prefix}cmake build+ctest`,
+      marker: marker("CMakeLists.txt"),
+      dir,
+      steps: [
+        { command: winExe("cmake"), args: ["-S", ".", "-B", "build-jin-verify"] },
+        { command: winExe("cmake"), args: ["--build", "build-jin-verify"] },
+        {
+          command: winExe("ctest"),
+          args: ["--test-dir", "build-jin-verify", "--output-on-failure"],
+        },
+      ],
+    });
+  }
+  if (has("mix.exs")) {
+    commands.push({
+      name: `${prefix}mix test`,
+      marker: marker("mix.exs"),
+      dir,
+      steps: [{ command: winExe("mix"), args: ["test"] }],
+    });
+  }
+  try {
+    const entries = readdirSync(abs);
+    const dotnet = entries.find((name) => /\.(?:sln|csproj|fsproj)$/.test(name));
+    if (dotnet) {
+      commands.push({
+        name: `${prefix}dotnet test`,
+        marker: marker(dotnet),
+        dir,
+        steps: [{ command: winExe("dotnet"), args: ["test"] }],
+      });
+    }
+  } catch {
+    /* unreadable dir: no commands */
+  }
+  if (has("Makefile")) {
+    try {
+      if (/^test\s*:/m.test(readFileSync(join(abs, "Makefile"), "utf8"))) {
+        commands.push({
+          name: `${prefix}make test`,
+          marker: marker("Makefile"),
+          dir,
+          steps: [{ command: winExe("make"), args: ["test"] }],
+        });
+      }
+    } catch {
+      /* unreadable Makefile: not a check */
+    }
+  }
+  return commands;
+}
+
+/**
+ * Detect backend check commands at the root and in directories the
+ * changed files live under (polyglot monorepo: services/api/go.mod).
+ */
+export function detectBackendCheckCommands(
+  root: string,
+  changedFiles?: readonly string[],
+): BackendCheckCommand[] {
+  const dirs = new Set<string>([""]);
+  for (const raw of changedFiles ?? []) {
+    let dir = dirname(raw.replace(/\\/g, "/").replace(/^\.\//, ""));
+    while (dir && dir !== ".") {
+      dirs.add(dir);
+      const parent = dirname(dir);
+      dir = parent === "." ? "" : parent;
+    }
+  }
+  const seen = new Set<string>();
+  const commands: BackendCheckCommand[] = [];
+  for (const dir of [...dirs].sort()) {
+    for (const command of backendCommandsInDir(root, dir)) {
+      const key = `${command.dir}:${command.name}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      commands.push(command);
+    }
+  }
+  return commands;
+}
+
+function runBackendCommand(
+  root: string,
+  command: BackendCheckCommand,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  sandbox = false,
+): Promise<ImplementationCheck> {
+  const cwd = command.dir ? join(root, command.dir) : root;
+  const runStep = (step: { command: string; args: string[] }): Promise<string> =>
+    new Promise((resolveStep, rejectStep) => {
+      if (signal?.aborted) {
+        rejectStep(abortError());
+        return;
+      }
+      const wrapped = sandbox ? wrapSandboxedCommand(step.command, step.args, root) : null;
+      execFile(
+        wrapped?.executable ?? step.command,
+        wrapped?.args ?? step.args,
+        {
+          cwd,
+          timeout: timeoutMs,
+          maxBuffer: 2 * 1024 * 1024,
+          signal,
+          env: sandbox
+            ? buildSandboxEnv(root, process.env, { CI: "1", FORCE_COLOR: "0" })
+            : { ...process.env, CI: "1", FORCE_COLOR: "0" },
+        },
+        (error, stdout, stderr) => {
+          if (signal?.aborted) {
+            rejectStep(abortError());
+            return;
+          }
+          const output = `${stdout}\n${stderr}`.trim();
+          if (error) {
+            const missing = (error as NodeJS.ErrnoException).code === "ENOENT";
+            rejectStep(
+              new Error(
+                missing
+                  ? `${step.command} not found on PATH; ${command.marker} project cannot be verified without its toolchain`
+                  : `${step.command} ${step.args.join(" ")} failed: ${error.message}\n${output.slice(-2000)}`,
+              ),
+            );
+            return;
+          }
+          resolveStep(output);
+        },
+      );
+    });
+  return (async (): Promise<ImplementationCheck> => {
+    try {
+      const outputs: string[] = [];
+      for (const step of command.steps) outputs.push(await runStep(step));
+      return {
+        name: command.name,
+        status: "pass",
+        detail: `${command.marker}: ${outputs.join("\n").trim().slice(-2000) || "Passed"}`,
+      };
+    } catch (error) {
+      if (signal?.aborted) throw abortError();
+      return {
+        name: command.name,
+        status: "fail",
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
+  })();
+}
+
+/** Machine-readable prefix for the no-checks verdict. */
+export const NO_PROJECT_CHECKS_PREFIX = "NO_PROJECT_CHECKS:";
+
+/**
+ * The verdict the pipeline must use (H7): verified only when at least
+ * one check actually passed and none failed. All-skip is NOT verified.
+ */
+export function projectChecksVerdict(checks: readonly ImplementationCheck[]): {
+  verified: boolean;
+  reason: string;
+} {
+  const failed = checks.filter((check) => check.status === "fail");
+  if (failed.length > 0) {
+    return {
+      verified: false,
+      reason: `${failed.length} check(s) failed: ${failed.map((c) => c.name).join(", ")}`,
+    };
+  }
+  const passed = checks.filter((check) => check.status === "pass");
+  if (passed.length === 0) {
+    return {
+      verified: false,
+      reason: `${NO_PROJECT_CHECKS_PREFIX} no project check ran (all skipped or none configured); a model summary alone is not verification`,
+    };
+  }
+  return { verified: true, reason: `${passed.length} check(s) passed, none failed` };
+}
+
+function noChecksCheck(allowNoChecks: boolean | string | undefined): ImplementationCheck {
+  if (allowNoChecks) {
+    return {
+      name: "project checks",
+      status: "skip",
+      detail:
+        `${NO_PROJECT_CHECKS_PREFIX} no project check ran; explicitly waived by the caller` +
+        (typeof allowNoChecks === "string" ? ` (${allowNoChecks})` : "") +
+        ". This skip is not verification evidence.",
+    };
+  }
+  return {
+    name: "project checks",
+    status: "fail",
+    detail:
+      `${NO_PROJECT_CHECKS_PREFIX} no project check could run: no package.json scripts and no ` +
+      "recognized backend toolchain marker (Cargo.toml, go.mod, pyproject.toml/pytest.ini, " +
+      "pom.xml, build.gradle, CMakeLists.txt, mix.exs, *.sln/*.csproj, Makefile test target). " +
+      "The change is NOT verified; add a test/build command for this project or explicitly " +
+      "waive checks (empty/docs project) instead of letting all-skip read as verified.",
+  };
+}
+
 /**
  * Run the project's own typecheck/lint/test/build scripts; never invent
  * commands. The build gate is mandatory whenever a build variant exists
@@ -646,28 +972,81 @@ export async function runProjectChecks(
   root: string,
   signal?: AbortSignal,
   onProgress?: (current: number, total: number, script: string) => void,
-  options: { sandbox?: boolean; timeoutMs?: number; changedFiles?: readonly string[] } = {},
+  options: {
+    sandbox?: boolean;
+    timeoutMs?: number;
+    changedFiles?: readonly string[];
+    /**
+     * Scan manifest for test-impact selection (imports per file).
+     * Without it selection relies on naming convention alone and
+     * uncovered changed code forces the full suite.
+     */
+    scanManifest?: Readonly<Record<string, { imports: readonly string[] }>>;
+    /** All known project files (selection graph resolution). */
+    knownFiles?: readonly string[];
+    /**
+     * Explicit waiver for projects with nothing to run (empty/docs):
+     * true or a reason string turns the no-checks fail into a named
+     * skip. Default false: all-skip must never read as verified (H7).
+     * Session wiring: pass this only for established empty/docs
+     * projects, never as a blanket default.
+     */
+    allowNoChecks?: boolean | string;
+    /**
+     * Backend acceptance gates (contracts/migrations/perf/flaky) to run
+     * in addition to .jin/backend-acceptance.json; false disables the
+     * config-file gates too.
+     */
+    backendAcceptance?: BackendAcceptanceInput | false;
+  } = {},
 ): Promise<ImplementationCheck[]> {
+  const backendAcceptance = (): ImplementationCheck[] =>
+    options.backendAcceptance === false
+      ? []
+      : [
+          ...backendAcceptanceChecksForProject(root),
+          ...(options.backendAcceptance
+            ? runBackendAcceptanceChecks(options.backendAcceptance)
+            : []),
+        ];
+  const runBackendCommands = async (): Promise<ImplementationCheck[]> => {
+    const commands = detectBackendCheckCommands(root, options.changedFiles);
+    const results: ImplementationCheck[] = [];
+    for (const command of commands) {
+      if (signal?.aborted) throw abortError();
+      results.push(
+        await runBackendCommand(
+          root,
+          command,
+          options.timeoutMs ?? 300_000,
+          signal,
+          options.sandbox === true,
+        ),
+      );
+    }
+    return results;
+  };
+  const finalize = (checks: ImplementationCheck[]): ImplementationCheck[] => {
+    const verdict = projectChecksVerdict(checks);
+    if (!verdict.verified && !checks.some((check) => check.status === "fail")) {
+      checks.push(noChecksCheck(options.allowNoChecks));
+    }
+    return checks;
+  };
   const packages = affectedPackages(root, options.changedFiles);
   if (packages.length === 0) {
-    // Distinguish "no package.json anywhere relevant" (skip) from a root
-    // package.json that exists but does not parse (fail).
     if (existsSync(join(root, "package.json"))) {
-      return [
+      return finalize([
         {
           name: "project checks",
           status: "fail",
           detail: "package.json is not valid JSON.",
         },
-      ];
+        ...backendAcceptance(),
+      ]);
     }
-    return [
-      {
-        name: "project checks",
-        status: "skip",
-        detail: "No package.json found; no project typecheck/lint/test/build scripts to run.",
-      },
-    ];
+    // Non-JS project: run its own toolchain (cargo/pytest/go/…).
+    return finalize([...(await runBackendCommands()), ...backendAcceptance()]);
   }
   const manager = packageManager(root);
   const plan = packages.map((entry) => ({ entry, ...selectVerifyScripts(entry.pkg) }));
@@ -699,29 +1078,156 @@ export async function runProjectChecks(
       });
       continue;
     }
+    // Test-impact + coverage planning for this package's test script
+    // (batch B items 4/11). Shadow by default: full suite runs and the
+    // report states what selection would have run. "selected" is the
+    // explicit opt-in that actually shrinks the run; every doubt in
+    // planTestRun falls back to full with the reason in the report.
+    const verifyConfig = entry.pkg.jin?.verify ?? {};
+    const coverageConfig = normalizeCoverageConfig(verifyConfig.coverage);
+    const testScript = selected.find((name) => name === "test" || name.startsWith("test:"));
+    let testPlanReport: string | null = null;
+    let testExtraArgs: string[] = [];
+    let runScriptName: string | null = null;
+    if (testScript) {
+      const packageDir = entry.dir ? join(root, entry.dir) : root;
+      const changedInPackage = (options.changedFiles ?? [])
+        .map((file) => file.replace(/\\/g, "/").replace(/^\.\//, ""))
+        .filter((file) => !entry.dir || file.startsWith(`${entry.dir}/`))
+        .map((file) => (entry.dir ? file.slice(entry.dir.length + 1) : file));
+      const changedOutsidePackage =
+        entry.dir !== "" &&
+        (options.changedFiles ?? []).some(
+          (file) => !file.replace(/\\/g, "/").startsWith(`${entry.dir}/`),
+        );
+      const discovery = discoverTestFiles(packageDir);
+      const known = new Set<string>([
+        ...discovery.testFiles,
+        ...changedInPackage,
+        ...(options.knownFiles ?? [])
+          .map((file) => file.replace(/\\/g, "/"))
+          .filter((file) => !entry.dir || file.startsWith(`${entry.dir}/`))
+          .map((file) => (entry.dir ? file.slice(entry.dir.length + 1) : file)),
+      ]);
+      const manifestInPackage = options.scanManifest
+        ? Object.fromEntries(
+            Object.entries(options.scanManifest)
+              .filter(([file]) => !entry.dir || file.startsWith(`${entry.dir}/`))
+              .map(([file, value]) => [entry.dir ? file.slice(entry.dir.length + 1) : file, value]),
+          )
+        : undefined;
+      const plan = changedOutsidePackage
+        ? {
+            execution: "full" as const,
+            args: [] as string[],
+            selection: null,
+            report:
+              "Test impact: changes outside this package affect it through workspace " +
+              "dependencies; running its full suite.",
+          }
+        : planTestRun({
+            mode:
+              verifyConfig.testImpact === "selected" || verifyConfig.testImpact === "off"
+                ? verifyConfig.testImpact
+                : "shadow",
+            scriptBody: entry.pkg.scripts?.[testScript] ?? "",
+            changedFiles: options.changedFiles ? changedInPackage : undefined,
+            testFiles: discovery.testFiles,
+            imports: selectionImportGraph(manifestInPackage, known),
+            discoveryTruncated: discovery.truncated,
+          });
+      // Report only when there is something to report: a known changed
+      // scope (shadow/selected verdict) or coverage opt-in. A plain
+      // full run with unknown scope gains no extra check row.
+      testPlanReport = options.changedFiles?.length || coverageConfig.enabled ? plan.report : null;
+      testExtraArgs = [...plan.args];
+      runScriptName = testScript;
+      if (coverageConfig.enabled) {
+        if (coverageConfig.script && coverageConfig.script !== testScript) {
+          // A dedicated coverage script replaces the test run (it runs
+          // the tests too); impact file args are dropped because the
+          // script's argument shape is the project's own.
+          runScriptName = coverageConfig.script;
+          testExtraArgs = [];
+          testPlanReport =
+            (testPlanReport ?? plan.report) +
+            ` Coverage: running "${coverageConfig.script}" instead of "${testScript}" ` +
+            "to produce the coverage artifact (opt-in jin.verify.coverage).";
+        } else {
+          const coverage = coverageArgsFor(entry.pkg.scripts?.[testScript] ?? "");
+          if (coverage) {
+            testExtraArgs = [...testExtraArgs, ...coverage.args];
+            testPlanReport =
+              (testPlanReport ?? plan.report) +
+              ` Coverage: ${coverage.runner} coverage flags added so this run produces ` +
+              "coverage/lcov.info (opt-in jin.verify.coverage).";
+          } else {
+            testPlanReport =
+              (testPlanReport ?? plan.report) +
+              " Coverage: opt-in is on but this test runner cannot emit a parseable " +
+              "coverage artifact; set jin.verify.coverage.script to a coverage script.";
+          }
+        }
+      }
+    } else if (coverageConfig.enabled) {
+      checks.push({
+        name: `${prefix}changed-line coverage`,
+        status: coverageConfig.mode === "required" ? "fail" : "skip",
+        detail:
+          "jin.verify.coverage is enabled but this package has no test script to " +
+          "produce a coverage artifact.",
+      });
+    }
     for (const script of selected) {
       if (signal?.aborted) throw abortError();
       const label = `${prefix}${script}`;
       onProgress?.(done, total, label);
+      const isTest = script === testScript;
       checks.push(
         await runScript(
           root,
           manager,
-          script,
+          isTest && runScriptName ? runScriptName : script,
           options.timeoutMs ?? 180_000,
           signal,
           options.sandbox === true,
           {
             cwd: entry.dir ? join(root, entry.dir) : root,
             label,
+            ...(isTest && testExtraArgs.length ? { extraArgs: testExtraArgs } : {}),
           },
         ),
       );
+      if (isTest && testPlanReport) {
+        checks.push({
+          name: `${prefix}test impact`,
+          status: "skip",
+          detail: testPlanReport,
+        });
+      }
       done += 1;
       onProgress?.(done, total, label);
     }
   }
-  return checks;
+  // Polyglot / JS-with-no-scripts: backend toolchains still run when
+  // the change touches backend files, scope is unknown, or no JS check
+  // actually executed. A pure-JS change in a repo that also has a
+  // Cargo.toml does not pay for cargo test.
+  const jsRan = checks.some((check) => check.status === "pass" || check.status === "fail");
+  const backendTouched =
+    !options.changedFiles ||
+    options.changedFiles.some(
+      (file) =>
+        /\.(?:rs|go|py|java|kt|kts|c|cc|cpp|h|hpp|cs|fs|ex|exs)$/i.test(file) ||
+        /(?:^|\/)(?:Cargo\.toml|go\.mod|pyproject\.toml|pom\.xml|build\.gradle(?:\.kts)?|CMakeLists\.txt|mix\.exs|Makefile)$/.test(
+          file,
+        ),
+    );
+  if (!jsRan || backendTouched) {
+    checks.push(...(await runBackendCommands()));
+  }
+  checks.push(...backendAcceptance());
+  return finalize(checks);
 }
 
 export async function runScriptCheck(

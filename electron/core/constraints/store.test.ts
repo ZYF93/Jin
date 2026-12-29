@@ -107,3 +107,39 @@ describe("constraint store", () => {
     ).toContain("Absolute paths");
   });
 });
+
+describe("M13 constraints damage is never silent", () => {
+  it("wrong version / non-array rules are corrupt and refuse mutation", () => {
+    mkdirSync(join(root, ".jin"), { recursive: true });
+    writeFileSync(
+      constraintsPath(root),
+      JSON.stringify({ version: 2, rules: [rule], proposals: [] }),
+      "utf8",
+    );
+    let state = constraintState(root);
+    expect(state.rules).toEqual([]);
+    expect(state.error).toContain("unsupported version");
+    expect(() => mutateConstraints(root, () => undefined)).toThrow(/unsupported version/);
+
+    writeFileSync(
+      constraintsPath(root),
+      JSON.stringify({ version: 1, rules: { nope: true }, proposals: [] }),
+      "utf8",
+    );
+    state = constraintState(root);
+    expect(state.error).toContain("rules");
+    expect(() => mutateConstraints(root, () => undefined)).toThrow(/rules/);
+  });
+
+  it("dropping malformed entries backs up the original before rewriting", () => {
+    mkdirSync(join(root, ".jin"), { recursive: true });
+    const original = JSON.stringify({ version: 1, rules: [rule, { kind: "nope" }], proposals: [] });
+    writeFileSync(constraintsPath(root), original, "utf8");
+    const { state } = mutateConstraints(root, () => undefined);
+    expect(state.error).toContain("backed up");
+    const backupPath = state.error!.match(/backed up to (.+)\.$/)?.[1];
+    expect(backupPath).toBeTruthy();
+    expect(readFileSync(backupPath!, "utf8")).toBe(original);
+    expect(loadConstraints(root).file.rules).toEqual([rule]);
+  });
+});

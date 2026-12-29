@@ -25,7 +25,9 @@ function emptyUserRoot(): string {
 
 /** McpManager merges a user-level config; isolate tests from the host's real one. */
 function isolatedManager(root: string, userRoot = emptyUserRoot()): McpManager {
-  return new McpManager(root, userRoot);
+  const manager = new McpManager(root, userRoot);
+  for (const server of manager.configured()) manager.trustProjectServer(server.name);
+  return manager;
 }
 
 afterEach(async () => {

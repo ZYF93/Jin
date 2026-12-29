@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webUtils } from "electron";
 import {
   IPC_CHANNELS,
   type AppSettings,
@@ -9,6 +9,8 @@ import {
   type AppState,
   type ArchitectureNodeDetail,
   type ChatMode,
+  type DiagnosticsPreview,
+  type SandboxStatusInfo,
   type FileContent,
   type FileNode,
   type GitActionResult,
@@ -30,24 +32,43 @@ import {
   type ReuseCandidate,
   type RtkStatus,
   type SettingsPatch,
+  type DevServerStateInfo,
+  type SkillInstallResultInfo,
   type ToolsInfo,
   type UpdateState,
   type VersionReplay,
+  type ArchEditSet,
+  type ArchHealth,
+  type ArchHealthTrendPoint,
+  type CrossProjectHit,
+  type DocumentHealthReport,
+  type ImportConfirmDraft,
+  type ImportPreviewInfo,
+  type McpPromptInfo,
+  type McpResourceInfo,
+  type UserProfileInfo,
+  type WorktreeInfo,
 } from "../shared/ipc";
 
 const bridge: JinBridge = {
   getState: () => ipcRenderer.invoke(IPC_CHANNELS.getState) as Promise<AppState>,
   openProject: (path?: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.openProject, path) as Promise<AppState>,
+  getPathForFile: (file: File) => webUtils.getPathForFile(file),
   createProject: () => ipcRenderer.invoke(IPC_CHANNELS.createProject) as Promise<AppState>,
   closeProject: () => ipcRenderer.invoke(IPC_CHANNELS.closeProject) as Promise<AppState>,
   openNewWindow: () => ipcRenderer.invoke(IPC_CHANNELS.openNewWindow) as Promise<void>,
   exportDiagnostics: () =>
     ipcRenderer.invoke(IPC_CHANNELS.exportDiagnostics) as Promise<string | null>,
+  previewDiagnostics: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.previewDiagnostics) as Promise<DiagnosticsPreview>,
+  getSandboxStatus: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.getSandboxStatus) as Promise<SandboxStatusInfo>,
   chooseProjectDirectory: () =>
     ipcRenderer.invoke(IPC_CHANNELS.chooseProjectDirectory) as Promise<string | null>,
   refresh: () => ipcRenderer.invoke(IPC_CHANNELS.refresh) as Promise<AppState>,
-  scan: () => ipcRenderer.invoke(IPC_CHANNELS.scan) as Promise<AppState>,
+  scan: (options?: { incremental?: boolean }) =>
+    ipcRenderer.invoke(IPC_CHANNELS.scan, options) as Promise<AppState>,
   retrySemantic: () => ipcRenderer.invoke(IPC_CHANNELS.retrySemantic) as Promise<AppState>,
   acceptPartialScan: () => ipcRenderer.invoke(IPC_CHANNELS.acceptPartialScan) as Promise<AppState>,
   amendArchitecture: (versionId: string) =>
@@ -120,6 +141,14 @@ const bridge: JinBridge = {
     ipcRenderer.invoke(IPC_CHANNELS.saveGlobalAgentsMd, content) as Promise<{ path: string }>,
   getTools: () => ipcRenderer.invoke(IPC_CHANNELS.getTools) as Promise<ToolsInfo>,
   refreshTools: () => ipcRenderer.invoke(IPC_CHANNELS.refreshTools) as Promise<ToolsInfo>,
+  installSkill: (path?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.installSkill, path) as Promise<SkillInstallResultInfo | null>,
+  devServerState: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.devServerState) as Promise<DevServerStateInfo | null>,
+  devServerStart: (command?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.devServerStart, command) as Promise<DevServerStateInfo | null>,
+  devServerStop: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.devServerStop) as Promise<DevServerStateInfo | null>,
   rtkStatus: () => ipcRenderer.invoke(IPC_CHANNELS.rtkStatus) as Promise<RtkStatus>,
   installRtk: () => ipcRenderer.invoke(IPC_CHANNELS.installRtk) as Promise<RtkStatus>,
   searchExtensions: (query: string, limit?: number) =>
@@ -138,6 +167,63 @@ const bridge: JinBridge = {
     ipcRenderer.invoke(IPC_CHANNELS.listModels, request) as Promise<ProviderModelCatalog>,
   mcpCall: (server: string, tool: string, args?: Record<string, unknown>) =>
     ipcRenderer.invoke(IPC_CHANNELS.mcpCall, server, tool, args) as Promise<McpCallResult>,
+  importPreview: (ref: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.importPreview, ref) as Promise<ImportPreviewInfo>,
+  importConfirm: (previewId: string, draft: ImportConfirmDraft) =>
+    ipcRenderer.invoke(IPC_CHANNELS.importConfirm, previewId, draft) as Promise<AppState>,
+  githubTokenStatus: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.githubTokenStatus) as Promise<{ hasToken: boolean }>,
+  setGithubToken: (token: string | null) =>
+    ipcRenderer.invoke(IPC_CHANNELS.setGithubToken, token) as Promise<{ hasToken: boolean }>,
+  worktreeList: () => ipcRenderer.invoke(IPC_CHANNELS.worktreeList) as Promise<WorktreeInfo[]>,
+  worktreeCreateTask: (title: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.worktreeCreateTask, title) as Promise<WorktreeInfo>,
+  worktreeRemove: (path: string, force?: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.worktreeRemove, path, force) as Promise<WorktreeInfo[]>,
+  proposeArchitectureEdit: (edits: ArchEditSet) =>
+    ipcRenderer.invoke(IPC_CHANNELS.proposeArchitectureEdit, edits) as Promise<AppState>,
+  documentHealth: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.documentHealth) as Promise<DocumentHealthReport>,
+  archHealth: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.archHealth) as Promise<{
+      health: ArchHealth;
+      trend: ArchHealthTrendPoint[];
+      warning: string | null;
+    }>,
+  mcpResources: (server: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.mcpResources, server) as Promise<McpResourceInfo[]>,
+  mcpReadResource: (server: string, uri: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.mcpReadResource, server, uri) as Promise<unknown>,
+  mcpPrompts: (server: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.mcpPrompts, server) as Promise<McpPromptInfo[]>,
+  mcpGetPrompt: (server: string, name: string, args?: Record<string, string>) =>
+    ipcRenderer.invoke(IPC_CHANNELS.mcpGetPrompt, server, name, args) as Promise<unknown>,
+  mcpOauthStart: (server: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.mcpOauthStart, server) as Promise<{
+      authorizationUrl: string;
+      redirectUri: string;
+    }>,
+  mcpOauthComplete: (server: string, callbackUrl: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.mcpOauthComplete, server, callbackUrl) as Promise<ToolsInfo>,
+  userProfile: () => ipcRenderer.invoke(IPC_CHANNELS.userProfile) as Promise<UserProfileInfo>,
+  userConstraintAdd: (draft: ConstraintRuleDraft) =>
+    ipcRenderer.invoke(IPC_CHANNELS.userConstraintAdd, draft) as Promise<UserProfileInfo>,
+  userConstraintToggle: (id: string, enabled: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.userConstraintToggle, id, enabled) as Promise<UserProfileInfo>,
+  userConstraintDelete: (id: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.userConstraintDelete, id) as Promise<UserProfileInfo>,
+  preferenceConfirm: (id: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.preferenceConfirm, id) as Promise<UserProfileInfo>,
+  preferenceReject: (id: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.preferenceReject, id) as Promise<UserProfileInfo>,
+  crossProjectSearch: (query: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.crossProjectSearch, query) as Promise<CrossProjectHit[]>,
+  crossProjectShareCode: (root: string, shareCode: boolean) =>
+    ipcRenderer.invoke(
+      IPC_CHANNELS.crossProjectShareCode,
+      root,
+      shareCode,
+    ) as Promise<UserProfileInfo>,
   mcpImportSources: () =>
     ipcRenderer.invoke(IPC_CHANNELS.mcpImportSources) as Promise<McpImportSourceInfo[]>,
   mcpReadImport: (source: McpImportSourceInfo["id"]) =>

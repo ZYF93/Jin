@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -25,7 +26,7 @@ import {
   comparePixelBaseline,
   createElectronPngDecoder,
   DEFAULT_PIXEL_BASELINE_DIR,
-  updatePixelBaseline,
+  updatePixelBaselines,
   type PngDecoder,
 } from "./pixel-baseline";
 import { judgeScreenshot, type VisionJudge } from "./vision-judge";
@@ -124,6 +125,15 @@ export interface FrontendVerifyOptions {
    * stay evidence-only and the detail says no model judged them.
    */
   visionJudge?: VisionJudge;
+  /**
+   * Project checks already run by the pipeline (typecheck/test/build…)
+   * for this change. Pixel-baseline updates are blocked when any of
+   * them failed (audit H9): blessing screenshots into the real project
+   * while the same batch's tests are red records a baseline for code
+   * that never passed. Session wiring: pass the runProjectChecks
+   * result here; without it only this stage's own checks gate updates.
+   */
+  projectChecks?: readonly ImplementationCheck[];
   /** Extra acceptance criteria handed to the vision judge per screenshot. */
   visionCriteria?: readonly string[];
   /**
@@ -136,6 +146,13 @@ export interface FrontendVerifyOptions {
   pixelBaseline?: {
     /** Absolute baseline dir; default: config baselineDir under projectRoot. */
     dir?: string;
+    /**
+     * Mode from app settings. Project config pixelDiff.mode wins when
+     * present; without config this enables the layer (default "warn"
+     * when the object is passed without a mode).
+     */
+    mode?: "off" | "warn" | "hard";
+    threshold?: number;
     update?: boolean;
     /** PNG decoder; default Electron nativeImage (see pixel-baseline.ts). */
     decodePng?: PngDecoder;
@@ -1026,7 +1043,10 @@ export async function runFrontendVerify(
     // Visual layer per capture: vision judging (when a judge is wired)
     // and pixel-baseline compare/update (when configured). Sequential:
     // baseline manifest writes must not race each other.
-    const pixelMode = config?.pixelDiff?.mode ?? (options.pixelBaseline ? "warn" : undefined);
+    const pixelMode =
+      config?.pixelDiff?.mode ??
+      options.pixelBaseline?.mode ??
+      (options.pixelBaseline ? "warn" : undefined);
     const pixelUpdate =
       options.pixelBaseline?.update === true || envSource.JIN_UPDATE_PIXEL_BASELINES === "1";
     let pixelDir: string | null = null;
@@ -1070,6 +1090,18 @@ export async function runFrontendVerify(
       });
       const wantVision = options.visionJudge !== undefined;
       const wantPixel = pixelMode !== undefined && pixelMode !== "off" && pixelDir !== null;
+      if (!wantVision) {
+        // L4: no judge = an explicit visual skip in the count, not a
+        // silent absence indistinguishable from a judged pass.
+        checks.push({
+          name: `visual:${run.visionItem.id}`,
+          status: "skip",
+          detail:
+            `${run.visionItem.fileName}: screenshot NOT judged by a vision model ` +
+            "(vision off/auto without a vision-capable model, or no judge wired); " +
+            "this skip is evidence-only and does not count as a visual pass.",
+        });
+      }
       if (!wantVision && !wantPixel) continue;
       const screenshot = check.artifacts?.find((artifact) => artifact.kind === "screenshot");
       let png: Uint8Array | null = null;
@@ -1109,56 +1141,125 @@ export async function runFrontendVerify(
         } else if (pixelUpdate) {
           pendingPixelUpdates.push({ run, png });
         } else {
-          checks.push(
-            await comparePixelBaseline({
-              dir: pixelDir,
-              item: run.visionItem,
-              png,
-              mode: pixelMode,
-              threshold: config?.pixelDiff?.threshold,
-              decodePng: options.pixelBaseline?.decodePng ?? createElectronPngDecoder(),
-              environment: options.pixelBaseline?.environment,
-            }),
-          );
+          const compared = await comparePixelBaseline({
+            dir: pixelDir,
+            item: run.visionItem,
+            png,
+            mode: pixelMode,
+            threshold: config?.pixelDiff?.threshold ?? options.pixelBaseline?.threshold,
+            decodePng: options.pixelBaseline?.decodePng ?? createElectronPngDecoder(),
+            environment: options.pixelBaseline?.environment,
+          });
+          const { report, ...pixelCheck } = compared;
+          if (report) {
+            // Persist the diff report (ratio, region bbox/quadrants,
+            // heatmap, hashes) as evidence next to the screenshots.
+            try {
+              mkdirSync(artifactDir, { recursive: true });
+              const reportPath = join(
+                artifactDir,
+                `${run.visionItem.id.replace(/[^a-zA-Z0-9@._-]+/g, "-")}-pixel-diff.json`,
+              );
+              const text = `${JSON.stringify(report, null, 2)}\n`;
+              writeFileSync(reportPath, text, "utf8");
+              pixelCheck.artifacts = [
+                ...(pixelCheck.artifacts ?? []),
+                {
+                  kind: "other",
+                  path: reportPath,
+                  hash: createHash("sha256").update(text).digest("hex"),
+                  label: `pixel diff report ${run.visionItem.id}`,
+                },
+              ];
+              pixelCheck.detail += `; diff report: ${reportPath}`;
+            } catch (error) {
+              pixelCheck.detail += `; diff report write failed: ${error instanceof Error ? error.message : String(error)}`;
+            }
+          }
+          checks.push(pixelCheck);
         }
       }
     }
+    // Bundle budget is computed BEFORE any baseline write (H9): it is
+    // part of the same verification batch, so its failure must block
+    // blessing screenshots into the real project.
+    const bundle = bundleCheck();
     if (pendingPixelUpdates.length > 0 && pixelDir) {
+      const isVisualNotJudged = (check: ImplementationCheck): boolean =>
+        check.name.startsWith("visual:") && check.status === "skip";
       const blockers = [
-        ...browserChecks
-          .filter((check) => check.status !== "pass")
+        // Every check this stage produced that did not pass: route
+        // failures, missing-screenshot pixel skips, config/seed/start
+        // failures, warn-skips from truncated evidence. The visual
+        // not-judged skip is the one exception: no judge configured
+        // must not make baseline recording impossible.
+        ...checks
+          .filter((check) => check.status !== "pass" && !isVisualNotJudged(check))
           .map((check) => `${check.name} ${check.status}`),
         ...(visionFailed ? ["vision judge failed"] : []),
+        ...(bundle && bundle.status !== "pass" ? [`${bundle.name} ${bundle.status}`] : []),
+        // Same-batch project checks (typecheck/test/build) the session
+        // already ran: a failure there blocks blessing (H9).
+        ...(options.projectChecks ?? [])
+          .filter(
+            (check) =>
+              check.status === "fail" ||
+              (check.status === "skip" && check.detail.startsWith("WARN")),
+          )
+          .map((check) => `project check ${check.name} ${check.status}`),
+        // A planned route with no captured screenshot has no pending
+        // update; its pixel skip above already blocks, but name the
+        // shortfall explicitly when counts disagree.
+        ...(pendingPixelUpdates.length < runs.length
+          ? [`${runs.length - pendingPixelUpdates.length} planned route capture(s) missing`]
+          : []),
       ];
-      for (const pending of pendingPixelUpdates) {
-        if (blockers.length > 0) {
+      if (blockers.length > 0) {
+        for (const pending of pendingPixelUpdates) {
           checks.push({
             name: `pixel:${pending.run.visionItem.id}`,
             status: "fail",
             detail:
               `${pending.run.visionItem.id}: pixel baseline NOT updated — verification did not ` +
-              `pass (${blockers.join(", ")}); a failed run's screenshot must not be blessed ` +
+              `pass (${[...new Set(blockers)].join(", ")}); a failed run's screenshot must not be blessed ` +
               "as the baseline in the real project. Fix the failure and re-run the explicit update.",
           });
-          continue;
         }
-        const entry = await updatePixelBaseline({
-          dir: pixelDir,
-          item: pending.run.visionItem,
-          png: pending.png,
-          environment: options.pixelBaseline?.environment,
-        });
-        checks.push({
-          name: `pixel:${pending.run.visionItem.id}`,
-          status: "pass",
-          detail:
-            `${pending.run.visionItem.id}: pixel baseline updated at ${join(pixelDir, entry.file)} ` +
-            `(sha256 ${entry.sha256}, ${entry.environment}); commit the baseline dir — ` +
-            "this run recorded the baseline instead of comparing against it",
-        });
+      } else {
+        try {
+          const entries = await updatePixelBaselines({
+            dir: pixelDir,
+            updates: pendingPixelUpdates.map((pending) => ({
+              item: pending.run.visionItem,
+              png: pending.png,
+              environment: options.pixelBaseline?.environment,
+            })),
+          });
+          for (const [index, pending] of pendingPixelUpdates.entries()) {
+            const entry = entries[index]!;
+            checks.push({
+              name: `pixel:${pending.run.visionItem.id}`,
+              status: "pass",
+              detail:
+                `${pending.run.visionItem.id}: pixel baseline updated at ${join(pixelDir, entry.file)} ` +
+                `(sha256 ${entry.sha256}, ${entry.environment}); commit the baseline dir — ` +
+                "this run recorded the baseline instead of comparing against it",
+            });
+          }
+        } catch (error) {
+          // Atomic batch: nothing was blessed (M8 rollback); report fail.
+          for (const pending of pendingPixelUpdates) {
+            checks.push({
+              name: `pixel:${pending.run.visionItem.id}`,
+              status: "fail",
+              detail:
+                `${pending.run.visionItem.id}: pixel baseline update failed and was rolled back ` +
+                `(no baseline files changed): ${error instanceof Error ? error.message : String(error)}`,
+            });
+          }
+        }
       }
     }
-    const bundle = bundleCheck();
     if (bundle) checks.push(bundle);
     return finish(checks);
   } finally {

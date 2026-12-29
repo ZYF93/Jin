@@ -140,7 +140,7 @@ export const LANGUAGE_SERVERS: readonly LanguageServerSpec[] = [
   {
     id: "cpp",
     language: "C / C++",
-    extensions: [".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hxx"],
+    extensions: [".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hxx", ".hh"],
     commands: ["clangd"],
     installHint:
       "Install clangd from your compiler toolchain, or install C/C++ from the Marketplace",

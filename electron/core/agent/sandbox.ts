@@ -264,6 +264,15 @@ export interface NetworkProbeDeps {
   fileExists?: (path: string) => boolean;
   /** Environment for helper discovery (JIN_SANDBOX_HELPER). */
   env?: NodeJS.ProcessEnv;
+  /** Electron process.resourcesPath override (packaged helper location). */
+  resourcesPath?: string;
+  /**
+   * Fail closed: throw instead of returning a bare (unisolated) command
+   * when no mechanism achieves isolation on any axis. Callers that require
+   * isolation set this; the default keeps the documented degraded mode
+   * with `sandboxStatus().warning` as the explicit signal.
+   */
+  requireIsolation?: boolean;
   /**
    * Keep network access (a dev server the browser must reach on loopback)
    * while retaining filesystem write prevention + credential read masking.
@@ -529,7 +538,15 @@ export function windowsHelperCandidates(deps: NetworkProbeDeps = {}): string[] {
   const candidates: string[] = [];
   if (deps.helperPath) candidates.push(deps.helperPath);
   if (env.JIN_SANDBOX_HELPER) candidates.push(env.JIN_SANDBOX_HELPER);
+  // Packaged layout (electron-builder extraResources): the helper lands in
+  // resources/, i.e. process.resourcesPath — NOT next to Jin.exe. The old
+  // candidate list only checked the exe directory, so the packaged build
+  // could never find its helper (audit H6).
+  const resourcesPath =
+    deps.resourcesPath ?? (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  if (resourcesPath) candidates.push(join(resourcesPath, "jin-sandbox-helper.exe"));
   candidates.push(join(dirname(process.execPath), "jin-sandbox-helper.exe"));
+  candidates.push(join(dirname(process.execPath), "resources", "jin-sandbox-helper.exe"));
   return [...new Set(candidates)];
 }
 
@@ -954,7 +971,14 @@ export function wrapSandboxedCommand(
         readIsolation: "none",
       };
     }
-    default:
+    default: {
+      if (deps.requireIsolation) {
+        throw new Error(
+          "Sandbox isolation unavailable on this machine (no mechanism probed successfully; " +
+            "on Windows the native helper is missing or failed its self-test). " +
+            "Refusing to run unisolated (fail-closed).",
+        );
+      }
       return {
         executable,
         args: [...args],
@@ -962,6 +986,7 @@ export function wrapSandboxedCommand(
         filesystemIsolation: "none",
         readIsolation: "none",
       };
+    }
   }
 }
 
@@ -994,10 +1019,11 @@ export function sandboxStatus(root: string, deps: NetworkProbeDeps = {}): Sandbo
     readIsolation: wrapped.readIsolation,
     degraded,
     warning: degraded
-      ? `Sandbox is on but degraded on this machine (network=${wrapped.networkIsolation}, ` +
+      ? `Sandbox is on but DEGRADED on this machine (network=${wrapped.networkIsolation}, ` +
         `filesystem=${wrapped.filesystemIsolation}, reads=${wrapped.readIsolation}): ` +
         `commands still get the env whitelist, HOME/TMPDIR redirect and write ` +
-        `detection, but missing axes are not prevented.`
+        `detection, but missing axes are NOT prevented — this is not fail-closed ` +
+        `isolation. Continuing to run commands accepts this degraded mode.`
       : null,
   };
 }

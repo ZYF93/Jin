@@ -133,7 +133,7 @@ describe("UpdateService", () => {
 
     await service.initialize();
     expect(updater.autoDownload).toBe(false);
-    expect(updater.autoInstallOnAppQuit).toBe(true);
+    expect(updater.autoInstallOnAppQuit).toBe(false); // M22: no silent install-on-quit
     expect(updater.forceDevUpdateConfig).toBe(false);
     expect(updater.feed).toEqual({
       provider: "generic",
@@ -245,7 +245,7 @@ describe("UpdateService", () => {
     expect(state.status).toBe("available");
     expect(state.availableVersion).toBe("2.0.0");
     expect(state.manual).toBe(true);
-    expect(state.downloadUrl).toBe("Jin-2.0.0.AppImage");
+    expect(state.downloadUrl).toBe("https://updates.example.com/jin/Jin-2.0.0.AppImage"); // M22: resolved absolute
   });
 
   it("reports not-available from the feed when the version is not newer", async () => {
@@ -287,5 +287,27 @@ describe("feed helpers", () => {
     expect(isFeedVersionNewer("0.1.0", "0.1.0")).toBe(false);
     expect(isFeedVersionNewer("1.0.0", "0.9.9")).toBe(true);
     expect(isFeedVersionNewer("v2.0.0", "1.9.9")).toBe(true);
+  });
+});
+
+import { resolveFeedDownloadUrl } from "./update-service";
+
+describe("update feed policy (audit M22)", () => {
+  it("env/settings feed must be https or loopback, no credentials", () => {
+    expect(normalizeFeedUrl("http://attacker.example/feed")).toBeNull();
+    expect(normalizeFeedUrl("https://user:pass@example.com/feed")).toBeNull();
+    expect(normalizeFeedUrl("https://example.com/feed")).toBe("https://example.com/feed");
+    expect(normalizeFeedUrl("http://127.0.0.1:8080/feed")).toBe("http://127.0.0.1:8080/feed");
+  });
+
+  it("download entry resolves relative, refuses cross-origin and schemes", () => {
+    expect(resolveFeedDownloadUrl("https://example.com/feed", "Jin-Setup.exe")).toBe(
+      "https://example.com/feed/Jin-Setup.exe",
+    );
+    expect(
+      resolveFeedDownloadUrl("https://example.com/feed", "https://evil.example/x.exe"),
+    ).toBeNull();
+    expect(resolveFeedDownloadUrl("https://example.com/feed", "file:///etc/passwd")).toBeNull();
+    expect(resolveFeedDownloadUrl("https://example.com/feed", "ms-msdt:/id")).toBeNull();
   });
 });

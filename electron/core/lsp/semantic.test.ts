@@ -174,3 +174,51 @@ describe("rename WorkspaceEdit", () => {
     ]);
   });
 });
+
+describe("L10 rename validation", () => {
+  const root = "/repo";
+  const oneEdit = (newText: string) => [
+    { path: "src/a.ts", startLine: 1, startCharacter: 7, endLine: 1, endCharacter: 10, newText },
+  ];
+  it("refuses edits whose newText is not the requested name", () => {
+    expect(() =>
+      applyRenameEdits(oneEdit("evil(); //"), new Map([["src/a.ts", "const foo = 1;"]]), {
+        expectedOldText: "foo",
+        expectedNewText: "bar",
+      }),
+    ).toThrow(/not the requested/);
+    expect(() =>
+      applyRenameEdits(oneEdit("bar"), new Map([["src/a.ts", "const foo = 1;"]]), {
+        expectedOldText: "foo",
+        expectedNewText: "not a name!",
+      }),
+    ).toThrow(/Invalid symbol name/);
+  });
+
+  it("refuses oversized edits and malformed documentChanges", () => {
+    expect(() =>
+      parseWorkspaceEdit(
+        {
+          changes: {
+            "file:///repo/src/a.ts": [
+              {
+                range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } },
+                newText: "x".repeat(600),
+              },
+            ],
+          },
+        },
+        root,
+      ),
+    ).toThrow(/chars of newText/);
+    expect(() =>
+      parseWorkspaceEdit({ documentChanges: [{ edits: [{ range: {}, newText: "bar" }] }] }, root),
+    ).toThrow(/malformed documentChanges/);
+    expect(() =>
+      parseWorkspaceEdit(
+        { documentChanges: [{ textDocument: { uri: "file:///repo/src/a.ts" }, edits: "nope" }] },
+        root,
+      ),
+    ).toThrow(/not an array/);
+  });
+});

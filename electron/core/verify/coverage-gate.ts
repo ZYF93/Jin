@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { ImplementationCheck } from "../../../shared/arch/types";
+import { normalizeCoverageConfig, type CoverageVerifyConfig } from "./test-run-plan";
 
 /**
  * Changed-line coverage gate (item 11).
@@ -244,17 +245,16 @@ export function evaluateCoverageGate(input: {
       );
       if (suffixMatches.length === 1) fileCoverage = suffixMatches[0]![1];
     }
-    const maxTrackedLine = fileCoverage ? Math.max(0, ...fileCoverage.lines.keys()) : 0;
     const uncoveredLines: number[] = [];
     let covered = 0;
     let total = 0;
     for (const line of new Set(lines)) {
-      // Lines the artifact does not track (blank, comment, type-only) are
-      // not executable; only count lines it knows — unless the whole file
-      // is missing from the artifact (untested new code), or the line is
-      // past everything the artifact tracked: appended code a stale
-      // artifact never saw must count as uncovered, not vanish.
-      if (fileCoverage && !fileCoverage.lines.has(line) && line <= maxTrackedLine) continue;
+      // Untracked changed lines count as uncovered (audit L5): the old
+      // rule dropped lines inside the tracked range that the artifact
+      // did not mention, so a change could vanish from the denominator
+      // entirely. Callers filter blank/comment lines via
+      // changedLineNumbers; anything left that coverage cannot account
+      // for is unproven, not free.
       total += 1;
       if ((fileCoverage?.lines.get(line) ?? 0) > 0) covered += 1;
       else uncoveredLines.push(line);
@@ -271,7 +271,9 @@ export function evaluateCoverageGate(input: {
       coveredLines: 0,
       totalLines: 0,
       perFile,
-      detail: "No executable changed lines to measure coverage against.",
+      detail:
+        "No executable changed lines to measure coverage against " +
+        "(docs/config/test files only); coverage not evaluated, not passed.",
     };
   }
   const ratio = coveredLines / totalLines;
@@ -306,4 +308,130 @@ export function evaluateCoverageGate(input: {
 /** Shape the gate result as a project check for the verification pipeline. */
 export function coverageGateCheck(result: CoverageGateResult): ImplementationCheck {
   return { name: "changed-line coverage", status: result.status, detail: result.detail };
+}
+
+/* ------------------------------------------------------------------ */
+/* Monorepo alignment (audit M5). Production of the artifact is        */
+/* per-package (runProjectChecks reads each package's jin.verify), so  */
+/* judging must be per-package too: config is resolved across root +   */
+/* affected packages (strictest wins) and artifacts are loaded from    */
+/* every package dir, with paths prefixed back to project-relative.    */
+/* Session wiring: replace loadJinVerifyConfig(root).coverage +        */
+/* loadCoverageArtifact(workspace) with evaluateCoverageForProject({   */
+/* root: workspace, packageDirs: affectedPackages(...).map(p=>p.dir),  */
+/* changedLines, notBeforeMs }) and push the returned check if non-    */
+/* null.                                                               */
+/* ------------------------------------------------------------------ */
+
+/** Merge coverage artifacts from root + package dirs (newest per file wins). */
+export function loadCoverageArtifacts(
+  root: string,
+  packageDirs: readonly string[] = [],
+  options: { notBeforeMs?: number } = {},
+): { coverage: CoverageMap; artifactPaths: string[] } | null {
+  const merged: CoverageMap = new Map();
+  const artifactPaths: string[] = [];
+  for (const dir of ["", ...packageDirs.filter(Boolean)]) {
+    const artifact = loadCoverageArtifact(dir ? join(root, dir) : root, options);
+    if (!artifact) continue;
+    artifactPaths.push(dir ? `${dir}/${artifact.path}` : artifact.path);
+    for (const [path, fileCoverage] of artifact.coverage) {
+      // Artifact paths are package-relative; prefix them so they match
+      // project-relative changed lines. Already-prefixed paths (root
+      // artifact covering the monorepo) are left alone.
+      const key = dir && !path.startsWith(`${dir}/`) ? `${dir}/${path}` : path;
+      const existing = merged.get(key);
+      if (!existing) {
+        merged.set(key, { lines: new Map(fileCoverage.lines) });
+      } else {
+        for (const [line, hits] of fileCoverage.lines) {
+          existing.lines.set(line, Math.max(existing.lines.get(line) ?? 0, hits));
+        }
+      }
+    }
+  }
+  return merged.size > 0 ? { coverage: merged, artifactPaths } : null;
+}
+
+/**
+ * Effective coverage config across root + packages: enabled if any
+ * package enables it, required if any requires it, threshold is the
+ * strictest (highest) declared. A sub-package's required config can
+ * no longer be invisible to a root-only read (M5).
+ */
+export function resolveCoverageConfigForPackages(
+  root: string,
+  packageDirs: readonly string[] = [],
+): CoverageVerifyConfig & { configuredIn: string[] } {
+  const configuredIn: string[] = [];
+  let enabled = false;
+  let required = false;
+  let threshold: number | undefined;
+  for (const dir of ["", ...packageDirs.filter(Boolean)]) {
+    let raw: unknown;
+    try {
+      const pkg = JSON.parse(readFileSync(join(root, dir, "package.json"), "utf8")) as {
+        jin?: { verify?: { coverage?: unknown } };
+      };
+      raw = pkg.jin?.verify?.coverage;
+    } catch {
+      continue;
+    }
+    if (raw === undefined) continue;
+    const config = normalizeCoverageConfig(raw as Parameters<typeof normalizeCoverageConfig>[0]);
+    if (!config.enabled) continue;
+    enabled = true;
+    configuredIn.push(dir || "(root)");
+    if (config.mode === "required") required = true;
+    if (config.threshold !== undefined) {
+      threshold =
+        threshold === undefined ? config.threshold : Math.max(threshold, config.threshold);
+    }
+  }
+  return {
+    enabled,
+    mode: required ? "required" : "auto",
+    ...(threshold !== undefined ? { threshold } : {}),
+    configuredIn,
+  };
+}
+
+/**
+ * One-call monorepo coverage gate for the pipeline. Returns null when
+ * coverage is not configured anywhere and no artifact exists (no check
+ * row, matching prior behavior); otherwise a pass/fail/skip check
+ * whose detail names where config and artifacts came from.
+ */
+export function evaluateCoverageForProject(input: {
+  root: string;
+  packageDirs?: readonly string[];
+  changedLines: Readonly<Record<string, readonly number[]>>;
+  notBeforeMs?: number;
+}): ImplementationCheck | null {
+  const packageDirs = input.packageDirs ?? [];
+  const config = resolveCoverageConfigForPackages(input.root, packageDirs);
+  const artifacts = loadCoverageArtifacts(input.root, packageDirs, {
+    notBeforeMs: input.notBeforeMs,
+  });
+  if (!artifacts) {
+    if (!config.enabled) return null;
+    return {
+      name: "changed-line coverage",
+      status: config.mode === "required" ? "fail" : "skip",
+      detail:
+        `jin.verify.coverage is enabled in ${config.configuredIn.join(", ")} but no coverage ` +
+        "artifact appeared in the root or affected package directories " +
+        "(coverage/lcov.info or coverage-final.json). " +
+        (config.mode === "required"
+          ? "Required mode: this fails the gate instead of passing silently."
+          : "Auto mode: gate skipped explicitly, not passed."),
+    };
+  }
+  const result = evaluateCoverageGate({
+    coverage: artifacts.coverage,
+    changedLines: input.changedLines,
+    artifactPath: artifacts.artifactPaths.join(", "),
+    ...(config.threshold !== undefined ? { threshold: config.threshold } : {}),
+  });
+  return coverageGateCheck(result);
 }

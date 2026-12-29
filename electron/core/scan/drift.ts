@@ -393,3 +393,35 @@ export function assessArchitectureStaleness(input: {
   }
   return { stale: false, ageMs, reason: "fresh", warning: null };
 }
+
+/**
+ * Staleness presentation entry (audit L1: assessArchitectureStaleness
+ * had zero production callers, so a 7-day-old graph never warned).
+ * Session wiring: call with the snapshot's last-scan timestamp (and
+ * the drift verdict when computed) when a project opens / before
+ * planning, and surface `warning` in the same banner as drift; the
+ * check shape lets it join a check list without inventing a status.
+ * Stale is a skip+warning, never a pass and never a hard block.
+ */
+export function architectureStalenessCheck(input: {
+  lastScanAt: string | null | undefined;
+  now?: number;
+  maxAgeMs?: number;
+  drift?: ArchitectureDrift | null;
+}): { name: string; status: "pass" | "skip"; detail: string; verdict: StalenessVerdict } {
+  const verdict = assessArchitectureStaleness(input);
+  if (!verdict.stale) {
+    return {
+      name: "architecture staleness",
+      status: "pass",
+      detail: `Architecture graph is fresh (last scan ${input.lastScanAt ?? "unknown"}).`,
+      verdict,
+    };
+  }
+  return {
+    name: "architecture staleness",
+    status: "skip",
+    detail: `WARN (not a pass): ${verdict.warning ?? "architecture may be stale"}`,
+    verdict,
+  };
+}

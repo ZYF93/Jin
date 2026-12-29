@@ -35,25 +35,15 @@
   密钥——WAL 无法擦除而不破所有 hash 与克隆。彻底清除是仓库级历史改写
   （filter-repo + 强推 + 所有克隆重克隆），是应用外的人工决策，永不是应用功能。
 
-## 退役面板 stub：本地删除说明
+## 退役面板 stub：已删除
 
-`src/components/SettingsDialog.tsx`、`src/components/GitPanel.tsx`、
-`src/components/ConstraintPanel.tsx` 是空 stub（`export {}`）。面板已退役
-（设置迁到 `SettingsPage`/`SettingsSections`，git 迁到 `GitPage`），无人 import
-它们。它们还在，是因为发布本仓库的快照推送通道删不了远端文件，覆盖成 stub 是它
-能表达的最强删除。
+退役面板（`SettingsDialog`、`GitPanel`、`ConstraintPanel`）曾以空 stub
+（`export {}`）存活，因为发布本仓库的快照推送通道删不了远端文件。现在
+树里的状态已不是那样：`SettingsDialog.tsx` 与 `GitPanel.tsx` 已在本地
+删除，`ConstraintPanel.tsx` 在本树里从不存在，且无人 import 这三个名字
+（`builder-config.test.ts` 守卫这两点）。设置在
+`SettingsPage`/`SettingsSections`，git 在 `GitPage`。
 
-在普通本地克隆里真正删掉：
-
-```sh
-git rm src/components/SettingsDialog.tsx \
-       src/components/GitPanel.tsx \
-       src/components/ConstraintPanel.tsx
-# 确认无人引用（只应剩一处历史注释）
-grep -rn "SettingsDialog\|GitPanel\|ConstraintPanel" src electron shared
-git commit -m "chore: remove retired panel stubs"
-git push
-```
-
-不要在将经快照通道发布的树里删：删除到不了远端，下一次快照还会把 stub 静默
-复活。本地 `git rm` 落到远端后 stub 对所有人消失，本节可随之删除。
+发布删除时仍有一条注意：删除必须经能真正删文件的通道到达远端（普通的
+`git push` 删除）。只经快照通道发布，远端 stub 还在，日后从远端取的
+快照可能把它们在本地复活。删除落到远端后，本节就纯属历史，可随之删去。

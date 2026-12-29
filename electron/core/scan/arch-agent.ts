@@ -148,6 +148,30 @@ const ROUND_ATTEMPTS = 3;
 export interface ArchitectureDesignInput {
   root: string;
   provider: ProviderConfig;
+  /**
+   * Per-phase routed providers (batch B item 3): L0 strong, L1
+   * standard, facets cheap. Absent phase = `provider`. Same endpoint,
+   * only the model name differs.
+   */
+  providers?: {
+    l0?: ProviderConfig;
+    l1?: ProviderConfig;
+    facet?: ProviderConfig;
+  };
+  /** Escalating fallback models per phase (M17), consumed by provider. */
+  fallbackModels?: {
+    l0?: readonly string[];
+    l1?: readonly string[];
+    facet?: readonly string[];
+  };
+  /**
+   * Incremental rescan scope (batch B item 5): drift scope files.
+   * L1/facet rounds only revisit units touching these files; pending
+   * work outside the scope stays pending (never silently complete).
+   * The L0 hard gate is NOT narrowed: with no usable existing L0 the
+   * full L0 round still runs and blocks downstream on failure.
+   */
+  incrementalScopeFiles?: readonly string[];
   scan: ScanResult;
   lspFacts?: LspFacts;
   /** AGENTS.md rules (project + global) the design must respect. */
@@ -184,7 +208,8 @@ export interface ArchitectureDesignInput {
    * bounded fs read. Scan/design stages never get write or CLI tools.
    */
   readSnippet?: (relativePath: string) => string | null;
-  onUsage?: (usage: ProviderTokenUsage) => void;
+  /** Usage per call; `model` is the routed model that actually ran. */
+  onUsage?: (usage: ProviderTokenUsage, model?: string) => void;
   onProgress?: (progress: ArchDesignProgress) => void;
   /** Provider Retry-After wait (capped) so the UI can announce it. */
   onRetryWait?: CompletionOptions["onRetryWait"];
@@ -428,12 +453,37 @@ export async function runArchitectureDesignAgent(
   const l0MaxAttempts = Math.max(1, Math.round(input.l0MaxAttempts ?? 3));
   const l0MinLevel = l0StrategyMinLevel(input.l0InputStrategy);
   let tokensUsed = 0;
+  let reservedScanTokens = 0;
   let modelCalls = 0;
   let budgetExhausted = false;
-  const trackUsage = (usage: ProviderTokenUsage): void => {
+  const trackUsage = (usage: ProviderTokenUsage, model?: string): void => {
     tokensUsed += usage.promptTokens + usage.completionTokens;
-    input.onUsage?.(usage);
+    input.onUsage?.(usage, model);
   };
+  const providerFor = (phase: "l0" | "l1" | "facet"): ProviderConfig =>
+    input.providers?.[phase] ?? input.provider;
+  const scopeFiles =
+    input.incrementalScopeFiles && input.incrementalScopeFiles.length > 0
+      ? new Set(input.incrementalScopeFiles)
+      : null;
+  if (scopeFiles) {
+    // H13: scope files are drifted BY DEFINITION (changed/orphaned/
+    // missing/uncovered). Their attempted records must not suppress
+    // re-authoring — that made incremental rescan a no-op reporting
+    // complete for the most common drift (a covered file changed).
+    for (const file of scopeFiles) delete attempted.l1Files[file];
+    for (const [entity, signature] of Object.entries(attempted.facetEntities)) {
+      if ([...scopeFiles].some((file) => signature.includes(`${file}@`))) {
+        delete attempted.facetEntities[entity];
+      }
+    }
+    warnings.push(
+      `Incremental rescan: L1/facet rounds limited to the drift scope ` +
+        `(${scopeFiles.size} file(s)); scope files are re-authored even when ` +
+        "already covered, orphaned nodes are pruned, and out-of-scope " +
+        "pending work stays pending. The L0 hard gate is unchanged.",
+    );
+  }
   const emitProgress = (progress: ArchDesignProgress): void =>
     input.onProgress?.({ ...progress, tokensUsed, tokenBudget });
   // Read-only snippet supplementation (scan/design never writes or execs):
@@ -465,19 +515,34 @@ export async function runArchitectureDesignAgent(
   const structuralByPath = new Map(
     input.scan.files.map((file) => [file.path, { kind: file.kind }]),
   );
-  const complete =
-    input.complete ??
-    ((system, user, options) =>
-      completeJson(input.provider, system, user, {
-        temperature: options?.temperature ?? input.temperature ?? 0.2,
-        maxTokens: options?.maxTokens ?? input.maxTokens ?? 4000,
-        signal: options?.signal ?? input.signal,
-        json: true,
-        phase: "scan",
-        onUsage: options?.onUsage ?? trackUsage,
-        onJsonRepair: options?.onJsonRepair,
-        onRetryWait: input.onRetryWait,
-      }));
+  const completeWith =
+    (provider: ProviderConfig, phase?: "l0" | "l1" | "facet") =>
+    (
+      system: string,
+      user: string,
+      options?: {
+        temperature?: number;
+        maxTokens?: number;
+        signal?: AbortSignal;
+        onUsage?: (u: ProviderTokenUsage, model?: string) => void;
+        onJsonRepair?: () => void;
+      },
+    ) =>
+      input.complete
+        ? input.complete(system, user, options)
+        : completeJson(provider, system, user, {
+            temperature: options?.temperature ?? input.temperature ?? 0.2,
+            maxTokens: options?.maxTokens ?? input.maxTokens ?? 4000,
+            signal: options?.signal ?? input.signal,
+            json: true,
+            phase: "scan",
+            // Usage carries the model that actually served (fallback-aware).
+            onUsage:
+              options?.onUsage ?? ((usage, model) => trackUsage(usage, model ?? provider.model)),
+            onJsonRepair: options?.onJsonRepair,
+            onRetryWait: input.onRetryWait,
+            fallbackModels: phase ? input.fallbackModels?.[phase] : undefined,
+          });
 
   const systemBase = input.rules?.trim() ? `${input.rules.trim()}\n\n` : "";
   // If the user's AGENTS.md rules fix an answer language, responsibilities in
@@ -508,6 +573,9 @@ export async function runArchitectureDesignAgent(
        * the caller splits the batch and continues, or records the leaf.
        */
       onTruncated?: (message: string) => void;
+      /** Routed provider for this round (phase tier). */
+      provider?: ProviderConfig;
+      phase?: "l0" | "l1" | "facet";
     } = {},
   ): Promise<Record<string, unknown> | null> => {
     let lastError = "";
@@ -521,6 +589,32 @@ export async function runArchitectureDesignAgent(
         budgetExhausted = true;
         return null;
       }
+      // In-flight reservation (H14): parallel facet rounds each checked
+      // only settled usage, so 3 calls could overshoot together.
+      // Reserve a prompt-size estimate + modest completion allowance;
+      // a lone call may still proceed past the estimate (progress
+      // guarantee), but concurrent calls queue behind the budget.
+      const estimate = Math.ceil((system.length + user.length) / 4) + 1_000;
+      if (reservedScanTokens > 0 && tokensUsed + reservedScanTokens + estimate > tokenBudget) {
+        budgetExhausted = true;
+        return null;
+      }
+      reservedScanTokens += estimate;
+      try {
+        return await attemptRound();
+      } finally {
+        reservedScanTokens = Math.max(0, reservedScanTokens - estimate);
+      }
+    }
+    return null;
+
+    async function attemptRound(): Promise<Record<string, unknown> | null> {
+      // Retries re-check the budget: usage from the failed attempt may
+      // already have crossed it (H14).
+      if (callsUsed > 0 && tokensUsed >= tokenBudget) {
+        budgetExhausted = true;
+        return null;
+      }
       callsUsed += 1;
       modelCalls += 1;
       options.onCall?.();
@@ -529,10 +623,11 @@ export async function runArchitectureDesignAgent(
           ? `${user}\n\nPrevious attempt failed: ${lastError.slice(0, 500)}\nDo not repeat that failure. Return exactly one strict JSON object matching the schema, using only paths/names present in the input.`
           : user;
       try {
-        return await complete(system, attemptUser, {
+        const roundProvider = options.provider ?? input.provider;
+        return await completeWith(roundProvider, options.phase)(system, attemptUser, {
           maxTokens: options.maxTokens,
           signal: input.signal,
-          onUsage: trackUsage,
+          onUsage: (usage, model) => trackUsage(usage, model ?? roundProvider.model),
           onJsonRepair: () => {
             callsUsed += 1;
             modelCalls += 1;
@@ -572,9 +667,10 @@ export async function runArchitectureDesignAgent(
         } catch {
           return null;
         }
+        // Retry within the same reservation (attempts are sequential).
+        return attemptRound();
       }
     }
-    return null;
   };
 
   /**
@@ -685,6 +781,7 @@ export async function runArchitectureDesignAgent(
       const attemptNo = l0Attempts;
       const callsBefore = l0ModelCalls;
       const raw = await runRound("L0", l0System(extra), JSON.stringify({ layout }, null, 2), {
+        provider: providerFor("l0"),
         recordFailure: false,
         maxAttempts,
         maxTokens: l0MaxTokens,
@@ -746,8 +843,8 @@ export async function runArchitectureDesignAgent(
       // past 60% of the context window, slice only past the coarsest level.
       const plan = planL0Input(input.scan, input.lspFacts, {
         onlyPaths,
-        contextWindow: input.provider.contextWindow,
-        model: input.provider.model,
+        contextWindow: providerFor("l0").contextWindow,
+        model: providerFor("l0").model,
         intent: readProjectIntent(input.root),
         systemChars: 2_000,
         minLevel,
@@ -789,7 +886,7 @@ export async function runArchitectureDesignAgent(
           temperature: input.temperature ?? 0.2,
           maxTokens: isFinal ? l0MaxTokens : 200,
           signal: input.signal,
-          onUsage: trackUsage,
+          onUsage: (usage: ProviderTokenUsage) => trackUsage(usage, providerFor("l0").model),
           onJsonRepair: () => {
             modelCalls += 1;
             l0ModelCalls += 1;
@@ -805,13 +902,13 @@ export async function runArchitectureDesignAgent(
           return isFinal ? record : JSON.stringify(record);
         }
         if (isFinal) {
-          return completeChatJson(input.provider, messages, {
+          return completeChatJson(providerFor("l0"), messages, {
             ...options,
             phase: "scan",
             onRetryWait: input.onRetryWait,
           });
         }
-        return completeChat(input.provider, messages, {
+        return completeChat(providerFor("l0"), messages, {
           ...options,
           phase: "scan",
           onRetryWait: input.onRetryWait,
@@ -943,9 +1040,51 @@ export async function runArchitectureDesignAgent(
       !modulePaths(node).some((p) => committedL0Paths.has(p)),
   );
   l0Nodes = [...existingL0, ...l0Nodes];
-  l1Nodes = [...existingL1];
-  const facetNodes: ArchNodeDraft[] = [...existingFacet];
-  for (const node of existingL1) l1Names.add(node.name);
+  // H13 incremental semantics: existing L1 touching scope files is
+  // STALE (re-authored below, replaced on success, kept on failure so
+  // a failed batch never deletes the graph). L1 whose files are ALL
+  // gone and in scope is ORPHANED: pruned deterministically, no model
+  // call can describe a deleted file. Partially-missing entities lose
+  // only the missing files.
+  const staleL1Names = new Set<string>();
+  const orphanedL1Names = new Set<string>();
+  l1Nodes = existingL1.filter((node) => {
+    if (!scopeFiles) return true;
+    const files = entityFiles(node);
+    const inScopeFiles = files.filter((file) => scopeFiles.has(file));
+    if (inScopeFiles.length === 0) return true;
+    const present = files.filter((file) => fileSet.has(file));
+    if (present.length === 0) {
+      orphanedL1Names.add(node.name);
+      return false;
+    }
+    if (present.length < files.length) {
+      node.metadata = { ...node.metadata, files: present };
+      if (node.file && !fileSet.has(node.file)) {
+        node.file = present[0];
+        node.path = present[0];
+      }
+    }
+    staleL1Names.add(node.name);
+    return true;
+  });
+  if (orphanedL1Names.size > 0) {
+    warnings.push(
+      `Incremental rescan pruned ${orphanedL1Names.size} orphaned entit(ies) whose files are gone: ` +
+        `${[...orphanedL1Names].slice(0, 10).join(", ")}.`,
+    );
+    for (const name of orphanedL1Names) delete attempted.facetEntities[name];
+  }
+  let facetNodes: ArchNodeDraft[] = existingFacet.filter((node) => {
+    if (!scopeFiles) return true;
+    const parent = typeof node.metadata?.parent === "string" ? node.metadata.parent : "";
+    if (orphanedL1Names.has(parent)) return false;
+    // Facet on a deleted scope file: prune; facet of a stale entity is
+    // kept until its re-author batch succeeds (then replaced whole).
+    if (node.file && scopeFiles.has(node.file) && !fileSet.has(node.file)) return false;
+    return true;
+  });
+  for (const node of l1Nodes) l1Names.add(node.name);
   // Files already covered by a committed L1 entity. A module with some
   // committed L1 but uncovered files is half-finished: it stays pending for
   // just the uncovered files instead of being skipped forever.
@@ -1007,9 +1146,37 @@ export async function runArchitectureDesignAgent(
   const seenL1FileSets = new Set<string>();
   for (const node of l1Nodes) {
     const files = entityFiles(node);
-    for (const file of files) claimedL1Files.add(file);
-    if (files.length > 0) seenL1FileSets.add(fileSetKey(files));
+    // Stale entities do not claim their scope files: the re-authored
+    // entity must be able to claim them (H13). Non-scope files stay
+    // claimed so a batch cannot steal another entity's files.
+    const claimed = staleL1Names.has(node.name)
+      ? files.filter((file) => !scopeFiles?.has(file))
+      : files;
+    for (const file of claimed) claimedL1Files.add(file);
+    if (!staleL1Names.has(node.name) && files.length > 0) seenL1FileSets.add(fileSetKey(files));
   }
+  /** Retire stale entities whose scope files a fresh entity claimed. */
+  const retireStaleClaimedBy = (claimedFiles: readonly string[]): void => {
+    if (staleL1Names.size === 0) return;
+    const claimedSet = new Set(claimedFiles);
+    l1Nodes = l1Nodes.filter((node) => {
+      if (!staleL1Names.has(node.name)) return true;
+      const files = entityFiles(node);
+      const remaining = files.filter((file) => !claimedSet.has(file));
+      if (remaining.length === files.length) return true;
+      if (remaining.length === 0) {
+        staleL1Names.delete(node.name);
+        l1Names.delete(node.name);
+        return false;
+      }
+      node.metadata = { ...node.metadata, files: remaining };
+      if (node.file && claimedSet.has(node.file)) {
+        node.file = remaining[0];
+        node.path = remaining[0];
+      }
+      return true;
+    });
+  };
   const ingestL1 = (
     raw: Record<string, unknown> | null,
     fallbackModule: ArchNodeDraft | null,
@@ -1023,23 +1190,47 @@ export async function runArchitectureDesignAgent(
     );
     let added = 0;
     for (const node of parsed) {
-      if (l1Names.has(node.name)) continue;
-      const unclaimed = entityFiles(node).filter((file) => !claimedL1Files.has(file));
-      if (unclaimed.length === 0 || seenL1FileSets.has(fileSetKey(unclaimed))) continue;
+      const staleSameName = staleL1Names.has(node.name)
+        ? l1Nodes.find((entry) => entry.name === node.name)
+        : undefined;
+      if (l1Names.has(node.name) && !staleSameName) continue;
+      const ownFiles = staleSameName ? new Set(entityFiles(staleSameName)) : new Set<string>();
+      const unclaimed = entityFiles(node).filter(
+        (file) => !claimedL1Files.has(file) || ownFiles.has(file),
+      );
+      if (unclaimed.length === 0) continue;
+      if (!staleSameName && seenL1FileSets.has(fileSetKey(unclaimed))) continue;
       seenL1FileSets.add(fileSetKey(unclaimed));
       for (const file of unclaimed) claimedL1Files.add(file);
       node.metadata.files = unclaimed;
       node.path = unclaimed[0];
       node.file = unclaimed[0];
       if (!node.metadata.module && fallbackModule) node.metadata.module = fallbackModule.name;
-      l1Nodes.push(node);
-      l1Names.add(node.name);
+      if (staleSameName) {
+        // Replace the stale entity in place (keep its id so WAL diffs
+        // read as an update, not remove+add).
+        const index = l1Nodes.indexOf(staleSameName);
+        l1Nodes[index] = { ...node, id: staleSameName.id, parentId: staleSameName.parentId };
+        staleL1Names.delete(node.name);
+      } else {
+        l1Nodes.push(node);
+        l1Names.add(node.name);
+        retireStaleClaimedBy(unclaimed);
+      }
       added += 1;
     }
     return added;
   };
   const uncoveredFilesForModule = (module: ArchNodeDraft): string[] =>
-    filesForModule(module).filter((path) => !committedL1Files.has(path) && !l1Attempted(path));
+    filesForModule(module).filter(
+      (path) =>
+        // Scope files re-author even when covered/attempted (H13).
+        scopeFiles?.has(path) || (!committedL1Files.has(path) && !l1Attempted(path)),
+    );
+  // Incremental scope: batches only cover scope files; uncovered work
+  // outside the scope is queued pending so the pass never claims
+  // completeness it did not earn.
+  const inScope = (path: string): boolean => !scopeFiles || scopeFiles.has(path);
 
   interface L1Batch {
     modules: ArchNodeDraft[];
@@ -1050,7 +1241,10 @@ export async function runArchitectureDesignAgent(
   if (l0GateBlocked) {
     // Hard gate: zero downstream model calls without a usable model L0.
     for (const file of input.scan.files) {
-      if (!committedL1Files.has(file.path) && !l1Attempted(file.path))
+      if (
+        scopeFiles?.has(file.path) ||
+        (!committedL1Files.has(file.path) && !l1Attempted(file.path))
+      )
         pending.l1Files.push(file.path);
     }
     warnings.push(
@@ -1058,7 +1252,11 @@ export async function runArchitectureDesignAgent(
     );
   }
   for (const module of l0GateBlocked ? [] : l0Nodes) {
-    const uncovered = uncoveredFilesForModule(module);
+    const allUncovered = uncoveredFilesForModule(module);
+    if (scopeFiles) {
+      pending.l1Files.push(...allUncovered.filter((path) => !inScope(path)));
+    }
+    const uncovered = allUncovered.filter(inScope);
     for (let i = 0; i < uncovered.length; i += L1_BATCH_FILES) {
       l1Batches.push({
         modules: [module],
@@ -1068,14 +1266,16 @@ export async function runArchitectureDesignAgent(
     }
   }
   // Ungrouped files: real files with no longest-prefix L0 owner.
-  const ungroupedFiles = (l0GateBlocked ? [] : input.scan.files)
+  const ungroupedAll = (l0GateBlocked ? [] : input.scan.files)
     .filter(
       (file) =>
-        !committedL1Files.has(file.path) &&
-        !l1Attempted(file.path) &&
+        (scopeFiles?.has(file.path) ||
+          (!committedL1Files.has(file.path) && !l1Attempted(file.path))) &&
         ownerModuleForFile(l0Nodes, file.path) === null,
     )
     .map((file) => file.path);
+  if (scopeFiles) pending.l1Files.push(...ungroupedAll.filter((path) => !inScope(path)));
+  const ungroupedFiles = ungroupedAll.filter(inScope);
   for (let i = 0; i < ungroupedFiles.length; i += L1_BATCH_FILES) {
     l1Batches.push({
       modules: [],
@@ -1154,6 +1354,8 @@ export async function runArchitectureDesignAgent(
         2,
       ),
       {
+        provider: providerFor("l1"),
+        phase: "l1",
         recordFailure: batch.files.length <= 10,
         onTruncated: (message) => {
           truncatedMessage = message;
@@ -1343,16 +1545,32 @@ export async function runArchitectureDesignAgent(
       )
       .filter(Boolean),
   );
+  const facetScopeEntityNames = new Set<string>();
   for (const entity of l0GateBlocked ? [] : l1Nodes) {
-    if (entitiesWithFacets.has(entity.name.toLowerCase())) continue;
-    const attemptedSig = attempted.facetEntities[entity.name];
     const entityFiles = [
       ...new Set([
         ...(Array.isArray(entity.metadata.files) ? (entity.metadata.files as string[]) : []),
         ...(entity.file ? [entity.file] : []),
       ]),
     ];
-    if (attemptedSig !== undefined && attemptedSig === facetSignature(entityFiles)) continue;
+    const entityInScope =
+      Boolean(scopeFiles?.size) && entityFiles.some((file) => scopeFiles!.has(file));
+    if (entityInScope) facetScopeEntityNames.add(entity.name.toLowerCase());
+    // H13: an entity touching scope files re-authors its facets even
+    // though facets already exist (the old skip ran before any
+    // signature comparison, so changed symbols never refreshed).
+    if (entitiesWithFacets.has(entity.name.toLowerCase()) && !entityInScope) continue;
+    const attemptedSig = attempted.facetEntities[entity.name];
+    if (
+      !entityInScope &&
+      attemptedSig !== undefined &&
+      attemptedSig === facetSignature(entityFiles)
+    )
+      continue;
+    if (scopeFiles && !entityInScope) {
+      pending.facetEntities.push(entity.name);
+      continue;
+    }
     const metaFiles = Array.isArray(entity.metadata.files)
       ? (entity.metadata.files as string[])
       : [];
@@ -1392,13 +1610,19 @@ export async function runArchitectureDesignAgent(
   emitProgress({ stage: "facets", current: 0, total: facetBatchesTotal });
   // (file, member) identity across all batches, seeded with existing facets.
   const knownFacetKeys = new Set(
-    facetNodes.map((node) =>
-      facetDedupKey(
-        node.file || node.path,
-        node.name,
-        typeof node.metadata?.parent === "string" ? node.metadata.parent : "",
+    facetNodes
+      .filter((node) => {
+        const parent =
+          typeof node.metadata?.parent === "string" ? node.metadata.parent.toLowerCase() : "";
+        return !facetScopeEntityNames.has(parent) && !(node.file && scopeFiles?.has(node.file));
+      })
+      .map((node) =>
+        facetDedupKey(
+          node.file || node.path,
+          node.name,
+          typeof node.metadata?.parent === "string" ? node.metadata.parent : "",
+        ),
       ),
-    ),
   );
   const runFacetBatch = async (batch: FacetEntitySpec[]): Promise<void> => {
     if (input.signal.aborted || budgetExhausted) {
@@ -1420,6 +1644,8 @@ export async function runArchitectureDesignAgent(
         2,
       ),
       {
+        provider: providerFor("facet"),
+        phase: "facet",
         recordFailure: false,
         onTruncated: (message) => {
           truncatedMessage = message;
@@ -1454,6 +1680,14 @@ export async function runArchitectureDesignAgent(
       pending.facetEntities.push(...batch.map((item) => item.name));
       return;
     }
+    // Successful re-author replaces the entity's old facets whole
+    // (H13): vanished symbols' facets must not linger beside new ones.
+    const batchNames = new Set(batch.map((item) => item.name.toLowerCase()));
+    facetNodes = facetNodes.filter((node) => {
+      const parent =
+        typeof node.metadata?.parent === "string" ? node.metadata.parent.toLowerCase() : "";
+      return !batchNames.has(parent);
+    });
     for (const node of parseDesignNodes(
       asArray(raw.facets),
       "facet",
@@ -1492,6 +1726,23 @@ export async function runArchitectureDesignAgent(
   // Complete means: not cancelled, an L0 layer exists, every round that ran
   // succeeded, and no cap cut remaining work. Anything else is partial and
   // keeps a retry entry instead of masquerading as finished.
+  // H13 completeness gate: every existing scope file must have been
+  // answered by an L1 batch this pass (attempted record). Anything
+  // else is pending — never report complete over unprocessed drift.
+  if (scopeFiles && !l0GateBlocked) {
+    for (const file of scopeFiles) {
+      if (!fileSet.has(file)) continue; // deleted: orphan prune handled it
+      if (attempted.l1Files[file] === undefined && !pending.l1Files.includes(file)) {
+        pending.l1Files.push(file);
+      }
+    }
+    if (pending.l1Files.some((file) => scopeFiles.has(file))) {
+      warnings.push(
+        "Incremental rescan incomplete: some drift-scope files were not re-authored " +
+          "this pass and remain pending; the architecture is not yet in sync.",
+      );
+    }
+  }
   pending.l1Files = [...new Set(pending.l1Files)];
   pending.facetEntities = [...new Set(pending.facetEntities)];
   if (budgetExhausted) {

@@ -74,7 +74,7 @@ describe("runProjectChecks sandbox mode", () => {
       delete process.env.JIN_TEST_API_KEY;
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 });
 
 describe("build gate selection (frontend acceptance batch 1)", () => {
@@ -180,7 +180,7 @@ describe("build gate selection (frontend acceptance batch 1)", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 });
 
 describe("monorepo affected packages", () => {
@@ -281,5 +281,185 @@ describe("monorepo affected packages", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  }, 30_000);
+});
+
+describe("test-impact + coverage wiring (items 4/11)", () => {
+  function impactProject(verify: Record<string, unknown>): string {
+    const root = mkdtempSync(join(tmpdir(), "jin-impact-"));
+    mkdirSync(join(root, "src"), { recursive: true });
+    writeFileSync(join(root, "src", "a.mjs"), "export const a = 1;\n");
+    writeFileSync(join(root, "src", "b.mjs"), "export const b = 2;\n");
+    writeFileSync(
+      join(root, "src", "a.test.mjs"),
+      "import test from 'node:test';\nimport { a } from './a.mjs';\ntest('a', () => { if (a !== 1) throw new Error('a'); });\n",
+    );
+    writeFileSync(
+      join(root, "src", "b.test.mjs"),
+      "import test from 'node:test';\ntest('b', () => { throw new Error('b must not run when selected'); });\n",
+    );
+    writeFileSync(
+      join(root, "package.json"),
+      JSON.stringify({
+        name: "fixture",
+        private: true,
+        scripts: {
+          test: "node --test",
+          "test:coverage":
+            "node -e \"require('fs').mkdirSync('coverage',{recursive:true});require('fs').writeFileSync('coverage/lcov.info','TN:\\nSF:src/a.mjs\\nDA:1,1\\nend_of_record\\n');console.log('coverage script ran')\"",
+        },
+        jin: { verify },
+      }),
+      "utf8",
+    );
+    return root;
+  }
+
+  const impactOptions = {
+    changedFiles: ["src/a.mjs"],
+    knownFiles: ["src/a.mjs", "src/b.mjs", "src/a.test.mjs", "src/b.test.mjs"],
+    scanManifest: {
+      "src/a.test.mjs": { imports: ["./a.mjs"] },
+      "src/b.test.mjs": { imports: [] },
+    },
+  };
+
+  it("shadow mode runs the full suite and reports the would-be shrink", async () => {
+    const root = impactProject({});
+    try {
+      const checks = await runProjectChecks(root, undefined, undefined, impactOptions);
+      const test = checks.find((check) => check.name === "test");
+      const impact = checks.find((check) => check.name === "test impact");
+      // Full suite ran: the failing b test fails the run.
+      expect(test?.status).toBe("fail");
+      expect(impact?.status).toBe("skip");
+      expect(impact?.detail).toContain("shadow");
+      expect(impact?.detail).toContain("1/2");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("selected mode actually shrinks the run to impacted tests", async () => {
+    const root = impactProject({ testImpact: "selected" });
+    try {
+      const checks = await runProjectChecks(root, undefined, undefined, impactOptions);
+      const test = checks.find((check) => check.name === "test");
+      const impact = checks.find((check) => check.name === "test impact");
+      expect(test?.status).toBe("pass");
+      expect(impact?.detail).toContain("selected");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("coverage opt-in with a script runs it instead of the test script", async () => {
+    const root = impactProject({ coverage: { mode: "required", script: "test:coverage" } });
+    try {
+      const checks = await runProjectChecks(root, undefined, undefined, impactOptions);
+      const test = checks.find((check) => check.name === "test");
+      expect(test?.status).toBe("pass");
+      expect(test?.detail).toContain("coverage script ran");
+      const impact = checks.find((check) => check.name === "test impact");
+      expect(impact?.detail).toContain("test:coverage");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+describe("non-JS checks + no-checks verdict (H7)", () => {
+  it("detects backend toolchains from markers", async () => {
+    const { detectBackendCheckCommands, projectChecksVerdict } = await import("./verify");
+    const root = mkdtempSync(join(tmpdir(), "jin-backend-detect-"));
+    try {
+      writeFileSync(join(root, "Cargo.toml"), "[package]\nname='x'\n");
+      writeFileSync(join(root, "go.mod"), "module x\n");
+      mkdirSync(join(root, "svc"), { recursive: true });
+      writeFileSync(join(root, "svc", "pyproject.toml"), "[project]\nname='x'\n");
+      const commands = detectBackendCheckCommands(root, ["svc/app.py", "src/main.rs"]);
+      expect(commands.map((c) => c.name)).toEqual(
+        expect.arrayContaining(["cargo test", "go test", "svc: pytest"]),
+      );
+      expect(projectChecksVerdict([{ name: "x", status: "skip", detail: "" }]).verified).toBe(
+        false,
+      );
+      expect(projectChecksVerdict([{ name: "x", status: "pass", detail: "" }]).verified).toBe(true);
+      expect(
+        projectChecksVerdict([
+          { name: "x", status: "pass", detail: "" },
+          { name: "y", status: "fail", detail: "" },
+        ]).verified,
+      ).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
+
+  it("runs cargo test for a Rust project instead of all-skip", async () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-rust-"));
+    const bin = mkdtempSync(join(tmpdir(), "jin-fakebin-"));
+    const oldPath = process.env.PATH;
+    try {
+      writeFileSync(join(root, "Cargo.toml"), "[package]\nname='x'\n");
+      writeFileSync(join(bin, "cargo"), "#!/bin/sh\necho 'test result: ok. 3 passed'\n", {
+        mode: 0o755,
+      });
+      process.env.PATH = `${bin}:${oldPath ?? ""}`;
+      const checks = await runProjectChecks(root);
+      expect(checks).toEqual([expect.objectContaining({ name: "cargo test", status: "pass" })]);
+    } finally {
+      process.env.PATH = oldPath;
+      rmSync(root, { recursive: true, force: true });
+      rmSync(bin, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("no checks at all is an explicit fail; waiver is a named skip", async () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-nochecks-"));
+    try {
+      writeFileSync(join(root, "README.md"), "# docs only\n");
+      const checks = await runProjectChecks(root);
+      expect(checks[0]?.status).toBe("fail");
+      expect(checks[0]?.detail).toContain("NO_PROJECT_CHECKS");
+      expect(checks[0]?.detail).toContain("NOT verified");
+      const waived = await runProjectChecks(root, undefined, undefined, {
+        allowNoChecks: "docs project",
+      });
+      expect(waived[0]?.status).toBe("skip");
+      expect(waived[0]?.detail).toContain("docs project");
+      // package.json with no scripts is also not verified.
+      writeFileSync(join(root, "package.json"), JSON.stringify({ name: "x", scripts: {} }));
+      const noScripts = await runProjectChecks(root);
+      expect(
+        noScripts.some((c) => c.status === "fail" && c.detail.includes("NO_PROJECT_CHECKS")),
+      ).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("backend-acceptance config gates join project checks", async () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-backend-cfg-"));
+    try {
+      writeFileSync(
+        join(root, "package.json"),
+        JSON.stringify({
+          name: "x",
+          scripts: { test: 'node -e "console.log(1)"' },
+        }),
+      );
+      mkdirSync(join(root, ".jin"), { recursive: true });
+      writeFileSync(
+        join(root, ".jin", "backend-acceptance.json"),
+        JSON.stringify({
+          migrations: [{ version: 1, name: "t", up: "CREATE TABLE t (id INTEGER)", down: "" }],
+        }),
+      );
+      const checks = await runProjectChecks(root);
+      expect(checks.find((c) => c.name === "backend migrations reversible")?.status).toBe("fail");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

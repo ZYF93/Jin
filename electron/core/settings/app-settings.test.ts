@@ -61,6 +61,33 @@ describe("agent smokeTest/sandbox settings", () => {
   });
 });
 
+describe("model tiers + implementation budgets (items 3/33)", () => {
+  it("defaults: tiers empty (= main model), 2M token budget, USD unset", () => {
+    const { settings } = store();
+    const agent = settings.get().agent;
+    expect(agent.modelTiers).toEqual({ cheap: "", standard: "", strong: "" });
+    expect(agent.implementationTokenBudget).toBe(2_000_000);
+    expect(agent.implementationBudgetUsd).toBe(0);
+  });
+
+  it("partial tier patches merge; clearing returns to the main model; budgets clamp", () => {
+    const { settings } = store();
+    const saved = settings.save({ agentModelTiers: { cheap: " cheap-m " } });
+    expect(saved.agent.modelTiers).toEqual({ cheap: "cheap-m", standard: "", strong: "" });
+    const merged = settings.save({
+      agentModelTiers: { strong: "strong-m" },
+      agentImplementationTokenBudget: 1,
+      agentImplementationBudgetUsd: 25,
+    });
+    expect(merged.agent.modelTiers).toEqual({ cheap: "cheap-m", standard: "", strong: "strong-m" });
+    expect(merged.agent.implementationTokenBudget).toBe(10_000);
+    expect(merged.agent.implementationBudgetUsd).toBe(25);
+    const cleared = settings.save({ agentModelTiers: { cheap: "" } });
+    expect(cleared.agent.modelTiers?.cheap).toBe("");
+    expect(cleared.agent.modelTiers?.strong).toBe("strong-m");
+  });
+});
+
 describe("settings page additions (constants opened as settings)", () => {
   it("defaults match the former code constants", () => {
     const { settings } = store();
@@ -211,5 +238,68 @@ describe("sandbox migration, provider switch, feedUrl, atomic save", () => {
     // Neither the new endpoint nor the new key landed.
     expect(settings.get().provider.baseUrl).toBe("https://api-a.example.com/v1");
     expect(settings.getProviderApiKey()).toBe("key-for-a");
+  });
+});
+
+describe("A batch settings: pixel/vision/cache prices/notifications", () => {
+  it("defaults: pixel warn, vision auto, notifications on, cache prices unconfigured", () => {
+    const { settings } = store();
+    const loaded = settings.get();
+    expect(loaded.agent.pixelDiffMode).toBe("warn");
+    expect(loaded.agent.pixelUpdateBaselines).toBe(false);
+    expect(loaded.agent.visionVerify).toBe("auto");
+    expect(loaded.ui.taskNotifications).toBe(true);
+    expect(loaded.provider.cacheReadPricePerMillion).toBeUndefined();
+    expect(loaded.provider.cacheWritePricePerMillion).toBeUndefined();
+  });
+
+  it("round-trips patches and clears cache prices back to unconfigured", () => {
+    const { settings } = store();
+    const saved = settings.save({
+      agentPixelDiffMode: "hard",
+      agentPixelUpdateBaselines: true,
+      agentVisionVerify: "on",
+      uiTaskNotifications: false,
+      providerCacheReadPrice: 0.5,
+      providerCacheWritePrice: 6.25,
+    });
+    expect(saved.agent.pixelDiffMode).toBe("hard");
+    expect(saved.agent.pixelUpdateBaselines).toBe(true);
+    expect(saved.agent.visionVerify).toBe("on");
+    expect(saved.ui.taskNotifications).toBe(false);
+    expect(saved.provider.cacheReadPricePerMillion).toBe(0.5);
+    expect(settings.providerConfig().cacheWritePricePerMillion).toBe(6.25);
+
+    const cleared = settings.save({
+      providerCacheReadPrice: null,
+      providerCacheWritePrice: null,
+      agentPixelUpdateBaselines: false,
+    });
+    expect(cleared.provider.cacheReadPricePerMillion).toBeUndefined();
+    expect(cleared.agent.pixelUpdateBaselines).toBe(false);
+  });
+
+  it("sandboxStatus reports enabled + isolation axes", () => {
+    const { settings } = store();
+    const status = settings.sandboxStatus(tmpdir());
+    expect(status.enabled).toBe(true);
+    expect(typeof status.degraded).toBe("boolean");
+    expect(status.warning === null).toBe(!status.degraded);
+  });
+});
+
+describe("secret storage degradation warning (audit H3)", () => {
+  it("exposes degraded status and warns once a b64 secret is stored", () => {
+    const { settings, app } = store();
+    const before = settings.secretStorageStatus();
+    expect(before).toHaveProperty("encryptionAvailable");
+    expect(before.degradedSecretCount).toBe(0);
+    // Simulate the no-keyring fallback form directly.
+    setSetting(app, "app.secret.github.token.v1", `b64:${Buffer.from("tok").toString("base64")}`);
+    const after = settings.secretStorageStatus();
+    expect(after.degraded).toBe(true);
+    expect(after.degradedSecretCount).toBe(1);
+    expect(after.warning).toMatch(/DEGRADED/);
+    expect(settings.get().storageWarning).toMatch(/DEGRADED/);
   });
 });

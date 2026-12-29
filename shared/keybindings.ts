@@ -22,6 +22,11 @@ export const KEYBINDING_COMMANDS = [
   "reject",
   "toggleIntents",
   "settings",
+  // Composer commands (renderer-handled, not menu accelerators). Plain
+  // Enter still sends; sendMessage is an additional rebindable chord.
+  "sendMessage",
+  "stopAgent",
+  "toggleMode",
 ] as const;
 
 export type KeybindingCommand = (typeof KEYBINDING_COMMANDS)[number];
@@ -43,7 +48,42 @@ export const DEFAULT_KEYBINDINGS: Keybindings = {
   reject: null,
   toggleIntents: "CmdOrCtrl+Alt+I",
   settings: "CmdOrCtrl+,",
+  sendMessage: "CmdOrCtrl+Enter",
+  stopAgent: "CmdOrCtrl+.",
+  toggleMode: "CmdOrCtrl+Shift+M",
 };
+
+/**
+ * Chords the OS / window manager owns. Binding one would either never
+ * fire (the OS eats it) or shadow a system action, so the recorder
+ * refuses them and stored/imported overrides carrying one drop.
+ * CmdOrCtrl expands per platform; Command-only entries are macOS,
+ * Control-only entries are Windows/Linux. This is a guardrail list of
+ * the common collisions, not an exhaustive OS registry.
+ */
+const RESERVED_ACCELERATORS: Record<string, string> = {
+  "CmdOrCtrl+Q": "quit application",
+  "CmdOrCtrl+W": "close window/tab",
+  "CmdOrCtrl+Tab": "switch application/window",
+  "CmdOrCtrl+Shift+Tab": "switch application/window",
+  "Command+Space": "Spotlight",
+  "Command+Alt+Escape": "force quit",
+  "Command+Shift+3": "screenshot",
+  "Command+Shift+4": "screenshot",
+  "Command+Shift+5": "screenshot",
+  "Control+Alt+Delete": "system security screen",
+  "Alt+Tab": "switch window",
+  "Alt+F4": "close window",
+  "Command+H": "hide application",
+  "Command+M": "minimize window",
+};
+
+/** Why an accelerator is system-reserved, or null when it is bindable. */
+export function reservedAcceleratorReason(raw: unknown): string | null {
+  const accelerator = normalizeAccelerator(raw);
+  if (!accelerator) return null;
+  return RESERVED_ACCELERATORS[accelerator] ?? null;
+}
 
 const NAMED_KEYS = new Set([
   "enter",
@@ -210,6 +250,8 @@ export function normalizeKeybindingOverrides(raw: unknown): KeybindingOverrides 
     }
     const accelerator = normalizeAccelerator(value);
     if (!accelerator) continue;
+    // System-reserved chords never bind, even via import/hand-edited JSON.
+    if (reservedAcceleratorReason(accelerator)) continue;
     if (claimed.has(accelerator)) continue;
     claimed.set(accelerator, command);
     overrides[command] = accelerator;
@@ -436,4 +478,35 @@ export function acceleratorFromKeyEvent(
   if (event.altKey) modifiers.push("Alt");
   if (event.shiftKey) modifiers.push("Shift");
   return normalizeAccelerator([...modifiers, key].join("+"));
+}
+
+/** Export payload for the keybindings-only JSON file (Settings). */
+export function keybindingsExportPayload(overrides: KeybindingOverrides): {
+  app: "jin-keybindings";
+  version: 1;
+  keybindings: KeybindingOverrides;
+} {
+  return {
+    app: "jin-keybindings",
+    version: 1,
+    keybindings: normalizeKeybindingOverrides(overrides),
+  };
+}
+
+/**
+ * Parse a keybindings export (or a bare overrides object) into validated
+ * overrides. Unknown commands, malformed and system-reserved chords drop
+ * via normalization; null when the file is not a keybindings export.
+ */
+export function parseKeybindingsExport(raw: unknown): KeybindingOverrides | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (record.app === "jin-keybindings") {
+    if (typeof record.keybindings !== "object" || record.keybindings === null) return null;
+    return normalizeKeybindingOverrides(record.keybindings);
+  }
+  // Bare { command: accelerator } object: accept when at least one key is
+  // a known command, so random JSON is refused instead of wiping bindings.
+  if (!Object.keys(record).some((key) => isKeybindingCommand(key))) return null;
+  return normalizeKeybindingOverrides(record);
 }

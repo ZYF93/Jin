@@ -4,6 +4,7 @@ import { useJin } from "../state/useJin";
 import { nextOrdinal, ordinalLabel } from "../lib/utils";
 import { FilePanel } from "./FilePanel";
 import { IntentPanel } from "./IntentPanel";
+import { RunPanel } from "./RunPanel";
 import type { LeftTab } from "../state/useJin";
 
 /**
@@ -133,6 +134,7 @@ export function LeftPanel() {
           <div className="min-h-0 flex-1 overflow-hidden">
             {drawerTab === "files" ? <FilePanel /> : <IntentPanel />}
           </div>
+          <RunPanel />
         </aside>
       ) : null}
     </div>

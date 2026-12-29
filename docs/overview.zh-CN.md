@@ -62,6 +62,16 @@ Jin 是一个桌面 coding agent，最关键的设计选择是**架构优先（a
 - **特别乱的旧单体仓库**：架构账本好不好用取决于扫描质量；如果 L0/L1 边界分得不对，先审扫描结果。
 - **你愿意为关心的语言装本地 LSP**：没有 LSP 时符号级上下文和诊断会缩水（扫描本身仍可用）。
 
+## 平台 / 架构说明
+
+构建目标覆盖 Windows、macOS、Linux 的 x64 与 arm64，
+`pnpm check:native-arch` 会校验每个目标里的原生二进制（onnxruntime
+binding + Windows 沙箱 helper）架构真的对得上。有一个已知例外：
+onnxruntime-node 已不再提供 macOS x64（Intel）预构建包，所以 Intel Mac
+产物里检索用 feature-hash 向量而非 BGE embedding。这一降级是明示的——
+守卫脚本会打印，设置页也会显示降级状态——不是静默兜底。Apple Silicon
+以及 Windows / Linux 双架构照常使用 BGE。
+
 ## 设计取向，简要说
 
 - **该确定的地方一定确定。** 账本、白名单、一致性校验，让"它到底按批准的做了吗？"是可回答的，不是凭感觉。

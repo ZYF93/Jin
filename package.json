@@ -16,7 +16,7 @@
     "dist": "pnpm check:bge && pnpm check:signing && pnpm build:app && electron-builder",
     "dist:linux": "pnpm check:bge && pnpm check:signing && pnpm build:app && electron-builder --linux",
     "dist:mac": "pnpm check:bge && pnpm check:signing && pnpm build:app && electron-builder --mac",
-    "dist:win": "pnpm check:bge && pnpm check:signing && pnpm build:app && electron-builder --win",
+    "dist:win": "node scripts/check-windows-helper.mjs && pnpm check:bge && pnpm check:signing && pnpm build:app && electron-builder --win",
     "smoke:packaged": "node scripts/smoke-packaged.mjs",
     "verify:electron": "node scripts/verify-electron.mjs",
     "check:readme-numbers": "node scripts/check-readme-numbers.mjs",
@@ -28,7 +28,15 @@
     "jin:init": "vpx ./scripts/jin-init.ts",
     "check:bge": "node scripts/check-bge-asset.mjs",
     "i18n:coverage": "vpx ./scripts/i18n-coverage.ts",
-    "check:signing": "vpx ./scripts/check-signing.ts"
+    "check:signing": "vpx ./scripts/check-signing.ts",
+    "bench:scan": "vpx ./scripts/bench-scan.ts",
+    "e2e:ui": "node scripts/e2e-ui.mjs",
+    "verify:bge": "vpx ./scripts/verify-bge.ts",
+    "release:guard": "vpx ./scripts/release-guard.ts",
+    "check:native-arch": "node scripts/check-native-arch.mjs",
+    "validate:feed": "vpx ./scripts/validate-update-feed.ts",
+    "eval:golden": "vpx ./scripts/eval-golden.ts",
+    "scan:evidence": "vpx ./scripts/scan-evidence.ts"
   },
   "dependencies": {
     "@eko-ai/eko": "4.1.3",

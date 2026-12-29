@@ -965,6 +965,33 @@ export function ToolsTab() {
         <div className="flex items-center gap-2">
           <SectionLabel>{t("settings.skills")}</SectionLabel>
           <span className="chip ml-auto h-[18px] px-1.5 text-[11px]">{tools.skills.length}</span>
+          <button
+            type="button"
+            className="btn h-7 text-[11px]"
+            onClick={() => {
+              void (async () => {
+                try {
+                  const result = await window.jin.installSkill();
+                  if (!result) return;
+                  notify(
+                    "success",
+                    t("settings.skills.installed", {
+                      name: result.name,
+                      version: result.version ?? "",
+                      trust: t(
+                        result.signed ? "settings.skills.signed" : "settings.skills.unsigned",
+                      ),
+                    }),
+                  );
+                  await refreshTools();
+                } catch (error) {
+                  notify("error", errorMessage(error));
+                }
+              })();
+            }}
+          >
+            <Download size={11} /> {t("settings.skills.install")}
+          </button>
         </div>
         <p className="mt-1 text-[11px] leading-relaxed text-[var(--faint)]">
           {t("settings.skillsDetail")}
@@ -980,6 +1007,12 @@ export function ToolsTab() {
                 <div className="flex items-center gap-2">
                   <Sparkles size={11} className="shrink-0 text-[var(--violet)]" />
                   <span className="text-[11.5px] font-semibold">{skill.name}</span>
+                  {skill.version ? (
+                    <span className="chip h-[18px] px-1.5 text-[11px]">v{skill.version}</span>
+                  ) : null}
+                  <span className="chip h-[18px] px-1.5 text-[11px]">
+                    {t(skill.signed ? "settings.skills.signed" : "settings.skills.unsigned")}
+                  </span>
                   <span className="chip ml-auto h-[18px] px-1.5 text-[11px]">{skill.scope}</span>
                 </div>
                 <div className="mt-1 text-[11px] leading-relaxed text-[var(--faint)]">

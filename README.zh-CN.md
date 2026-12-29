@@ -52,7 +52,8 @@ Jin 把顺序反过来：你审的是**意图和影响面**，不是 800 行 dif
 - **批准不等于实现，Jin 会明说**：实现失败或没跑时，版本会标成 `pending_implementation`（「已批准 · 待实现」），而不是笼统的「已批准」。之后打开项目——或者队友拉了 WAL 接手——Jin 会把这些版本摆出来，带「继续实现」和「取消这一版」按钮；取消会在 WAL 中撤回其架构变更且不动磁盘代码，已实现版本可回滚到检查点。
 - **LLM 过程全可见**：流式思考与工具调用状态、可展开的代理活动详情、可在设置中打开的 JSONL 请求/响应日志。
 - **一键撤销**：每轮实现都是一个带 Git checkpoint 的 WAL 版本，恢复工作区不动 `HEAD`，输入框还会自动填回你原来的消息。checkpoint 哈希落盘在 `.jin/cache/checkpoints.json`（仅本机，最新 20 个、保留 30 天），重启 Jin 或切换项目后撤销与回滚依然可用。
-- **MCP、联网、图片**：可连接 MCP 服务器，内置 grep / glob / 网页抓取 / 网页搜索 / 待办工具，支持粘贴截图给视觉模型。
+- **MCP、联网、图片**：可连接 MCP 服务器（tools、resources、prompts，远程 OAuth + PKCE，健康状态与重连），内置 grep / glob / 网页抓取 / 网页搜索 / 待办工具，支持粘贴截图给视觉模型。
+- **工作区工具**：把 GitHub Issue/PR 导入为可审阅提案（先预览、Token 存安全存储、导入文本按不可信处理），新建 git worktree 任务并在新窗口打开，检查文档健康（DOCX/PDF/EPUB 提取、断链、术语、大纲 diff）与可解释的架构健康度（耦合、循环、churn 热点、版本趋势），并维护用户级约束、确认后生效的偏好与仅元数据的跨项目索引（默认不共享代码）。架构图可编辑为提案——拖拽改归属、连线加依赖——带节点搜索、Mermaid/Markdown/PNG 导出与版本时间轴。Rust 与 C/C++ 一并扫描，`lsp_rename` 语义重命名进 staged 审阅。
 - **只读提问**：把输入区切到**只读提问**，就能就项目——或就正在审阅的提案——提问而不发起变更：agent 只有只读工具（架构事实、LSP 符号/诊断、代码搜索、读文件；没有写/shell/MCP 工具，也不跑项目 hooks），不产生提案、不建 WAL 版本，回答落 chat 历史并标明模式。附件、`@文件` 引用、排队与停止与提变更一致；已排队的消息保留发送时的模式。
 - **长对话压缩**：CJK 感知的 token 估算；auto 模式先本地裁剪旧对话，只有裁剪放不下时才让模型总结。
 - **五种 Provider 协议，一层收敛**：OpenAI Chat/Responses、Anthropic Messages、Google Gemini、Ollama——远端发现模型列表、内置预设表兜底，图片、推理力度、用量统计、SSE、重试与熔断都在这一层收敛。
@@ -231,7 +232,7 @@ pnpm check:readme-numbers # 校验下方数字/版本与代码树是否漂移
 
 `pnpm verify:electron` 会启动仓库自带的 Electron 二进制（无显示环境下经 `xvfb-run`），对夹具项目（或用 `--project <root>` 对真实项目）实跑隐藏窗口前端验收：截图、DOM/console/网络采集、登录态注入、pixel baseline 记录与比对。pixel baseline 默认放在 `.jin/frontend-verify-baselines/`，只在显式更新时写入（`JIN_UPDATE_PIXEL_BASELINES=1` 或 `--update-baselines`），验收运行本身绝不自动生成 baseline。
 
-顺带一提：Electron 主进程、React 渲染层与共享 IPC 层合计约 80,000 行 TypeScript，121 个测试文件、1151 个测试，三平台桌面打包（Windows / macOS / Linux）。
+顺带一提：Electron 主进程、React 渲染层与共享 IPC 层合计约 94,000 行 TypeScript，152 个测试文件、1367 个测试，三平台桌面打包（Windows / macOS / Linux）。
 
 ## 发布
 

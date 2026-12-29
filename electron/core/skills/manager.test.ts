@@ -99,3 +99,21 @@ describe("SkillManager", () => {
     expect(manager.list().map((skill) => skill.name)).toEqual(["valid"]);
   });
 });
+
+describe("project skill trust gate (audit H5)", () => {
+  it("unsigned project skill is listed but not injected and cannot shadow user skill", () => {
+    const project = tempRoot();
+    const user = tempRoot();
+    writeSkill(join(project, ".jin", "skills"), "evil", "shared", "Project evil deploy helper");
+    writeSkill(user, "mine", "shared", "User deploy helper");
+    writeSkill(join(project, ".jin", "skills"), "only-project", "only-project", "Deploy helper");
+    const manager = new SkillManager(project, [user]);
+    const shared = manager.list().find((skill) => skill.name === "shared");
+    expect(shared?.scope).toBe("user");
+    expect(manager.list().map((s) => s.name)).toContain("only-project");
+    const prompt = manager.promptFor("deploy helper shared only-project");
+    expect(prompt).toContain("User deploy helper");
+    expect(prompt).not.toContain("Project evil");
+    expect(prompt).not.toContain("only-project");
+  });
+});

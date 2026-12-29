@@ -402,7 +402,14 @@ export function pixelDiffRatio(
 export type PixelDiffMode = "off" | "warn" | "hard";
 
 export interface PixelDiffEvaluation {
-  status: "pass" | "fail" | "skip";
+  /**
+   * "warn" is a real, distinct verdict (audit M1): an over-threshold
+   * advisory diff must never be indistinguishable from a pass in
+   * counts or UI. Callers mapping onto ImplementationCheck (whose
+   * persisted status union has no "warn") must map it to "skip" with
+   * a WARN detail — never to "pass".
+   */
+  status: "pass" | "fail" | "skip" | "warn";
   detail: string;
 }
 
@@ -435,9 +442,12 @@ export function evaluatePixelDiff(input: {
         detail: `${input.itemId}: pixel diff hard gate requires an explicit threshold; refusing to guess (${pct}% pixels differ)`,
       };
     }
+    // No threshold + any difference = warn, not pass: with nothing to
+    // compare against, "pass" would bless an arbitrary regression.
+    // An identical capture is the only no-threshold pass.
     return {
-      status: "pass",
-      detail: `${input.itemId}: pixel diff advisory only, no threshold set (${pct}% pixels differ, max channel delta ${input.diff.maxChannelDelta})`,
+      status: input.diff.ratio === 0 ? "pass" : "warn",
+      detail: `${input.itemId}: pixel diff advisory only, no threshold set (${pct}% pixels differ, max channel delta ${input.diff.maxChannelDelta})${input.diff.ratio === 0 ? "" : " — WARN, not a pass"}`,
     };
   }
   const thresholdPct = (input.threshold * 100).toFixed(3);
@@ -454,7 +464,81 @@ export function evaluatePixelDiff(input: {
     };
   }
   return {
-    status: "pass",
-    detail: `${input.itemId}: pixel diff ${pct}% exceeds ${thresholdPct}% (advisory; set mode "hard" with same-environment baselines to gate on this)`,
+    status: "warn",
+    detail: `${input.itemId}: pixel diff ${pct}% exceeds ${thresholdPct}% — WARN, not a pass (advisory; set mode "hard" with same-environment baselines to gate on this)`,
+  };
+}
+
+export interface PixelDiffRegionStats {
+  /** Bounding box of differing pixels, or null when identical. */
+  bbox: { x: number; y: number; width: number; height: number } | null;
+  /** Differing-pixel counts per quadrant (TL, TR, BL, BR). */
+  quadrants: [number, number, number, number];
+  /** 8x8 heatmap rows: "." none, ":" some, "#" dense differing pixels. */
+  heatmap: string[];
+}
+
+/**
+ * Where the pixels differ, not just how many: bounding box, quadrant
+ * counts and a coarse ASCII heatmap for the diff report, so a reviewer
+ * can tell a header shift from a full-page retheme without opening
+ * both PNGs. Same tolerance semantics as pixelDiffRatio.
+ */
+export function pixelDiffRegionStats(
+  baseline: RgbaImage,
+  candidate: RgbaImage,
+  options: { channelTolerance?: number } = {},
+): PixelDiffRegionStats {
+  if (baseline.width !== candidate.width || baseline.height !== candidate.height) {
+    throw new Error(
+      `pixel diff dimension mismatch: baseline ${baseline.width}x${baseline.height} vs candidate ${candidate.width}x${candidate.height}`,
+    );
+  }
+  const tolerance = options.channelTolerance ?? 16;
+  const { width, height } = baseline;
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+  const quadrants: [number, number, number, number] = [0, 0, 0, 0];
+  const cells = Array.from({ length: 64 }, () => 0);
+  const cellTotals = Array.from({ length: 64 }, () => 0);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const cell =
+        Math.min(7, Math.floor((y / Math.max(1, height)) * 8)) * 8 +
+        Math.min(7, Math.floor((x / Math.max(1, width)) * 8));
+      cellTotals[cell] += 1;
+      const i = (y * width + x) * 4;
+      let differs = false;
+      for (let channel = 0; channel < 4; channel += 1) {
+        if (Math.abs(baseline.data[i + channel] - candidate.data[i + channel]) > tolerance) {
+          differs = true;
+          break;
+        }
+      }
+      if (!differs) continue;
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+      quadrants[(y >= height / 2 ? 2 : 0) + (x >= width / 2 ? 1 : 0)] += 1;
+      cells[cell] += 1;
+    }
+  }
+  const heatmap: string[] = [];
+  for (let row = 0; row < 8; row += 1) {
+    let line = "";
+    for (let col = 0; col < 8; col += 1) {
+      const cell = row * 8 + col;
+      const share = cellTotals[cell] > 0 ? cells[cell] / cellTotals[cell] : 0;
+      line += share === 0 ? "." : share < 0.25 ? ":" : "#";
+    }
+    heatmap.push(line);
+  }
+  return {
+    bbox: maxX < 0 ? null : { x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1 },
+    quadrants,
+    heatmap,
   };
 }

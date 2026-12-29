@@ -42,8 +42,13 @@ export type RoutedTaskKind =
 
 /**
  * Default capability floor per task kind. Architecture decisions and code
- * generation stay `strong`; bulk extraction and mechanical repair of JSON
- * are where a cheap model is genuinely enough.
+ * generation stay `strong`; the mechanical bulk — facet extraction,
+ * summaries, repair rounds against deterministic check failures, and the
+ * acceptance review over already-verified evidence — runs `cheap` when
+ * the user configured a cheap tier (41-item batch B, item 3). Repair and
+ * acceptance stay bounded by deterministic gates either side of them:
+ * checks decide pass/fail before repair, and acceptance cannot release
+ * a deterministic failure, so a cheap judge cannot wave bad code through.
  */
 export const TASK_TIER_FLOOR: Record<RoutedTaskKind, ModelTier> = {
   plan: "strong",
@@ -51,8 +56,8 @@ export const TASK_TIER_FLOOR: Record<RoutedTaskKind, ModelTier> = {
   "scan-l1": "standard",
   "scan-facet": "cheap",
   implement: "strong",
-  repair: "standard",
-  acceptance: "standard",
+  repair: "cheap",
+  acceptance: "cheap",
   readonly: "standard",
   summary: "cheap",
   "json-repair": "cheap",

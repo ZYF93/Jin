@@ -126,7 +126,7 @@ describe("selectImpactedTests depth and layout", () => {
     expect(selection.tests.map((test) => test.path)).toContain("src/deep.test.ts");
   });
 
-  it("recognizes nested test trees and basename conventions", () => {
+  it("recognizes mirrored test trees by path, not basename (M6)", () => {
     expect(isTestFile("tests/unit/deep/foo.ts")).toBe(true);
     const selection = selectImpactedTests({
       changedFiles: ["src/foo.ts"],
@@ -134,6 +134,26 @@ describe("selectImpactedTests depth and layout", () => {
     });
     expect(selection.mode).toBe("selected");
     expect(selection.tests.map((test) => test.path)).toEqual(["tests/foo.test.ts"]);
+    // Same basename in an unrelated directory does NOT cover: the
+    // uncovered safety valve must still force the full suite.
+    const unrelated = selectImpactedTests({
+      changedFiles: ["src/foo.ts"],
+      testFiles: [
+        "other/foo.test.ts",
+        "src/bar.test.ts",
+        "src/baz.test.ts",
+        "src/qux.test.ts",
+        "src/zed.test.ts",
+      ],
+    });
+    expect(unrelated.mode).toBe("full");
+    expect(unrelated.uncoveredChangedFiles).toEqual(["src/foo.ts"]);
+    // Mirrored nested path still pairs.
+    const mirrored = selectImpactedTests({
+      changedFiles: ["src/a/foo.ts"],
+      testFiles: ["tests/a/foo.test.ts", "tests/bar.test.ts"],
+    });
+    expect(mirrored.tests.map((test) => test.path)).toEqual(["tests/a/foo.test.ts"]);
   });
 });
 
@@ -228,5 +248,63 @@ describe("coverage gate", () => {
     expect(changedLineNumbers("a\nb\nc", "a\nB\nc\nd")).toEqual([2, 4]);
     expect(changedLineNumbers("a\nb", "a")).toEqual([]);
     expect(changedLineNumbers("", "x\ny")).toEqual([1, 2]);
+  });
+});
+
+describe("coverage monorepo + untracked lines (M5/L5)", () => {
+  it("untracked changed lines inside the tracked range count uncovered", () => {
+    const result = evaluateCoverageGate({
+      coverage: parseLcov(["SF:src/foo.ts", "DA:1,3", "DA:4,1", "end_of_record"].join("\n")),
+      changedLines: { "src/foo.ts": [1, 2, 3] },
+      threshold: 0.8,
+    });
+    expect(result.totalLines).toBe(3);
+    expect(result.coveredLines).toBe(1);
+    expect(result.status).toBe("fail");
+  });
+
+  it("sub-package required config + package artifact are found", async () => {
+    const { evaluateCoverageForProject, resolveCoverageConfigForPackages } =
+      await import("./coverage-gate");
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "jin-cov-mono-"));
+    try {
+      fs.mkdirSync(path.join(root, "packages/ui/coverage"), { recursive: true });
+      fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "root" }));
+      fs.writeFileSync(
+        path.join(root, "packages/ui/package.json"),
+        JSON.stringify({
+          name: "@x/ui",
+          jin: { verify: { coverage: { mode: "required", threshold: 0.5 } } },
+        }),
+      );
+      fs.writeFileSync(
+        path.join(root, "packages/ui/coverage/lcov.info"),
+        "SF:src/a.ts\nDA:1,1\nDA:2,0\nend_of_record\n",
+      );
+      const config = resolveCoverageConfigForPackages(root, ["packages/ui"]);
+      expect(config).toMatchObject({ enabled: true, mode: "required", threshold: 0.5 });
+      expect(config.configuredIn).toEqual(["packages/ui"]);
+      const check = evaluateCoverageForProject({
+        root,
+        packageDirs: ["packages/ui"],
+        changedLines: { "packages/ui/src/a.ts": [1, 2] },
+      });
+      expect(check?.status).toBe("pass");
+      expect(check?.detail).toContain("packages/ui/coverage/lcov.info");
+      // Required + artifact removed = fail, not root-only skip.
+      fs.rmSync(path.join(root, "packages/ui/coverage"), { recursive: true });
+      expect(
+        evaluateCoverageForProject({
+          root,
+          packageDirs: ["packages/ui"],
+          changedLines: { "packages/ui/src/a.ts": [1] },
+        })?.status,
+      ).toBe("fail");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

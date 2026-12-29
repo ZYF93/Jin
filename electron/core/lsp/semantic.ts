@@ -185,6 +185,11 @@ export interface LspTextEdit {
   newText: string;
 }
 
+/** Caps on a rename WorkspaceEdit (L10): one identifier, bounded fan-out. */
+export const MAX_RENAME_EDITS = 2_000;
+export const MAX_RENAME_FILES = 500;
+export const MAX_RENAME_NEW_TEXT_CHARS = 512;
+
 export class RenameError extends Error {
   constructor(message: string) {
     super(message);
@@ -219,7 +224,14 @@ export function parseWorkspaceEdit(value: unknown, root: string): LspTextEdit[] 
     if (!path) {
       throw new RenameError(`Rename edit targets a file outside the project: ${uri}`);
     }
-    if (!Array.isArray(rawEdits)) return;
+    if (!Array.isArray(rawEdits)) {
+      throw new RenameError(`Malformed rename edits for ${path}: not an array.`);
+    }
+    if (edits.length + rawEdits.length > MAX_RENAME_EDITS) {
+      throw new RenameError(
+        `Rename returned more than ${MAX_RENAME_EDITS} edits; refusing an unbounded workspace edit.`,
+      );
+    }
     for (const raw of rawEdits) {
       const edit = asRecord(raw);
       const range = asRecord(edit.range);
@@ -227,6 +239,11 @@ export function parseWorkspaceEdit(value: unknown, root: string): LspTextEdit[] 
       const end = position(range.end);
       if (!start || !end || typeof edit.newText !== "string") {
         throw new RenameError(`Malformed rename edit for ${path}.`);
+      }
+      if (edit.newText.length > MAX_RENAME_NEW_TEXT_CHARS) {
+        throw new RenameError(
+          `Rename edit for ${path} has ${edit.newText.length} chars of newText; a symbol rename replaces one identifier.`,
+        );
       }
       edits.push({
         path,
@@ -251,7 +268,13 @@ export function parseWorkspaceEdit(value: unknown, root: string): LspTextEdit[] 
         );
       }
       const uri = asRecord(change.textDocument).uri;
-      if (typeof uri === "string") pushEdits(uri, change.edits);
+      if (typeof uri !== "string" || !uri) {
+        // A documentChanges entry we cannot interpret must not be
+        // silently skipped — that is a half-applied rename reported
+        // as success (L10).
+        throw new RenameError("Rename returned a malformed documentChanges entry.");
+      }
+      pushEdits(uri, change.edits);
     }
   }
   return edits;
@@ -291,13 +314,33 @@ export interface RenamePlan {
 export function applyRenameEdits(
   edits: readonly LspTextEdit[],
   contents: ReadonlyMap<string, string>,
-  options: { expectedOldText?: string } = {},
+  options: { expectedOldText?: string; expectedNewText?: string } = {},
 ): RenamePlan {
+  if (edits.length > MAX_RENAME_EDITS) {
+    throw new RenameError(`Rename has ${edits.length} edits, over the ${MAX_RENAME_EDITS} cap.`);
+  }
+  // L10: newText must be exactly the requested new name. A compromised
+  // or confused server could otherwise stage arbitrary code into many
+  // files behind a rename the user approves as an identifier change.
+  if (options.expectedNewText !== undefined) {
+    assertValidSymbolName(options.expectedNewText);
+    for (const edit of edits) {
+      if (edit.newText !== options.expectedNewText) {
+        throw new RenameError(
+          `Rename edit in ${edit.path} would insert ${JSON.stringify(edit.newText.slice(0, 80))}, ` +
+            `not the requested name "${options.expectedNewText}"; refusing.`,
+        );
+      }
+    }
+  }
   const byPath = new Map<string, LspTextEdit[]>();
   for (const edit of edits) {
     const list = byPath.get(edit.path) ?? [];
     list.push(edit);
     byPath.set(edit.path, list);
+  }
+  if (byPath.size > MAX_RENAME_FILES) {
+    throw new RenameError(`Rename touches ${byPath.size} files, over the ${MAX_RENAME_FILES} cap.`);
   }
   const result = new Map<string, string>();
   for (const [path, fileEdits] of byPath) {

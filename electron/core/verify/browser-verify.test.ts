@@ -7,8 +7,11 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 import {
   BrowserUnavailableError,
   buildClickScript,
+  buildDomSnapshotScript,
   buildFillScript,
+  buildSnapshotScript,
   runBrowserVerify,
+  sanitizeDomSnapshot,
   serveStaticDirectory,
   type BrowserActionResult,
   type BrowserConsoleEntry,
@@ -503,5 +506,76 @@ describe("serveStaticDirectory", () => {
     } finally {
       await server.close();
     }
+  });
+});
+
+describe("DOM truncation markers (A batch)", () => {
+  it("sanitize preserves collector truncated/total and infers cap overflow", () => {
+    const base = {
+      url: "http://127.0.0.1/",
+      viewport: { name: "desktop", width: 1440, height: 900 },
+      nodes: [{ tag: "div", selector: "div.a" }],
+      truncated: true,
+      totalNodeCount: 5000,
+    };
+    const snap = sanitizeDomSnapshot(base);
+    expect(snap?.truncated).toBe(true);
+    expect(snap?.totalNodeCount).toBe(5000);
+
+    const overflow = sanitizeDomSnapshot({
+      ...base,
+      truncated: undefined,
+      totalNodeCount: undefined,
+      nodes: Array.from({ length: 3001 }, (_, i) => ({ tag: "div", selector: `div.n${i}` })),
+    });
+    expect(overflow?.nodes).toHaveLength(3000);
+    expect(overflow?.truncated).toBe(true);
+
+    const complete = sanitizeDomSnapshot({ ...base, truncated: false, totalNodeCount: 1 });
+    expect(complete?.truncated).toBe(false);
+  });
+
+  it("collector scripts report truncation explicitly", () => {
+    expect(buildDomSnapshotScript("desktop")).toContain("truncated: all.length > limit");
+    expect(buildDomSnapshotScript("desktop")).toContain("totalNodeCount: all.length");
+    expect(buildSnapshotScript()).toContain("bodyTextTruncated");
+    expect(buildSnapshotScript()).toContain("visibleCountTruncated");
+  });
+});
+
+describe("evidence cap + truncated DOM (M2)", () => {
+  it("console error after 100 info entries is retained and fails the check", async () => {
+    const page = new FakePage();
+    page.onNavigate = (p) => {
+      for (let i = 0; i < 150; i++) p.emitConsole({ level: "info", message: `info ${i}` });
+      p.emitConsole({ level: "error", message: "late boom" });
+    };
+    const [check] = await runBrowserVerify({
+      baseUrl: BASE,
+      settleMs: 0,
+      driverFactory: factoryFor(page),
+    });
+    expect(check?.status).toBe("fail");
+    expect(check?.detail).toContain("console error: late boom");
+  });
+
+  it("truncated DOM snapshot is warn/skip, never pass", async () => {
+    const page = new FakePage();
+    const driver = page as FakePage & { domSnapshot?: unknown };
+    driver.domSnapshot = async () => ({
+      url: `${BASE}/`,
+      viewport: { name: "desktop", width: 1280, height: 800 },
+      nodes: [{ tag: "h1", selector: "h1", text: "Hi" }],
+      truncated: true,
+      totalNodeCount: 9999,
+    });
+    const [check] = await runBrowserVerify({
+      baseUrl: BASE,
+      settleMs: 0,
+      driverFactory: factoryFor(page),
+    });
+    expect(check?.status).toBe("skip");
+    expect(check?.detail).toContain("WARN (not a pass)");
+    expect(check?.detail).toContain("truncated");
   });
 });
