@@ -41,9 +41,20 @@ describe("electron-builder config", () => {
     const helper = resources.find((entry) => entry.to === "jin-sandbox-helper.exe");
     expect(helper?.from).toBe("native/windows-sandbox-helper/build/Release/jin-sandbox-helper.exe");
   });
-  it("retired panel stubs are gone and unreferenced (D24)", () => {
+  it("retired panels are gone or empty stubs, and unreferenced (D24)", () => {
+    // Snapshot pushes cannot delete remote files, so the three retired
+    // panels may still exist on the remote as empty stubs (`export {};`).
+    // Absent (local) and empty-stub (remote/CI) are both fine; any real
+    // content is not.
     for (const name of ["SettingsDialog", "GitPanel", "ConstraintPanel"]) {
-      expect(existsSync(join(process.cwd(), "src/components", `${name}.tsx`))).toBe(false);
+      const path = join(process.cwd(), "src/components", `${name}.tsx`);
+      if (existsSync(path)) {
+        const body = readFileSync(path, "utf8")
+          .replace(/\/\*[\s\S]*?\*\//g, "")
+          .replace(/^\s*\/\/.*$/gm, "")
+          .trim();
+        expect(body, `${name}.tsx must stay an empty stub`).toMatch(/^export\s*\{\s*\};?$/);
+      }
     }
     // Unreferenced means no import of the retired modules anywhere in the
     // shipped source — not just the files being absent. (Historical

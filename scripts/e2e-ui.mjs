@@ -5,7 +5,9 @@
  * first) in the repo Electron binary with JIN_SMOKE_TEST=1, which loads
  * the real renderer, asserts the preload bridge, and captures a PNG.
  * The capture is pixel-diffed against tests/e2e/baselines/<platform>/
- * welcome.png (pure-JS PNG decoder below; no native deps).
+ * welcome.png (pure-JS PNG decoder below; no native deps). The baseline
+ * also ships as welcome.png.b64 text: snapshot pushes cannot carry the
+ * binary PNG, so CI decodes the .b64 when the .png is absent.
  *
  *   node scripts/e2e-ui.mjs                 # compare (missing baseline = FAIL)
  *   node scripts/e2e-ui.mjs --update-baseline
@@ -164,6 +166,13 @@ if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
 }
 const baselineDir = join(repoRoot, "tests/e2e/baselines", process.platform);
 const baselinePath = join(baselineDir, "welcome.png");
+const baselineB64Path = join(baselineDir, "welcome.png.b64");
+function readBaseline() {
+  if (existsSync(baselinePath)) return readFileSync(baselinePath);
+  if (existsSync(baselineB64Path))
+    return Buffer.from(readFileSync(baselineB64Path, "utf8").replace(/\s+/g, ""), "base64");
+  return null;
+}
 for (const rel of ["dist/index.html", "dist-electron/main.js", "dist-electron/preload.cjs"]) {
   if (!existsSync(join(repoRoot, rel))) {
     console.error(`e2e-ui FAIL: ${rel} missing — run pnpm build:app first`);
@@ -228,16 +237,18 @@ try {
   if (args.includes("--update-baseline")) {
     mkdirSync(baselineDir, { recursive: true });
     writeFileSync(baselinePath, shot);
-    console.log(`e2e-ui baseline updated: ${baselinePath} (${shot.length} bytes)`);
+    writeFileSync(baselineB64Path, `${shot.toString("base64").replace(/(.{76})/g, "$1\n")}\n`);
+    console.log(`e2e-ui baseline updated: ${baselinePath} + .b64 (${shot.length} bytes)`);
     process.exit(0);
   }
-  if (!existsSync(baselinePath)) {
+  const baseline = readBaseline();
+  if (!baseline) {
     console.error(
-      `e2e-ui FAIL: baseline missing at ${baselinePath}; record it with --update-baseline after eyeballing the UI`,
+      `e2e-ui FAIL: baseline missing at ${baselinePath} (+.b64); record it with --update-baseline after eyeballing the UI`,
     );
     process.exit(1);
   }
-  const ratio = pngDiffRatio(decodePng(readFileSync(baselinePath)), decodePng(shot));
+  const ratio = pngDiffRatio(decodePng(baseline), decodePng(shot));
   console.log(`e2e-ui screenshot diff ratio=${ratio.toFixed(4)} threshold=${threshold}`);
   if (ratio > threshold) {
     console.error("e2e-ui FAIL: UI diverged from baseline");
