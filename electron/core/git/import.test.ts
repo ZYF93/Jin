@@ -87,6 +87,75 @@ describe("importWorkItem", () => {
     expect(intentDraftFromImport(item).tasks[0].files).toEqual(["src/a.ts", "src/b.ts"]);
   });
 
+  it("rejects traversal refs, unsafe PR paths, and plaintext API bases", async () => {
+    expect(() => parseIssueRef("../..#1")).toThrow();
+    expect(() => parseIssueRef("owner/..#1")).toThrow();
+    const fetcher: ImportFetcher = async () => ({ status: 200, json: issuePayload });
+    await expect(
+      importWorkItem({ owner: "..", repo: "..", number: 1, kind: "issue" }, { fetcher }),
+    ).rejects.toThrow(/Invalid owner/);
+    await expect(
+      importWorkItem("o/r#3", { fetcher, apiBase: "http://api.github.com", token: "secret" }),
+    ).rejects.toThrow(/https/);
+    const prFetcher: ImportFetcher = async (url) =>
+      url.includes("/files")
+        ? {
+            status: 200,
+            json: [
+              { filename: "src/ok.ts" },
+              { filename: "../escape.ts" },
+              { filename: "/abs.ts" },
+              { filename: "src\\win.ts" },
+            ],
+          }
+        : {
+            status: 200,
+            json: {
+              title: "PR",
+              body: "",
+              state: "open",
+              labels: [],
+              user: {},
+              head: {},
+              base: {},
+            },
+          };
+    const item = await importWorkItem("o/r/pull/9", { fetcher: prFetcher });
+    expect(item.pull?.changedFiles).toEqual(["src/ok.ts"]);
+  });
+
+  it("pages through PR files beyond the first 100", async () => {
+    const pages: string[] = [];
+    const fetcher: ImportFetcher = async (url) => {
+      if (url.includes("/files")) {
+        pages.push(url);
+        const page = Number(new URL(url).searchParams.get("page"));
+        const count = page === 1 ? 100 : 2;
+        return {
+          status: 200,
+          json: Array.from({ length: count }, (_, index) => ({
+            filename: `src/f${page}-${index}.ts`,
+          })),
+        };
+      }
+      return {
+        status: 200,
+        json: {
+          title: "Big PR",
+          body: "",
+          state: "open",
+          labels: [],
+          user: {},
+          head: {},
+          base: {},
+        },
+      };
+    };
+    const item = await importWorkItem("o/r/pull/10", { fetcher });
+    expect(pages).toHaveLength(2);
+    expect(item.pull?.changedFiles).toHaveLength(102);
+  });
+
   it("fails explicitly on 404 instead of drafting an empty intent", async () => {
     const fetcher: ImportFetcher = async () => ({ status: 404, json: null });
     await expect(importWorkItem("o/r#99", { fetcher })).rejects.toThrow(/not found/);

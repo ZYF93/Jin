@@ -105,13 +105,27 @@ export interface ScreenshotPlan {
 /** Hard cap so a config typo cannot fan out into hundreds of captures. */
 export const MAX_SCREENSHOT_ITEMS = 60;
 
+function routeHash(path: string): string {
+  let hash = 0;
+  for (const char of path) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+  return hash.toString(16).padStart(8, "0").slice(0, 6);
+}
+
 function routeSlug(path: string): string {
   const slug = path
     .replace(/^\/+|\/+$/g, "")
     .replace(/[^a-zA-Z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .toLowerCase();
-  return slug === "" ? "root" : slug;
+  const base = slug === "" ? "root" : slug;
+  // Lossy slugs collide across distinct routes: /设置 and /用户 both
+  // slug to "root", /a_b and /a-b and /A-B all to "a-b". When the slug
+  // does not faithfully represent the path (non-ASCII, underscore, dot,
+  // uppercase, query), suffix a deterministic route hash so ids, file
+  // names and pixel baselines stay distinct. Plain lowercase paths keep
+  // their historical slug (existing baselines keep matching).
+  const faithful = /^\/(?:[a-z0-9-]+(?:\/[a-z0-9-]+)*)?\/?$/.test(path);
+  return faithful ? base : `${base}-${routeHash(path)}`;
 }
 
 export function planScreenshots(input: {
@@ -125,6 +139,7 @@ export function planScreenshots(input: {
   const warnings: string[] = [];
   const items: ScreenshotPlanItem[] = [];
   const seenRoutes = new Set<string>();
+  const seenIds = new Map<string, string>();
   const base = input.baseUrl?.replace(/\/+$/, "");
 
   for (const route of input.routes) {
@@ -159,7 +174,12 @@ export function planScreenshots(input: {
         );
         return { items, warnings };
       }
-      const id = `${routeSlug(route.path)}@${viewport.name}`;
+      let id = `${routeSlug(route.path)}@${viewport.name}`;
+      const idOwner = seenIds.get(id);
+      if (idOwner !== undefined && idOwner !== route.path) {
+        id = `${routeSlug(route.path)}-${routeHash(route.path)}@${viewport.name}`;
+      }
+      seenIds.set(id, route.path);
       items.push({
         id,
         routePath: route.path,

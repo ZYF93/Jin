@@ -1,12 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import type { BrowserAssertion, ImplementationCheck } from "../../../shared/ledger/types";
 import { validateShellCommand } from "../agent/shell";
-import { buildSandboxEnv, wrapSandboxedCommand } from "../agent/sandbox";
+import { buildSandboxEnv, isDangerousEnvName, wrapSandboxedCommand } from "../agent/sandbox";
 import {
   runBrowserVerify,
   serveStaticDirectory,
@@ -32,8 +32,11 @@ import { judgeScreenshot, type VisionJudge } from "./vision-judge";
 import {
   buildVisionVerifyInput,
   DEFAULT_VIEWPORTS,
+  MAX_SCREENSHOT_ITEMS,
   planScreenshots,
+  TABLET_VIEWPORT,
   type ScreenshotPlanItem,
+  type ViewportPreset,
 } from "./visual-verify";
 
 /**
@@ -83,10 +86,11 @@ import {
  *   (default `.jin/frontend-verify-baselines`), and baselines are only
  *   (re)written on explicit update (`pixelBaseline.update` or
  *   `JIN_UPDATE_PIXEL_BASELINES=1`), never auto-created by a verify run.
- * - `startCommand` under sandbox mode drops network/filesystem isolation
+ * - `startCommand` under sandbox mode drops ONLY network isolation
  *   (the browser sits outside the sandbox, so an isolated server's
  *   loopback is unreachable — see frontend-config `assessLoopbackAccess`);
- *   the env whitelist/redirect stays, and the detail says so.
+ *   filesystem write prevention, credential read masking and the env
+ *   whitelist/redirect stay, and the detail reports the levels achieved.
  */
 
 export interface FrontendVerifyOptions {
@@ -243,8 +247,10 @@ function hasIndexHtml(dir: string): boolean {
 /**
  * Find servable build output in the workspace: explicit `bundleDir` first
  * (an explicit dir that is missing or has no index.html is an error, not a
- * silent fallback), then root `dist`/`build`/`out`, then the same next to
- * each changed frontend file's ancestors (monorepo package output).
+ * silent fallback), then `dist`/`build`/`out` next to each changed file's
+ * ancestors, NEAREST ancestor first, root last. Root-first search served a
+ * stale root `dist/` for a monorepo package change even when the package's
+ * own fresh output existed beside the changed file.
  */
 export function findBuildOutput(input: {
   workspaceRoot: string;
@@ -278,7 +284,7 @@ export function findBuildOutput(input: {
     }
     return { dir: absolute, searched };
   }
-  const bases: string[] = [""];
+  const bases: string[] = [];
   for (const changed of input.changedPaths) {
     let dir = dirname(changed.replace(/\\/g, "/"));
     while (dir && dir !== ".") {
@@ -286,6 +292,9 @@ export function findBuildOutput(input: {
       dir = dirname(dir);
     }
   }
+  // Nearest enclosing directory first (deepest), root ("") last.
+  bases.sort((a, b) => b.split("/").length - a.split("/").length);
+  bases.push("");
   for (const base of bases) {
     for (const name of BUILD_OUTPUT_DIRS) {
       const relativeDir = base ? `${base}/${name}` : name;
@@ -418,6 +427,16 @@ async function startConfiguredServer(input: {
     port = await freePort();
     baseUrl = `http://127.0.0.1:${port}`;
   }
+  // If something already answers at the target before we spawn, it is a
+  // server Jin did not start (the user's other dev server, stale code);
+  // verifying against it would attribute its pages to the new code.
+  if ((await probeHttp(`${baseUrl}/`)) !== null) {
+    throw new Error(
+      `${baseUrl} already answers HTTP before \`${input.command}\` was launched; ` +
+        "refusing to verify against a server Jin did not start. Stop it, or drop " +
+        "startCommand and keep only baseUrl if that server really serves the current code.",
+    );
+  }
   const invocation = shellInvocation(input.command);
   const env: NodeJS.ProcessEnv = {
     ...input.env,
@@ -426,7 +445,25 @@ async function startConfiguredServer(input: {
     JIN_VERIFY_PORT: String(port),
     BROWSER: "none",
   };
-  const child = spawn(invocation.executable, invocation.args, {
+  // Sandbox: keep filesystem write prevention + credential read masking
+  // and drop only network isolation (the browser sits outside the
+  // sandbox and must reach the server's loopback). Previously the whole
+  // wrap was dropped, so startCommand — arbitrary project code — ran
+  // with full filesystem access while the toggle said sandbox ON.
+  let executable = invocation.executable;
+  let args = invocation.args;
+  let sandboxLevels = "";
+  if (input.sandbox) {
+    const wrapped = wrapSandboxedCommand(executable, args, input.workspaceRoot, {
+      allowNetwork: true,
+    });
+    executable = wrapped.executable;
+    args = wrapped.args;
+    sandboxLevels =
+      ` Sandbox: network=${wrapped.networkIsolation} (allowed for loopback), ` +
+      `filesystem=${wrapped.filesystemIsolation}, reads=${wrapped.readIsolation}.`;
+  }
+  const child = spawn(executable, args, {
     cwd: input.workspaceRoot,
     env,
     stdio: ["ignore", "pipe", "pipe"],
@@ -448,10 +485,7 @@ async function startConfiguredServer(input: {
     exitCode = exitCode ?? -1;
   });
   const stop = (): void => killTree(child);
-  const sandboxNote = input.sandbox
-    ? " Sandbox env whitelist kept, but network/filesystem isolation dropped for this server " +
-      "process so the browser (outside the sandbox) can reach its loopback."
-    : "";
+  const sandboxNote = sandboxLevels;
   const deadline = Date.now() + input.timeoutMs;
   try {
     for (;;) {
@@ -467,25 +501,6 @@ async function startConfiguredServer(input: {
           stop,
         };
       }
-      // A dev server that ignores PORT prints its real address; adopt a
-      // printed loopback port that answers (only when baseUrl was not
-      // configured — a configured baseUrl is the contract).
-      if (!input.configuredBaseUrl) {
-        for (const match of output.matchAll(/(?:localhost|127\.0\.0\.1):(\d{2,5})\b/g)) {
-          const discovered = Number(match[1]);
-          if (!discovered || discovered === port || discovered > 65_535) continue;
-          const candidate = `http://127.0.0.1:${discovered}`;
-          if ((await probeHttp(`${candidate}/`)) !== null) {
-            return {
-              baseUrl: candidate,
-              detail:
-                `\`${input.command}\` ignored injected PORT=${port} and printed ${candidate}, ` +
-                `which answers HTTP; verifying against it.${sandboxNote}`,
-              stop,
-            };
-          }
-        }
-      }
       if (exitCode !== undefined) {
         throw new Error(
           `\`${input.command}\` exited (code ${exitCode ?? "killed"}) before answering HTTP at ${baseUrl}.` +
@@ -493,8 +508,21 @@ async function startConfiguredServer(input: {
         );
       }
       if (Date.now() >= deadline) {
+        const printed = [
+          ...new Set(
+            [...output.matchAll(/(?:localhost|127\.0\.0\.1):(\d{2,5})\b/g)].map(
+              (match) => match[1],
+            ),
+          ),
+        ].filter((candidate) => Number(candidate) !== port);
         throw new Error(
           `\`${input.command}\` did not answer HTTP at ${baseUrl} within ${input.timeoutMs}ms.` +
+            (printed.length > 0
+              ? ` It printed loopback port(s) ${printed.join(", ")} instead of using the injected ` +
+                `PORT=${port}; Jin does not adopt printed ports (they may belong to another ` +
+                "server). Make the command honour $PORT (e.g. --port $PORT --strictPort) or set " +
+                "baseUrl to the address it actually serves."
+              : "") +
             (output.trim() ? `\n${output.trim().slice(-2_000)}` : ""),
         );
       }
@@ -511,10 +539,12 @@ interface BrowserRun {
   visionItem: ScreenshotPlanItem;
 }
 
+const ALL_VIEWPORTS: readonly ViewportPreset[] = [...DEFAULT_VIEWPORTS, TABLET_VIEWPORT];
+
 function visionItemFor(assertion: BrowserAssertion, viewportName: string): ScreenshotPlanItem {
   const plan = planScreenshots({
     routes: [{ path: assertion.route }],
-    viewports: DEFAULT_VIEWPORTS.filter((preset) => preset.name === viewportName),
+    viewports: ALL_VIEWPORTS.filter((preset) => preset.name === viewportName),
   });
   const item = plan.items[0];
   if (item) return item;
@@ -616,23 +646,87 @@ export async function runFrontendVerify(
     auth = { mode: config.auth.mode, material: resolved.material };
     if (resolved.material.length >= 4) secrets.push(resolved.material);
   }
+  // Scrub fragments, not just whole values: a cookie header
+  // "session=abc; theme=dark" leaks as just "abc" in a DOM/console
+  // artifact, a Bearer token leaks without the prefix, and either may
+  // appear URL-encoded. Collect every plausible fragment >= 6 chars.
+  const secretFragments = new Set<string>();
+  for (const secret of secrets) {
+    secretFragments.add(secret);
+    for (const part of secret.split(/[;,\s]+/)) {
+      const value = part.includes("=") ? part.slice(part.indexOf("=") + 1) : part;
+      if (value.length >= 6) secretFragments.add(value);
+      if (part.length >= 6) secretFragments.add(part);
+    }
+    try {
+      const encoded = encodeURIComponent(secret);
+      if (encoded !== secret) secretFragments.add(encoded);
+    } catch {
+      // unencodable secret: whole-value scrub still applies
+    }
+  }
   const scrub = (text: string): string => {
     let out = text;
-    for (const secret of secrets) out = out.split(secret).join("[redacted]");
+    // Longest first so whole values redact before their fragments.
+    for (const secret of [...secretFragments].sort((a, b) => b.length - a.length)) {
+      out = out.split(secret).join("[redacted]");
+    }
     return out;
   };
   const finish = (result: ImplementationCheck[]): ImplementationCheck[] =>
-    result.map((check) => ({ ...check, detail: scrub(check.detail) }));
+    result.map((check) => ({ ...check, name: scrub(check.name), detail: scrub(check.detail) }));
+  // Auth material must not reach artifacts on disk either: console/DOM/
+  // text artifacts are scrubbed in place after the browser run.
+  // Screenshots cannot be scrubbed — they may show authenticated content
+  // and are evidence for the user, never uploaded by this stage.
+  const scrubArtifacts = (dir: string): void => {
+    if (secretFragments.size === 0) return;
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      const path = join(dir, name);
+      try {
+        const stat = statSync(path);
+        if (stat.isDirectory()) {
+          scrubArtifacts(path);
+          continue;
+        }
+        if (!stat.isFile() || stat.size > 4 * 1024 * 1024) continue;
+        if (!/\.(?:txt|log|json|html|htm|xml|md|csv)$/i.test(name)) continue;
+        const text = readFileSync(path, "utf8");
+        const scrubbed = scrub(text);
+        if (scrubbed !== text) writeFileSync(path, scrubbed, "utf8");
+      } catch {
+        // Artifact vanished/unreadable: nothing to scrub.
+      }
+    }
+  };
 
   // Command environment: sandbox whitelist when sandboxing (profile values
   // the config explicitly declares are then applied on top — that opt-in is
   // the point of the profile), otherwise the process env plus the profile.
   const commandEnv = (): NodeJS.ProcessEnv => {
     const forced = { CI: "1", NO_COLOR: "1", FORCE_COLOR: "0" };
+    // Profile values are an explicit opt-in (the app may need its API
+    // key), but they must not override the sandbox redirect or inject
+    // execution hooks (LD_PRELOAD, NODE_OPTIONS, GIT_DIR, PATH, HOME…),
+    // and the browser auth material itself never enters a command env.
+    const safeProfile = Object.fromEntries(
+      Object.entries(profileEnv).filter(
+        ([key, value]) =>
+          !isDangerousEnvName(key) &&
+          !(config && key === config.auth.envVar) &&
+          !(auth && value === auth.material),
+      ),
+    );
     if (options.sandbox) {
-      return { ...buildSandboxEnv(options.workspaceRoot, process.env, forced), ...profileEnv };
+      return { ...buildSandboxEnv(options.workspaceRoot, process.env, forced), ...safeProfile };
     }
-    return { ...process.env, ...forced, ...profileEnv };
+    return { ...process.env, ...forced, ...safeProfile };
   };
 
   const bundleCheck = (): ImplementationCheck | null => {
@@ -696,20 +790,54 @@ export async function runFrontendVerify(
     }
   }
 
-  // Assemble browser runs: plan assertions first (hard gate), then config
-  // routes they do not cover, then the default runtime route.
+  // Assemble browser runs: plan assertions first (hard gate), then the
+  // parts of config routes they do NOT cover, then the default runtime
+  // route. A config route is covered only per-viewport: an assertion
+  // pinned to desktop does not cover the config route's mobile run, and
+  // config expectText is merged into same-route assertion runs instead
+  // of being dropped with the route.
+  const configExpectText = new Map<string, string[]>();
+  for (const route of config?.routes ?? []) {
+    if (route.expectText && route.expectText.length > 0) {
+      configExpectText.set(route.path, [...route.expectText]);
+    }
+  }
+  const withConfigExpectText = (assertion: BrowserAssertion): BrowserAssertion => {
+    const expected = configExpectText.get(assertion.route) ?? [];
+    if (expected.length === 0) return assertion;
+    const present = new Set(
+      (assertion.steps ?? [])
+        .filter((step) => step.action === "expect-text")
+        .map((step) => ("text" in step ? step.text : "")),
+    );
+    const missing = expected.filter((text) => !present.has(text));
+    if (missing.length === 0) return assertion;
+    return {
+      ...assertion,
+      steps: [
+        ...(assertion.steps ?? []),
+        ...missing.map((text) => ({ action: "expect-text" as const, text })),
+      ],
+    };
+  };
   const runs: BrowserRun[] = [];
-  for (const assertion of browserAssertions) {
+  const assertionViewportsByRoute = new Map<string, Set<string>>();
+  for (const rawAssertion of browserAssertions) {
+    const assertion = withConfigExpectText(rawAssertion);
+    const covered = assertionViewportsByRoute.get(assertion.route) ?? new Set<string>();
+    assertionViewportsByRoute.set(assertion.route, covered);
     if (assertion.viewport) {
-      const name =
-        assertion.viewport.width === 390 && assertion.viewport.height === 844
-          ? "mobile"
-          : assertion.viewport.width === 1440 && assertion.viewport.height === 900
-            ? "desktop"
-            : `${assertion.viewport.width}x${assertion.viewport.height}`;
+      const preset = ALL_VIEWPORTS.find(
+        (candidate) =>
+          candidate.width === assertion.viewport!.width &&
+          candidate.height === assertion.viewport!.height,
+      );
+      const name = preset?.name ?? `${assertion.viewport.width}x${assertion.viewport.height}`;
+      if (preset) covered.add(preset.name);
       runs.push({ assertion, visionItem: visionItemFor(assertion, name) });
     } else {
       for (const preset of DEFAULT_VIEWPORTS) {
+        covered.add(preset.name);
         const withViewport: BrowserAssertion = {
           ...assertion,
           viewport: { width: preset.width, height: preset.height },
@@ -721,14 +849,38 @@ export async function runFrontendVerify(
       }
     }
   }
-  const coveredRoutes = new Set(browserAssertions.map((assertion) => assertion.route));
-  const configRoutes = (config?.routes ?? []).filter((route) => !coveredRoutes.has(route.path));
-  const runtimeRoutes =
-    configRoutes.length > 0 ? configRoutes : browserAssertions.length === 0 ? [{ path: "/" }] : [];
-  if (runtimeRoutes.length > 0) {
-    const plan = planScreenshots({ routes: runtimeRoutes, viewports: DEFAULT_VIEWPORTS });
+  const runtimeRoutes: Array<{
+    route: { path: string; name?: string; expectText?: readonly string[] };
+    viewports: ViewportPreset[];
+  }> = [];
+  for (const route of config?.routes ?? []) {
+    const desired =
+      route.viewports && route.viewports.length > 0
+        ? ALL_VIEWPORTS.filter((preset) => route.viewports!.includes(preset.name))
+        : [...DEFAULT_VIEWPORTS];
+    const unknown = (route.viewports ?? []).filter(
+      (name) => !ALL_VIEWPORTS.some((preset) => preset.name === name),
+    );
+    for (const name of unknown) {
+      checks.push({
+        name: "frontend verify routes",
+        status: "fail",
+        detail: `route ${route.path}: unknown viewport "${name}" in .jin/frontend-verify.json; that capture did not run`,
+      });
+    }
+    const covered = assertionViewportsByRoute.get(route.path) ?? new Set<string>();
+    const uncovered = desired.filter((preset) => !covered.has(preset.name));
+    if (uncovered.length > 0) runtimeRoutes.push({ route, viewports: uncovered });
+  }
+  if ((config?.routes ?? []).length === 0 && browserAssertions.length === 0) {
+    runtimeRoutes.push({ route: { path: "/" }, viewports: [...DEFAULT_VIEWPORTS] });
+  }
+  for (const { route, viewports } of runtimeRoutes) {
+    const plan = planScreenshots({ routes: [route], viewports });
     for (const warning of plan.warnings) {
-      checks.push({ name: "frontend verify routes", status: "skip", detail: warning });
+      // A dropped route/viewport is not a skip that can ride along with
+      // passes: the configured coverage did not happen.
+      checks.push({ name: "frontend verify routes", status: "fail", detail: warning });
     }
     for (const item of plan.items) {
       runs.push({
@@ -748,6 +900,35 @@ export async function runFrontendVerify(
         },
         visionItem: item,
       });
+    }
+  }
+  if (runs.length > MAX_SCREENSHOT_ITEMS) {
+    checks.push({
+      name: "frontend verify routes",
+      status: "fail",
+      detail:
+        `${runs.length} browser runs planned, over the ${MAX_SCREENSHOT_ITEMS}-capture cap; ` +
+        "trim routes/assertions in the plan or .jin/frontend-verify.json instead of silently dropping coverage",
+    });
+    runs.length = MAX_SCREENSHOT_ITEMS;
+  }
+  // Slug collisions across runs (/a-b vs /a/b) would share a vision id,
+  // screenshot name and pixel baseline; disambiguate by route hash.
+  const seenVisionIds = new Map<string, string>();
+  for (const run of runs) {
+    const owner = seenVisionIds.get(run.visionItem.id);
+    if (owner === undefined) {
+      seenVisionIds.set(run.visionItem.id, run.visionItem.routePath);
+    } else if (owner !== run.visionItem.routePath) {
+      let hash = 0;
+      for (const char of run.visionItem.routePath) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+      const suffix = hash.toString(16).padStart(8, "0").slice(0, 6);
+      run.visionItem = {
+        ...run.visionItem,
+        id: `${run.visionItem.id}-${suffix}`,
+        fileName: `${run.visionItem.id}-${suffix}.png`,
+      };
+      seenVisionIds.set(run.visionItem.id, run.visionItem.routePath);
     }
   }
 
@@ -841,6 +1022,7 @@ export async function runFrontendVerify(
       driverFactory: options.driverFactory,
       ...(auth ? { auth } : {}),
     });
+    scrubArtifacts(artifactDir);
     // Visual layer per capture: vision judging (when a judge is wired)
     // and pixel-baseline compare/update (when configured). Sequential:
     // baseline manifest writes must not race each other.
@@ -863,6 +1045,12 @@ export async function runFrontendVerify(
         }
       }
     }
+    // Pixel baseline UPDATES are deferred until every browser/vision
+    // verdict is known: blessing one route's screenshot into the real
+    // project while another route (or the vision judge) failed would
+    // record a baseline for code that never passed verification.
+    const pendingPixelUpdates: Array<{ run: BrowserRun; png: Uint8Array }> = [];
+    let visionFailed = false;
     for (const [index, check] of browserChecks.entries()) {
       const run = runs[index];
       if (!run) {
@@ -893,23 +1081,23 @@ export async function runFrontendVerify(
         }
       }
       if (wantVision) {
-        checks.push(
-          png
-            ? await judgeScreenshot({
-                judge: options.visionJudge!,
-                item: run.visionItem,
-                imagePng: png,
-                criteria: options.visionCriteria,
-                signal: options.signal,
-              })
-            : {
-                name: `visual:${run.visionItem.id}`,
-                status: "fail",
-                detail:
-                  `${run.visionItem.fileName}: no screenshot artifact was captured, so the ` +
-                  "vision judge had nothing to judge (failed closed)",
-              },
-        );
+        const verdict: ImplementationCheck = png
+          ? await judgeScreenshot({
+              judge: options.visionJudge!,
+              item: run.visionItem,
+              imagePng: png,
+              criteria: options.visionCriteria,
+              signal: options.signal,
+            })
+          : {
+              name: `visual:${run.visionItem.id}`,
+              status: "fail",
+              detail:
+                `${run.visionItem.fileName}: no screenshot artifact was captured, so the ` +
+                "vision judge had nothing to judge (failed closed)",
+            };
+        if (verdict.status === "fail") visionFailed = true;
+        checks.push(verdict);
       }
       if (wantPixel && pixelDir) {
         if (!png) {
@@ -919,20 +1107,7 @@ export async function runFrontendVerify(
             detail: `${run.visionItem.id}: no screenshot artifact was captured; pixel comparison did not run`,
           });
         } else if (pixelUpdate) {
-          const entry = await updatePixelBaseline({
-            dir: pixelDir,
-            item: run.visionItem,
-            png,
-            environment: options.pixelBaseline?.environment,
-          });
-          checks.push({
-            name: `pixel:${run.visionItem.id}`,
-            status: "pass",
-            detail:
-              `${run.visionItem.id}: pixel baseline updated at ${join(pixelDir, entry.file)} ` +
-              `(sha256 ${entry.sha256}, ${entry.environment}); commit the baseline dir — ` +
-              "this run recorded the baseline instead of comparing against it",
-          });
+          pendingPixelUpdates.push({ run, png });
         } else {
           checks.push(
             await comparePixelBaseline({
@@ -946,6 +1121,41 @@ export async function runFrontendVerify(
             }),
           );
         }
+      }
+    }
+    if (pendingPixelUpdates.length > 0 && pixelDir) {
+      const blockers = [
+        ...browserChecks
+          .filter((check) => check.status !== "pass")
+          .map((check) => `${check.name} ${check.status}`),
+        ...(visionFailed ? ["vision judge failed"] : []),
+      ];
+      for (const pending of pendingPixelUpdates) {
+        if (blockers.length > 0) {
+          checks.push({
+            name: `pixel:${pending.run.visionItem.id}`,
+            status: "fail",
+            detail:
+              `${pending.run.visionItem.id}: pixel baseline NOT updated — verification did not ` +
+              `pass (${blockers.join(", ")}); a failed run's screenshot must not be blessed ` +
+              "as the baseline in the real project. Fix the failure and re-run the explicit update.",
+          });
+          continue;
+        }
+        const entry = await updatePixelBaseline({
+          dir: pixelDir,
+          item: pending.run.visionItem,
+          png: pending.png,
+          environment: options.pixelBaseline?.environment,
+        });
+        checks.push({
+          name: `pixel:${pending.run.visionItem.id}`,
+          status: "pass",
+          detail:
+            `${pending.run.visionItem.id}: pixel baseline updated at ${join(pixelDir, entry.file)} ` +
+            `(sha256 ${entry.sha256}, ${entry.environment}); commit the baseline dir — ` +
+            "this run recorded the baseline instead of comparing against it",
+        });
       }
     }
     const bundle = bundleCheck();

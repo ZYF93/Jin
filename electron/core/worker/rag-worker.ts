@@ -45,6 +45,13 @@ export interface RagWorkerOptions {
   /** Test/override hook: explicit worker bundle path. */
   workerPath?: string;
   onFallback?: (reason: string) => void;
+  /**
+   * Per-request timeout override (ms). Defaults: init 30s, search/plan
+   * 120s (first BGE load), update 15min (large first index). A timeout
+   * terminates the worker and enters fallback: a hung ONNX session must
+   * not leave every later request pending forever.
+   */
+  requestTimeoutMs?: number;
 }
 
 interface Pending {
@@ -61,6 +68,8 @@ class WorkerRagClient implements RagClient {
   private cachedStatus: RagVectorizerStatus;
   private disposed = false;
   private ready: Promise<void> = Promise.resolve();
+  /** Client-side request queue: timeouts start at dispatch, not enqueue. */
+  private queue: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly options: RagWorkerOptions) {
     const status = bgeModelStatus();
@@ -126,13 +135,47 @@ class WorkerRagClient implements RagClient {
     this.options.onFallback?.(reason);
   }
 
+  private timeoutFor(kind: string): number {
+    if (this.options.requestTimeoutMs !== undefined) return this.options.requestTimeoutMs;
+    if (kind === "rag-init") return 30_000;
+    if (kind === "rag-update") return 15 * 60_000;
+    return 120_000;
+  }
+
   private request(kind: string, payload: Record<string, unknown>): Promise<unknown> {
+    const run = this.queue.catch(() => undefined).then(() => this.dispatch(kind, payload));
+    this.queue = run;
+    return run;
+  }
+
+  private dispatch(kind: string, payload: Record<string, unknown>): Promise<unknown> {
+    if (this.disposed) return Promise.reject(new Error("rag worker disposed"));
     if (this.fallback || !this.worker) {
       return Promise.reject(new Error(this.fallbackReason ?? "rag worker unavailable"));
     }
     const id = this.nextId++;
+    const timeoutMs = this.timeoutFor(kind);
     return new Promise<unknown>((resolvePromise, rejectPromise) => {
-      this.pending.set(id, { resolve: resolvePromise, reject: rejectPromise });
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        const reason = `rag worker ${kind} timed out after ${timeoutMs}ms`;
+        // The worker may be wedged inside ONNX; terminate it and serve
+        // later requests from the in-process fallback instead of
+        // queueing behind a request that will never answer.
+        this.enterFallback(reason);
+        rejectPromise(new Error(reason));
+      }, timeoutMs);
+      timer.unref?.();
+      this.pending.set(id, {
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolvePromise(value);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          rejectPromise(error);
+        },
+      });
       this.worker?.postMessage({ id, kind, ...payload });
     });
   }

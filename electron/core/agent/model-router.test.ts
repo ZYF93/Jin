@@ -81,6 +81,44 @@ describe("routeModel", () => {
     expect(decision.model).toBe("mini");
   });
 
+  it("treats half-priced and unknown-context candidates as unknown, not free/infinite", () => {
+    const halfPriced: ModelCandidate = {
+      model: "half",
+      tier: "cheap",
+      rates: { inputPerMillion: 0, outputPerMillion: 5 },
+      contextWindow: 128_000,
+    };
+    // Explicit zero input is a deliberate price, so this one IS known.
+    expect(
+      estimateCallCostUsd(halfPriced, {
+        estimatedPromptTokens: 1000,
+        estimatedCompletionTokens: 1000,
+      }).priceKnown,
+    ).toBe(true);
+    const mystery: ModelCandidate = { model: "no-such-model-xyz", tier: "cheap" };
+    const decision = routeModel([mystery, CANDIDATES[2]], {
+      kind: "summary",
+      estimatedPromptTokens: 10_000,
+      estimatedCompletionTokens: 1_000,
+    });
+    // Unknown context cannot verify the fit, so the known candidate wins
+    // and the mystery model is not silently treated as free + infinite.
+    expect(decision.model).toBe("mini");
+    expect(decision.priceKnown).toBe(true);
+    expect(decision.contextKnown).toBe(true);
+    const onlyMystery = routeModel([mystery], {
+      kind: "summary",
+      estimatedPromptTokens: 10_000,
+      estimatedCompletionTokens: 1_000,
+      remainingBudgetUsd: 0.0001,
+    });
+    expect(onlyMystery.priceKnown).toBe(false);
+    expect(onlyMystery.contextKnown).toBe(false);
+    expect(onlyMystery.meetsFloor).toBe(false);
+    expect(onlyMystery.overBudget).toBe(false);
+    expect(onlyMystery.reason).toContain("strongest available");
+  });
+
   it("estimates prompt-cache savings only with a cache rate", () => {
     const withCache = estimateCallCostUsd(CANDIDATES[0], {
       estimatedPromptTokens: 100_000,

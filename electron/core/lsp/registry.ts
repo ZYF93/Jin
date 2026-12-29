@@ -44,6 +44,10 @@ function bundledTypeScriptSpec(): LanguageServerSpec | null {
     extensions: [".ts", ".tsx", ".js", ".jsx"],
     commands: [nodeBinary],
     args: [cli],
+    // In the packaged app process.execPath is the Electron binary, not
+    // Node: without ELECTRON_RUN_AS_NODE it would launch a second Jin
+    // window instead of running the language server script.
+    ...(process.versions.electron ? { env: { ELECTRON_RUN_AS_NODE: "1" } } : {}),
     installHint: "Bundled with Jin — no install required.",
     source: "bundled",
     entryPath: cli,

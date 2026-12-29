@@ -371,7 +371,18 @@ describe("frontend runtime evidence gate", () => {
     expect(frontendEvidenceCheck(["src/a.ts"], [pass("test")])).toBe(null);
     expect(frontendEvidenceCheck(["src/App.tsx"], [pass("build")])).toBe(null);
     expect(frontendEvidenceCheck(["src/App.tsx"], [pass("packages/ui: build:web")])).toBe(null);
-    expect(frontendEvidenceCheck(["src/App.tsx"], [pass("smoke: startup")])).toBe(null);
+    expect(
+      frontendEvidenceCheck(
+        ["src/App.tsx"],
+        [
+          {
+            name: "smoke: startup",
+            status: "pass",
+            detail: "HTTP GET / on 127.0.0.1:5173 answered 200.",
+          },
+        ],
+      ),
+    ).toBe(null);
     expect(frontendEvidenceCheck(["src/App.tsx"], [pass("assertion: $ pnpm build (exit 0)")])).toBe(
       null,
     );
@@ -399,5 +410,28 @@ describe("frontend runtime evidence gate", () => {
     expect(check?.status).toBe("skip");
     expect(check?.detail).toContain("design-only mock");
     expect(frontendEvidenceWaiver(["Waive the migration step"])).toBeUndefined();
+  });
+
+  it("does not count name-only evidence or negated waivers", () => {
+    // build:docs / arbitrary labelled build / echo assertion / liveness smoke
+    expect(hasFrontendRuntimeEvidence([pass("build:docs")])).toBe(false);
+    expect(hasFrontendRuntimeEvidence([pass("constraint: build")])).toBe(false);
+    expect(hasFrontendRuntimeEvidence([pass("assertion: $ echo build (exit 0)")])).toBe(false);
+    expect(hasFrontendRuntimeEvidence([pass("assertion: $ true (exit 0)")])).toBe(false);
+    expect(
+      hasFrontendRuntimeEvidence([
+        { name: "smoke: startup", status: "pass", detail: "stayed alive; No HTTP answer" },
+      ]),
+    ).toBe(false);
+    expect(hasFrontendRuntimeEvidence([pass("browser: / @desktop")])).toBe(true);
+    for (const negated of [
+      "Do not waive frontend runtime evidence",
+      "Frontend runtime evidence must not be waived",
+      "不豁免前端运行证据",
+      "禁止豁免 UI 运行证据",
+    ]) {
+      expect(frontendEvidenceWaiver([negated])).toBeUndefined();
+    }
+    expect(frontendEvidenceWaiver(["豁免前端运行证据：纯设计稿，无构建"])).toContain("豁免");
   });
 });

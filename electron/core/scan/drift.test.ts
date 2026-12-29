@@ -119,6 +119,56 @@ describe("assessArchitectureDrift", () => {
     expect(drift.recommendation).toBe("full");
   });
 
+  it("covers secondary metadata.files and does not major-flag covered movement", () => {
+    const multi: Record<string, ArchNode> = {
+      mod: node({ id: "mod", level: "L0", kind: "module" }),
+      card: node({
+        id: "card",
+        parentId: "mod",
+        file: "src/ui/Card.tsx",
+        symbol: "useCard",
+        metadata: { files: ["src/ui/Card.tsx", "src/hooks/useCard.ts"] },
+      }),
+    };
+    const current: ScanManifest = {
+      "src/ui/Card.tsx": entry({ exports: ["Card"], title: "Card" }),
+      "src/hooks/useCard.ts": entry({ exports: ["useCard"], title: "useCard" }),
+    };
+    const drift = assessArchitectureDrift({
+      nodes: multi,
+      previousManifest: current,
+      currentManifest: current,
+    });
+    expect(drift.uncoveredFiles).toEqual([]);
+    expect(drift.missingSymbols).toEqual([]);
+    expect(drift.severity).toBe("fresh");
+    // 30 covered files changed structurally: scope, not major drift.
+    const many: ScanManifest = {};
+    const manyNodes: Record<string, ArchNode> = {};
+    for (let i = 0; i < 30; i += 1) {
+      many[`src/f${i}.ts`] = entry({ exports: [`f${i}`, "extra"], title: `f${i}` });
+      manyNodes[`n${i}`] = node({ id: `n${i}`, file: `src/f${i}.ts`, symbol: `f${i}` });
+    }
+    const previous: ScanManifest = {};
+    for (let i = 0; i < 30; i += 1)
+      previous[`src/f${i}.ts`] = entry({ exports: [`f${i}`], title: `f${i}` });
+    const moved = assessArchitectureDrift({
+      nodes: manyNodes,
+      previousManifest: previous,
+      currentManifest: many,
+    });
+    expect(moved.severity).toBe("fresh");
+    expect(moved.manifest.changedFiles).toHaveLength(30);
+  });
+
+  it("manifest diff ignores duplicate exports and derived title/responsibility", () => {
+    const diff = diffScanManifests(
+      { "src/a.ts": entry({ exports: ["a", "a"], title: "old", responsibility: "does x" }) },
+      { "src/a.ts": entry({ exports: ["a"], title: "new", responsibility: "" }) },
+    );
+    expect(diff.changedFiles).toEqual([]);
+    expect(diff.unchangedFiles).toBe(1);
+  });
   it("does not warn before any graph exists", () => {
     const drift = assessArchitectureDrift({
       nodes: {},

@@ -121,4 +121,45 @@ describe("checkpoint v2", { timeout: 15_000 }, () => {
     roots.push(plain);
     expect(await createCheckpoint(plain)).toBeNull();
   });
+
+  it("forged v2 trailer does not delete files; index snapshot is a pinned parent", async () => {
+    const root = makeRepo();
+    const hash = await createCheckpoint(root, "jin: test");
+    expect(hash).toBeTruthy();
+    // Index snapshot is reachable from the checkpoint (parent), not just
+    // named in a trailer, so gc cannot collect it separately.
+    const parents = git(root, ["log", "-1", "--format=%P", hash as string])
+      .trim()
+      .split(/\s+/);
+    expect(parents.length).toBeGreaterThanOrEqual(2);
+    // Forge a v2-looking commit by hand.
+    writeFileSync(join(root, "src", "a.ts"), "export const a = 9;\n", "utf8");
+    git(root, ["add", "src/a.ts"]);
+    const tree = git(root, ["write-tree"]).trim();
+    const forged = git(root, [
+      "commit-tree",
+      tree,
+      "-m",
+      "fake\n\nJin-Checkpoint: v2\nJin-Checkpoint-Prefix: \n",
+    ]).trim();
+    writeFileSync(join(root, "mine.txt"), "keep me\n", "utf8");
+    const result = await restoreCheckpoint(root, forged);
+    expect(existsSync(join(root, "mine.txt"))).toBe(true);
+    expect(result.deleted).toBe(0);
+    expect(result.warnings.join(" ")).toMatch(/not pinned/);
+  });
+
+  it("restore never deletes a credential file made non-ignored after capture", async () => {
+    const root = makeRepo();
+    writeFileSync(join(root, ".gitignore"), "*.log\n.env\n", "utf8");
+    const hash = await createCheckpoint(root, "jin: test");
+    // Implementation un-ignores .env and the user has a real one.
+    writeFileSync(join(root, ".gitignore"), "*.log\n", "utf8");
+    writeFileSync(join(root, ".env"), "REAL_SECRET=1\n", "utf8");
+    writeFileSync(join(root, "created.ts"), "export {};\n", "utf8");
+    const result = await restoreCheckpoint(root, hash as string);
+    expect(existsSync(join(root, ".env"))).toBe(true);
+    expect(existsSync(join(root, "created.ts"))).toBe(false);
+    expect(result.warnings.join(" ")).toMatch(/credential file/);
+  });
 });

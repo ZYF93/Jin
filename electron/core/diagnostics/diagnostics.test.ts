@@ -28,6 +28,43 @@ describe("diagnostics bundle", () => {
     expect(diagnosticsFileName(new Date("2026-12-28T01:02:03Z"))).toContain("jin-diagnostics-2026");
   });
 
+  it("scrubs url credentials, cookies, jwt, innocuous custom headers, other homes", () => {
+    const bundle = buildDiagnosticsBundle({
+      generatedAt: "2026-12-28T00:00:00Z",
+      appVersion: "0.0.0",
+      packaged: true,
+      platform: "linux",
+      arch: "x64",
+      versions: {},
+      settings: {
+        provider: {
+          baseUrl: "https://user:p4ssw0rd@api.example.com/v1?api_key=querysecret123",
+          customHeaders: { "X-Custom": "innocuous-token-value" },
+          cookie: "session=cookievalue123",
+        },
+      },
+      homeDir: "/home/tester",
+      logTails: [
+        {
+          name: "x.log",
+          text: "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123 at /home/colleague/secret.txt and C:\\Users\\other\\file",
+        },
+      ],
+    });
+    const text = JSON.stringify(bundle);
+    for (const leaked of [
+      "p4ssw0rd",
+      "querysecret123",
+      "innocuous-token-value",
+      "cookievalue123",
+      "signaturepart123",
+      "colleague",
+      "other",
+    ]) {
+      expect(text).not.toContain(leaked);
+    }
+  });
+
   it("scrubs free text and truncates deep structures", () => {
     expect(scrubText("Bearer abcdefgh1234")).toBe("[redacted]");
     expect(redactValue({ a: { b: { c: 1 } } })).toEqual({ a: { b: { c: 1 } } });

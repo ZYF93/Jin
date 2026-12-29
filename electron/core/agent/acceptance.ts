@@ -287,6 +287,59 @@ export async function reviewProposalAcceptance(input: {
     const assertions = intentAssertions(input.intent);
     const browserAssertions = intentBrowserAssertions(input.intent);
     if (assertions.length > 0 || browserAssertions.length > 0) {
+      // Assertions-only is a pass only when the deterministic stage
+      // actually ran them: enough passing assertion/browser checks and
+      // no skipped one. A skip (no build output, no driver) or a stage
+      // that never produced the checks must not be reported as passed.
+      const assertionChecks = runtimeChecks.filter((check) => check.name.startsWith("assertion:"));
+      const browserChecks = runtimeChecks.filter((check) => check.name.startsWith("browser:"));
+      const skipped = [...assertionChecks, ...browserChecks].filter(
+        (check) => check.status === "skip",
+      );
+      const assertionPasses = assertionChecks.filter((check) => check.status === "pass").length;
+      // Per-assertion matching, not a raw count: config-route browser
+      // passes must not stand in for a plan assertion that never ran.
+      const browserPasses = browserAssertions.filter((assertion) =>
+        browserChecks.some(
+          (check) =>
+            check.status === "pass" &&
+            (check.name.includes(assertion.route) ||
+              (assertion.name !== undefined && check.name.includes(assertion.name))) &&
+            (!assertion.viewport ||
+              check.name.includes(`${assertion.viewport.width}x${assertion.viewport.height}`) ||
+              check.name.includes(
+                assertion.viewport.width === 390
+                  ? "@mobile"
+                  : assertion.viewport.width === 1440
+                    ? "@desktop"
+                    : "@tablet",
+              )),
+        ),
+      ).length;
+      if (
+        skipped.length > 0 ||
+        assertionPasses < assertions.length ||
+        browserPasses < browserAssertions.length
+      ) {
+        return {
+          name: "proposal acceptance",
+          status: "fail",
+          detail:
+            `Assertions-only acceptance cannot pass: ${assertions.length} deterministic ` +
+            `assertion(s) produced ${assertionPasses} passing assertion check(s), ` +
+            `${browserAssertions.length} browser assertion(s) produced ${browserPasses} ` +
+            `passing browser check(s)` +
+            (skipped.length > 0
+              ? `, and ${skipped.length} check(s) were skipped (${skipped
+                  .map((check) => check.name)
+                  .join(", ")}); a skipped assertion proves nothing`
+              : "; the deterministic stage did not run every assertion") +
+            ".",
+          ...(collectCheckArtifacts(runtimeChecks).length > 0
+            ? { artifacts: collectCheckArtifacts(runtimeChecks) }
+            : {}),
+        };
+      }
       const runtimeArtifacts = collectCheckArtifacts(runtimeChecks);
       const runtimeNote =
         runtimeChecks.length > 0

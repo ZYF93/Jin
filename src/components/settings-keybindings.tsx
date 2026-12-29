@@ -55,11 +55,25 @@ export function KeybindingsGroup({
 
   useEffect(() => {
     if (!recording) return;
+    const onBlur = (): void => setRecording(null);
+    window.addEventListener("blur", onBlur);
     const onKeyDown = (event: KeyboardEvent): void => {
+      // Modifier-only presses are the user building the chord, not an
+      // error; IME composition and key repeat are not captures either.
+      if (["Meta", "Control", "Alt", "Shift"].includes(event.key)) return;
+      if (event.isComposing || event.repeat) return;
       event.preventDefault();
       event.stopPropagation();
-      if (event.key === "Escape") {
+      // Bare Esc cancels; Cmd/Ctrl+Esc is a bindable chord like any other.
+      if (
+        event.key === "Escape" &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.shiftKey
+      ) {
         setRecording(null);
+        setError(null);
         return;
       }
       const accelerator = acceleratorFromKeyEvent(event, platform());
@@ -88,10 +102,15 @@ export function KeybindingsGroup({
       }
       setError(null);
       setRecording(null);
-      save({ keybindings: { ...overrides, [recording]: accelerator } });
+      if (accelerator !== resolved[recording]) {
+        save({ keybindings: { ...overrides, [recording]: accelerator } });
+      }
     };
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", onBlur);
+    };
   }, [recording, overrides, resolved, lang, save]);
 
   return (

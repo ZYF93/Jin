@@ -53,6 +53,18 @@ function platform(): "darwin" | "other" {
     : "other";
 }
 
+/**
+ * Clamp the highlighted index into the current (enabled, filtered) list.
+ * The list shrinks without a query change when a command's `enabled`
+ * flips while the palette is open (agent finishes, proposal resolves);
+ * an unclamped index then highlights nothing and Enter runs nothing.
+ */
+export function clampActiveIndex(active: number, length: number): number {
+  if (length <= 0) return 0;
+  if (!Number.isFinite(active) || active < 0) return 0;
+  return Math.min(Math.floor(active), length - 1);
+}
+
 /** Subsequence fuzzy match: "opnprj" matches "Open project". */
 export function fuzzyMatch(needle: string, haystack: string): boolean {
   if (!needle) return true;
@@ -392,6 +404,12 @@ export function CommandPalette() {
     });
   }, [commands, query, t]);
 
+  const activeIndex = clampActiveIndex(active, filtered.length);
+
+  useEffect(() => {
+    if (active !== activeIndex) setActive(activeIndex);
+  }, [active, activeIndex]);
+
   useEffect(() => {
     if (!open) {
       setQuery("");
@@ -425,19 +443,25 @@ export function CommandPalette() {
       }
       if (event.key === "ArrowDown") {
         event.preventDefault();
-        setActive((index) => (filtered.length === 0 ? 0 : (index + 1) % filtered.length));
+        setActive((index) =>
+          filtered.length === 0
+            ? 0
+            : (clampActiveIndex(index, filtered.length) + 1) % filtered.length,
+        );
         return;
       }
       if (event.key === "ArrowUp") {
         event.preventDefault();
         setActive((index) =>
-          filtered.length === 0 ? 0 : (index - 1 + filtered.length) % filtered.length,
+          filtered.length === 0
+            ? 0
+            : (clampActiveIndex(index, filtered.length) - 1 + filtered.length) % filtered.length,
         );
         return;
       }
       if (event.key === "Enter") {
         event.preventDefault();
-        filtered[active]?.run();
+        filtered[clampActiveIndex(active, filtered.length)]?.run();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -478,7 +502,7 @@ export function CommandPalette() {
             aria-expanded="true"
             aria-controls="command-palette-list"
             aria-activedescendant={
-              filtered[active] ? `command-palette-${filtered[active].id}` : undefined
+              filtered[activeIndex] ? `command-palette-${filtered[activeIndex].id}` : undefined
             }
           />
           <span className="kbd">Esc</span>
@@ -503,9 +527,9 @@ export function CommandPalette() {
                   <button
                     id={`command-palette-${command.id}`}
                     role="option"
-                    aria-selected={index === active}
+                    aria-selected={index === activeIndex}
                     className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] transition-colors ${
-                      index === active
+                      index === activeIndex
                         ? "bg-[var(--accent-soft)] text-[var(--text)]"
                         : "text-[var(--muted)] hover:bg-[var(--control)]"
                     }`}

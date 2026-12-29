@@ -96,6 +96,42 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const KNOWN_TOP_LEVEL = new Set([
+  "$schema",
+  "version",
+  "baseUrl",
+  "startCommand",
+  "routes",
+  "envProfiles",
+  "defaultEnvProfile",
+  "mockSeedCommand",
+  "auth",
+  "bundleBudgets",
+  "bundleDir",
+  "pixelDiff",
+]);
+
+/**
+ * Unknown fields are errors, not silently ignored: a typo'd
+ * `startcommand`/`bundleBudget`/`route` otherwise verifies against the
+ * wrong setup and reports a pass for coverage that never ran.
+ */
+function rejectUnknownFields(
+  record: Record<string, unknown>,
+  known: ReadonlySet<string>,
+  where: string,
+  errors: string[],
+): void {
+  for (const key of Object.keys(record)) {
+    if (!known.has(key)) {
+      errors.push(
+        `${where}.${key} is not a known field (known: ${[...known].join(", ")}); ` +
+          "unknown fields are refused instead of silently ignored — check for typos",
+      );
+    }
+  }
+}
+
 function checkCommand(value: unknown, field: string, errors: string[]): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "string" || value.trim() === "") {
@@ -163,6 +199,7 @@ export function parseFrontendVerifyConfig(raw: unknown): ParseFrontendConfigResu
       errors: [`${FRONTEND_VERIFY_CONFIG_RELATIVE_PATH} must contain a JSON object`],
     };
   }
+  rejectUnknownFields(raw, KNOWN_TOP_LEVEL, "config", errors);
   if (raw.version !== undefined && raw.version !== 1) {
     errors.push(`version must be 1 when present (got ${JSON.stringify(raw.version)})`);
   }
@@ -188,23 +225,52 @@ export function parseFrontendVerifyConfig(raw: unknown): ParseFrontendConfigResu
     const seen = new Set<string>();
     raw.routes.forEach((entry, index) => {
       const where = `routes[${index}]`;
-      const route: ScreenshotRoute | null =
-        typeof entry === "string"
-          ? { path: entry }
-          : isRecord(entry) && typeof entry.path === "string"
-            ? {
-                path: entry.path,
-                name: typeof entry.name === "string" ? entry.name : undefined,
-                expectText: Array.isArray(entry.expectText)
-                  ? entry.expectText.filter((t): t is string => typeof t === "string")
-                  : undefined,
-                viewports: Array.isArray(entry.viewports)
-                  ? entry.viewports.filter((t): t is string => typeof t === "string")
-                  : undefined,
-              }
-            : null;
+      let route: ScreenshotRoute | null = null;
+      if (typeof entry === "string") {
+        route = { path: entry };
+      } else if (isRecord(entry)) {
+        rejectUnknownFields(
+          entry,
+          new Set(["path", "name", "expectText", "viewports"]),
+          where,
+          errors,
+        );
+        if (typeof entry.path !== "string") {
+          errors.push(`${where}.path must be a string`);
+        } else if (entry.name !== undefined && typeof entry.name !== "string") {
+          errors.push(`${where}.name must be a string`);
+        } else if (
+          entry.expectText !== undefined &&
+          (!Array.isArray(entry.expectText) ||
+            entry.expectText.some((t) => typeof t !== "string" || t.trim() === ""))
+        ) {
+          errors.push(`${where}.expectText must be an array of non-empty strings`);
+        } else if (
+          entry.viewports !== undefined &&
+          (!Array.isArray(entry.viewports) ||
+            entry.viewports.length === 0 ||
+            entry.viewports.some(
+              (t) => typeof t !== "string" || !["desktop", "tablet", "mobile"].includes(t),
+            ))
+        ) {
+          errors.push(
+            `${where}.viewports must be a non-empty array of "desktop" | "tablet" | "mobile"`,
+          );
+        } else {
+          route = {
+            path: entry.path,
+            name: typeof entry.name === "string" ? entry.name : undefined,
+            expectText: Array.isArray(entry.expectText)
+              ? (entry.expectText as string[])
+              : undefined,
+            viewports: Array.isArray(entry.viewports) ? (entry.viewports as string[]) : undefined,
+          };
+        }
+      }
       if (!route) {
-        errors.push(`${where} must be a path string or an object with a string "path"`);
+        if (typeof entry !== "string" && !isRecord(entry)) {
+          errors.push(`${where} must be a path string or an object with a string "path"`);
+        }
         return;
       }
       if (!route.path.startsWith("/") || route.path.startsWith("//")) {
@@ -214,7 +280,9 @@ export function parseFrontendVerifyConfig(raw: unknown): ParseFrontendConfigResu
         return;
       }
       if (seen.has(route.path)) {
-        warnings.push(`duplicate route ignored: ${route.path}`);
+        // A duplicate route with different expectText/viewports was
+        // silently dropped; make the author merge them explicitly.
+        errors.push(`duplicate route ${route.path}: merge its expectText/viewports into one entry`);
         return;
       }
       seen.add(route.path);
@@ -232,6 +300,7 @@ export function parseFrontendVerifyConfig(raw: unknown): ParseFrontendConfigResu
           errors.push(`envProfiles.${name} must be an object with an "env" object`);
           continue;
         }
+        rejectUnknownFields(profile, new Set(["env"]), `envProfiles.${name}`, errors);
         envProfiles[name] = {
           env: checkEnvMap(profile.env, `envProfiles.${name}.env`, errors, warnings),
         };
@@ -254,6 +323,7 @@ export function parseFrontendVerifyConfig(raw: unknown): ParseFrontendConfigResu
         'auth must be an object like { "mode": "cookie-env", "envVar": "JIN_VERIFY_COOKIE" }',
       );
     } else {
+      rejectUnknownFields(raw.auth, new Set(["mode", "envVar"]), "auth", errors);
       const modes: AuthInjectionMode[] = ["none", "storage-state-env", "cookie-env", "header-env"];
       const mode = raw.auth.mode;
       if (typeof mode !== "string" || !modes.includes(mode as AuthInjectionMode)) {
@@ -271,20 +341,20 @@ export function parseFrontendVerifyConfig(raw: unknown): ParseFrontendConfigResu
         } else {
           auth = { mode: mode as AuthInjectionMode, envVar };
         }
-        // Any other auth field smells like an inlined secret.
-        for (const key of Object.keys(raw.auth)) {
-          if (key !== "mode" && key !== "envVar") {
-            errors.push(
-              `auth.${key} is not allowed; login material is injected via auth.envVar only, never stored in this file`,
-            );
-          }
-        }
       }
     }
   }
 
   let pixelDiff: FrontendVerifyConfig["pixelDiff"];
   if (raw.pixelDiff !== undefined) {
+    if (isRecord(raw.pixelDiff)) {
+      rejectUnknownFields(
+        raw.pixelDiff,
+        new Set(["mode", "threshold", "baselineDir"]),
+        "pixelDiff",
+        errors,
+      );
+    }
     if (!isRecord(raw.pixelDiff) || !["off", "warn", "hard"].includes(String(raw.pixelDiff.mode))) {
       errors.push('pixelDiff.mode must be "off", "warn", or "hard"');
     } else {
@@ -327,6 +397,15 @@ export function parseFrontendVerifyConfig(raw: unknown): ParseFrontendConfigResu
     if (!isRecord(raw.bundleBudgets)) {
       errors.push("bundleBudgets must be an object of byte budgets");
     } else {
+      rejectUnknownFields(
+        raw.bundleBudgets,
+        new Set(["totalBytes", "jsBytes", "cssBytes", "perAssetBytes"]),
+        "bundleBudgets",
+        errors,
+      );
+      if (Object.keys(raw.bundleBudgets).length === 0) {
+        errors.push("bundleBudgets must set at least one budget; an empty object asserts nothing");
+      }
       bundleBudgets = {};
       for (const key of ["totalBytes", "jsBytes", "cssBytes", "perAssetBytes"] as const) {
         const value = raw.bundleBudgets[key];
@@ -340,6 +419,12 @@ export function parseFrontendVerifyConfig(raw: unknown): ParseFrontendConfigResu
     }
   }
 
+  if (
+    raw.bundleDir !== undefined &&
+    (typeof raw.bundleDir !== "string" || raw.bundleDir.trim() === "")
+  ) {
+    errors.push("bundleDir must be a non-empty project-relative string");
+  }
   const startCommand = checkCommand(raw.startCommand, "startCommand", errors);
   const mockSeedCommand = checkCommand(raw.mockSeedCommand, "mockSeedCommand", errors);
   if (!baseUrl && !startCommand) {

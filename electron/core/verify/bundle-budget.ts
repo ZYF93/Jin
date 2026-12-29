@@ -98,6 +98,27 @@ export function evaluateBundleBudget(
     };
   }
 
+  // Configured budgets over an empty/category-empty asset list are not
+  // a pass: nothing was measured (build produced no output, or the scan
+  // looked in the wrong directory).
+  const emptyCategories: string[] = [];
+  if (assets.length === 0) emptyCategories.push("no assets at all");
+  if (budgets.jsBytes !== undefined && !assets.some((a) => isJs(a.path)))
+    emptyCategories.push("no JS assets for the jsBytes budget");
+  if (budgets.cssBytes !== undefined && !assets.some((a) => isCss(a.path)))
+    emptyCategories.push("no CSS assets for the cssBytes budget");
+  if (emptyCategories.length > 0) {
+    return {
+      status: "fail",
+      violations: [],
+      totals,
+      detail:
+        `bundle budgets configured but ${emptyCategories.join(" and ")} were found ` +
+        `(${totals.assetCount} assets scanned); an empty bundle does not pass a budget — ` +
+        "did the build run and is bundleDir pointing at its output?",
+    };
+  }
+
   const violations: BundleBudgetViolation[] = [];
   const checkTotal = (budget: "totalBytes" | "jsBytes" | "cssBytes", actual: number) => {
     const limit = budgets[budget];
@@ -199,12 +220,17 @@ export function scanBuildOutput(
   const maxDepth = options.maxDepth ?? 12;
   const assets: BundleAsset[] = [];
 
+  let scanError: string | undefined;
   const walk = (current: string, depth: number): void => {
-    if (depth > maxDepth) return;
+    if (depth > maxDepth) {
+      scanError = `build output nested deeper than ${maxDepth} levels at ${current}; scan truncated, totals would undercount`;
+      return;
+    }
     let entries;
     try {
       entries = readdirSync(current, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      scanError = `could not read build output directory ${current}: ${error instanceof Error ? error.message : String(error)}`;
       return;
     }
     for (const entry of entries) {
@@ -241,5 +267,5 @@ export function scanBuildOutput(
   };
   walk(dir, 0);
   assets.sort((a, b) => a.path.localeCompare(b.path));
-  return { assets };
+  return scanError ? { assets, error: scanError } : { assets };
 }

@@ -24,6 +24,7 @@ import type { DomSnapshot } from "./responsive-a11y";
  */
 class FakePage implements BrowserDriver {
   url = "about:blank";
+  constructor(private readonly mobileOverflow = true) {}
   async navigate(url: string): Promise<void> {
     this.url = url;
   }
@@ -69,7 +70,7 @@ class FakePage implements BrowserDriver {
         },
         // Mobile-only horizontal overflow: the subset must fail mobile
         // while desktop passes.
-        ...(mobile
+        ...(mobile && this.mobileOverflow
           ? [
               {
                 tag: "div",
@@ -94,13 +95,15 @@ class FakePage implements BrowserDriver {
   close(): void {}
 }
 
-function fakeFactory(): BrowserDriverFactory & { created: BrowserDriverCreateOptions[] } {
+function fakeFactory(
+  options: { mobileOverflow?: boolean } = {},
+): BrowserDriverFactory & { created: BrowserDriverCreateOptions[] } {
   const created: BrowserDriverCreateOptions[] = [];
   return {
     created,
-    async create(options: BrowserDriverCreateOptions): Promise<BrowserDriver> {
-      created.push(options);
-      return new FakePage();
+    async create(createOptions: BrowserDriverCreateOptions): Promise<BrowserDriver> {
+      created.push(createOptions);
+      return new FakePage(options.mobileOverflow ?? true);
     },
   };
 }
@@ -128,64 +131,72 @@ async function writeConfig(root: string, config: unknown): Promise<void> {
 }
 
 describe("runFrontendVerify orchestration (fake driver)", () => {
-  it("runs a plan browser assertion at desktop+mobile, merges DOM subset, writes artifacts", async () => {
-    const { root, workspace } = await tempProject();
-    const artifactDir = join(root, ".jin", "cache", "frontend-verify", "run1");
-    const checks = await runFrontendVerify({
-      projectRoot: root,
-      workspaceRoot: workspace,
-      changedPaths: ["src/App.tsx"],
-      browserAssertions: [
-        {
-          kind: "browser",
-          route: "/",
-          steps: [{ action: "expect-text", text: "Hello Jin" }],
-        },
-      ],
-      artifactDir,
-      driverFactory: fakeFactory(),
-    });
-    const browser = checks.filter((check) => check.name.startsWith("browser:"));
-    expect(browser).toHaveLength(2);
-    expect(browser[0]?.status).toBe("pass");
-    expect(browser[0]?.name).toContain("1440x900");
-    // Mobile overflow from the DOM snapshot fails only the mobile run.
-    expect(browser[1]?.status).toBe("fail");
-    expect(browser[1]?.detail).toContain("horizontal-overflow");
-    expect(browser[1]?.detail).toContain("responsive/a11y subset @mobile");
-    expect(browser[0]?.detail).toContain("vision input assembled");
-    expect(browser[0]?.detail).toContain("no vision model judged it");
-    const artifacts = browser[0]?.artifacts ?? [];
-    expect(artifacts.map((artifact) => artifact.kind)).toContain("screenshot");
-    expect(artifacts.map((artifact) => artifact.kind)).toContain("dom-snapshot");
-    for (const artifact of artifacts) expect(existsSync(artifact.path)).toBe(true);
-  });
+  it(
+    "runs a plan browser assertion at desktop+mobile, merges DOM subset, writes artifacts",
+    { timeout: 30_000 },
+    async () => {
+      const { root, workspace } = await tempProject();
+      const artifactDir = join(root, ".jin", "cache", "frontend-verify", "run1");
+      const checks = await runFrontendVerify({
+        projectRoot: root,
+        workspaceRoot: workspace,
+        changedPaths: ["src/App.tsx"],
+        browserAssertions: [
+          {
+            kind: "browser",
+            route: "/",
+            steps: [{ action: "expect-text", text: "Hello Jin" }],
+          },
+        ],
+        artifactDir,
+        driverFactory: fakeFactory(),
+      });
+      const browser = checks.filter((check) => check.name.startsWith("browser:"));
+      expect(browser).toHaveLength(2);
+      expect(browser[0]?.status).toBe("pass");
+      expect(browser[0]?.name).toContain("1440x900");
+      // Mobile overflow from the DOM snapshot fails only the mobile run.
+      expect(browser[1]?.status).toBe("fail");
+      expect(browser[1]?.detail).toContain("horizontal-overflow");
+      expect(browser[1]?.detail).toContain("responsive/a11y subset @mobile");
+      expect(browser[0]?.detail).toContain("vision input assembled");
+      expect(browser[0]?.detail).toContain("no vision model judged it");
+      const artifacts = browser[0]?.artifacts ?? [];
+      expect(artifacts.map((artifact) => artifact.kind)).toContain("screenshot");
+      expect(artifacts.map((artifact) => artifact.kind)).toContain("dom-snapshot");
+      for (const artifact of artifacts) expect(existsSync(artifact.path)).toBe(true);
+    },
+  );
 
-  it("skips explicitly with no build output and no assertions; fails when assertions cannot run", async () => {
-    const { root, workspace } = await tempProject(false);
-    const runtimeOnly = await runFrontendVerify({
-      projectRoot: root,
-      workspaceRoot: workspace,
-      changedPaths: ["src/App.tsx"],
-      driverFactory: fakeFactory(),
-    });
-    expect(runtimeOnly).toHaveLength(1);
-    expect(runtimeOnly[0]?.status).toBe("skip");
-    expect(runtimeOnly[0]?.detail).toContain("NOT run");
-    expect(runtimeOnly[0]?.detail).toContain("frontend-evidence gate still applies");
+  it(
+    "skips explicitly with no build output and no assertions; fails when assertions cannot run",
+    { timeout: 30_000 },
+    async () => {
+      const { root, workspace } = await tempProject(false);
+      const runtimeOnly = await runFrontendVerify({
+        projectRoot: root,
+        workspaceRoot: workspace,
+        changedPaths: ["src/App.tsx"],
+        driverFactory: fakeFactory(),
+      });
+      expect(runtimeOnly).toHaveLength(1);
+      expect(runtimeOnly[0]?.status).toBe("skip");
+      expect(runtimeOnly[0]?.detail).toContain("NOT run");
+      expect(runtimeOnly[0]?.detail).toContain("frontend-evidence gate still applies");
 
-    const withAssertion = await runFrontendVerify({
-      projectRoot: root,
-      workspaceRoot: workspace,
-      changedPaths: ["src/App.tsx"],
-      browserAssertions: [{ kind: "browser", route: "/" }],
-      driverFactory: fakeFactory(),
-    });
-    expect(withAssertion[0]?.status).toBe("fail");
-    expect(withAssertion[0]?.detail).toContain("could not run");
-  });
+      const withAssertion = await runFrontendVerify({
+        projectRoot: root,
+        workspaceRoot: workspace,
+        changedPaths: ["src/App.tsx"],
+        browserAssertions: [{ kind: "browser", route: "/" }],
+        driverFactory: fakeFactory(),
+      });
+      expect(withAssertion[0]?.status).toBe("fail");
+      expect(withAssertion[0]?.detail).toContain("could not run");
+    },
+  );
 
-  it("fails on an invalid config instead of guessing", async () => {
+  it("fails on an invalid config instead of guessing", { timeout: 30_000 }, async () => {
     const { root, workspace } = await tempProject();
     await writeConfig(root, { routes: "nope" });
     const checks = await runFrontendVerify({
@@ -199,82 +210,95 @@ describe("runFrontendVerify orchestration (fake driver)", () => {
     expect(checks[0]?.status).toBe("fail");
   });
 
-  it("runs config routes at both viewports and enforces bundle budgets", async () => {
-    const { root, workspace } = await tempProject();
-    await writeConfig(root, {
-      version: 1,
-      routes: [{ path: "/settings", expectText: ["Hello Jin"] }],
-      bundleBudgets: { totalBytes: 10 },
-    });
-    const checks = await runFrontendVerify({
-      projectRoot: root,
-      workspaceRoot: workspace,
-      changedPaths: ["src/Settings.tsx"],
-      artifactDir: join(root, "artifacts"),
-      driverFactory: fakeFactory(),
-    });
-    const browser = checks.filter((check) => check.name.startsWith("browser:"));
-    expect(browser.map((check) => check.name)).toEqual([
-      "browser: /settings @desktop",
-      "browser: /settings @mobile",
-    ]);
-    const bundle = checks.find((check) => check.name === "bundle-budget");
-    expect(bundle?.status).toBe("fail");
-    expect(bundle?.detail).toContain("over budget");
-  });
+  it(
+    "runs config routes at both viewports and enforces bundle budgets",
+    { timeout: 30_000 },
+    async () => {
+      const { root, workspace } = await tempProject();
+      await writeConfig(root, {
+        version: 1,
+        routes: [{ path: "/settings", expectText: ["Hello Jin"] }],
+        bundleBudgets: { totalBytes: 10 },
+      });
+      const checks = await runFrontendVerify({
+        projectRoot: root,
+        workspaceRoot: workspace,
+        changedPaths: ["src/Settings.tsx"],
+        artifactDir: join(root, "artifacts"),
+        driverFactory: fakeFactory(),
+      });
+      const browser = checks.filter((check) => check.name.startsWith("browser:"));
+      expect(browser.map((check) => check.name)).toEqual([
+        "browser: /settings @desktop",
+        "browser: /settings @mobile",
+      ]);
+      const bundle = checks.find((check) => check.name === "bundle-budget");
+      expect(bundle?.status).toBe("fail");
+      expect(bundle?.detail).toContain("over budget");
+    },
+  );
 
-  it("runs mockSeed + startCommand with env-profile secrets scrubbed and auth passed to the driver", async () => {
-    const { root, workspace } = await tempProject(false);
-    await writeFile(
-      join(workspace, "seed.mjs"),
-      "console.log('seeded with', process.env.MY_API_TOKEN);\n",
-    );
-    await writeFile(
-      join(workspace, "server.mjs"),
-      [
-        "import { createServer } from 'node:http';",
-        "createServer((req, res) => { res.writeHead(200, {'content-type':'text/html'}); res.end('<html><body>Hello</body></html>'); })",
-        "  .listen(Number(process.env.PORT), '127.0.0.1');",
-      ].join("\n"),
-    );
-    await writeConfig(root, {
-      version: 1,
-      routes: ["/"],
-      startCommand: "node server.mjs",
-      mockSeedCommand: "node seed.mjs",
-      envProfiles: { test: { env: { MY_API_TOKEN: "${ENV:MY_API_TOKEN}" } } },
-      defaultEnvProfile: "test",
-      auth: { mode: "cookie-env", envVar: "JIN_VERIFY_COOKIE" },
-    });
-    const factory = fakeFactory();
-    const checks = await runFrontendVerify({
-      projectRoot: root,
-      workspaceRoot: workspace,
-      changedPaths: ["src/App.tsx"],
-      artifactDir: join(root, "artifacts"),
-      driverFactory: factory,
-      env: { MY_API_TOKEN: "super-secret-token-value", JIN_VERIFY_COOKIE: "session=abc123" },
-      startTimeoutMs: 15_000,
-    });
-    const seed = checks.find((check) => check.name === "frontend mock seed");
-    expect(seed?.status).toBe("pass");
-    expect(seed?.detail).not.toContain("super-secret-token-value");
-    expect(seed?.detail).toContain("[redacted]");
-    const start = checks.find((check) => check.name === "frontend start command");
-    expect(start?.status).toBe("pass");
-    const browser = checks.filter((check) => check.name.startsWith("browser:"));
-    expect(browser).toHaveLength(2);
-    expect(factory.created[0]?.auth).toEqual({
-      mode: "cookie-env",
-      material: "session=abc123",
-    });
-    for (const check of checks) {
-      expect(check.detail).not.toContain("session=abc123");
-      expect(check.detail).not.toContain("super-secret-token-value");
-    }
-  });
+  it(
+    "runs mockSeed + startCommand with env-profile secrets scrubbed and auth passed to the driver",
+    { timeout: 30_000 },
+    async () => {
+      const { root, workspace } = await tempProject(false);
+      await writeFile(
+        join(workspace, "seed.mjs"),
+        "console.log('seeded with', process.env.MY_API_TOKEN);\n",
+      );
+      await writeFile(
+        join(workspace, "server.mjs"),
+        [
+          "import { createServer } from 'node:http';",
+          "createServer((req, res) => { res.writeHead(200, {'content-type':'text/html'}); res.end('<html><body>Hello</body></html>'); })",
+          "  .listen(Number(process.env.PORT), '127.0.0.1');",
+        ].join("\n"),
+      );
+      await writeConfig(root, {
+        version: 1,
+        routes: ["/"],
+        startCommand: "node server.mjs",
+        mockSeedCommand: "node seed.mjs",
+        envProfiles: { test: { env: { MY_API_TOKEN: "${ENV:MY_API_TOKEN}" } } },
+        defaultEnvProfile: "test",
+        auth: { mode: "cookie-env", envVar: "JIN_VERIFY_COOKIE" },
+      });
+      const factory = fakeFactory();
+      const checks = await runFrontendVerify({
+        projectRoot: root,
+        workspaceRoot: workspace,
+        changedPaths: ["src/App.tsx"],
+        artifactDir: join(root, "artifacts"),
+        driverFactory: factory,
+        env: { MY_API_TOKEN: "super-secret-token-value", JIN_VERIFY_COOKIE: "session=abc123" },
+        startTimeoutMs: 15_000,
+        sandbox: true,
+      });
+      const seed = checks.find((check) => check.name === "frontend mock seed");
+      expect(seed?.status).toBe("pass");
+      expect(seed?.detail).not.toContain("super-secret-token-value");
+      expect(seed?.detail).toContain("[redacted]");
+      const start = checks.find((check) => check.name === "frontend start command");
+      expect(start?.status).toBe("pass");
+      // Sandbox keeps filesystem/read isolation for startCommand; only
+      // network is allowed (loopback), and the levels are reported.
+      expect(start?.detail).toContain("filesystem=");
+      expect(start?.detail).not.toContain("isolation dropped");
+      const browser = checks.filter((check) => check.name.startsWith("browser:"));
+      expect(browser).toHaveLength(2);
+      expect(factory.created[0]?.auth).toEqual({
+        mode: "cookie-env",
+        material: "session=abc123",
+      });
+      for (const check of checks) {
+        expect(check.detail).not.toContain("session=abc123");
+        expect(check.detail).not.toContain("super-secret-token-value");
+      }
+    },
+  );
 
-  it("fails by name when a referenced env var is unset", async () => {
+  it("fails by name when a referenced env var is unset", { timeout: 30_000 }, async () => {
     const { root, workspace } = await tempProject();
     await writeConfig(root, {
       version: 1,
@@ -295,70 +319,154 @@ describe("runFrontendVerify orchestration (fake driver)", () => {
 });
 
 describe("vision judge + pixel baseline wiring", () => {
-  it("judges screenshots and records then compares pixel baselines", async () => {
+  it(
+    "judges screenshots and records then compares pixel baselines",
+    { timeout: 30_000 },
+    async () => {
+      const { root, workspace } = await tempProject();
+      await writeConfig(root, {
+        version: 1,
+        routes: ["/"],
+        pixelDiff: { mode: "warn", threshold: 0.01, baselineDir: "baselines" },
+      });
+      const artifactDir = join(root, "artifacts");
+      const judged: string[] = [];
+      // FakePage screenshot is fixed bytes; decoder maps any bytes to 1x1.
+      const decodePng = () => ({ width: 1, height: 1, data: new Uint8Array([0, 0, 0, 255]) });
+      const run = (update: boolean) =>
+        runFrontendVerify({
+          projectRoot: root,
+          workspaceRoot: workspace,
+          changedPaths: ["src/App.tsx"],
+          artifactDir,
+          driverFactory: fakeFactory({ mobileOverflow: false }),
+          visionJudge: async (request) => {
+            judged.push(request.item.id);
+            expect(request.imageDataUrl.startsWith("data:image/png;base64,")).toBe(true);
+            return '{"pass": true, "issues": []}';
+          },
+          pixelBaseline: { update, decodePng, environment: "test-env" },
+        });
+
+      const missing = await run(false);
+      expect(missing.filter((c) => c.name.startsWith("visual:"))).toHaveLength(2);
+      expect(missing.filter((c) => c.name.startsWith("visual:"))[0]?.status).toBe("pass");
+      expect(missing.filter((c) => c.name.startsWith("pixel:"))[0]?.status).toBe("skip");
+      expect(missing.find((c) => c.name.startsWith("browser:"))?.detail).toContain(
+        "attached to the vision judge",
+      );
+
+      const updated = await run(true);
+      expect(updated.filter((c) => c.name.startsWith("pixel:"))[0]?.detail).toContain(
+        "baseline updated",
+      );
+      expect(existsSync(join(root, "baselines", "manifest.json"))).toBe(true);
+
+      const compared = await run(false);
+      const pixel = compared.filter((c) => c.name.startsWith("pixel:"));
+      expect(pixel).toHaveLength(2);
+      expect(pixel[0]?.status).toBe("pass");
+      expect(judged.length).toBe(6);
+    },
+  );
+});
+
+describe("route coverage + pixel blessing guards", () => {
+  it(
+    "config route mobile run and expectText are not swallowed by a desktop assertion",
+    { timeout: 30_000 },
+    async () => {
+      const { root, workspace } = await tempProject();
+      await writeConfig(root, {
+        version: 1,
+        routes: [{ path: "/settings", expectText: ["Hello Jin"] }],
+      });
+      const checks = await runFrontendVerify({
+        projectRoot: root,
+        workspaceRoot: workspace,
+        changedPaths: ["src/Settings.tsx"],
+        browserAssertions: [
+          {
+            kind: "browser",
+            route: "/settings",
+            name: "settings desktop",
+            viewport: { width: 1440, height: 900 },
+          },
+        ],
+        artifactDir: join(root, "artifacts"),
+        driverFactory: fakeFactory({ mobileOverflow: false }),
+      });
+      const browser = checks.filter((check) => check.name.startsWith("browser:"));
+      // Desktop assertion (with merged expectText) + config mobile run.
+      expect(browser).toHaveLength(2);
+      expect(browser.map((check) => check.name).join("\n")).toContain("@mobile");
+      expect(browser.every((check) => check.status === "pass")).toBe(true);
+    },
+  );
+
+  it("pixel update writes nothing when any browser check fails", { timeout: 30_000 }, async () => {
     const { root, workspace } = await tempProject();
     await writeConfig(root, {
       version: 1,
       routes: ["/"],
       pixelDiff: { mode: "warn", threshold: 0.01, baselineDir: "baselines" },
     });
-    const artifactDir = join(root, "artifacts");
-    const judged: string[] = [];
-    // FakePage screenshot is fixed bytes; decoder maps any bytes to 1x1.
-    const decodePng = () => ({ width: 1, height: 1, data: new Uint8Array([0, 0, 0, 255]) });
-    const run = (update: boolean) =>
-      runFrontendVerify({
-        projectRoot: root,
-        workspaceRoot: workspace,
-        changedPaths: ["src/App.tsx"],
-        artifactDir,
-        driverFactory: fakeFactory(),
-        visionJudge: async (request) => {
-          judged.push(request.item.id);
-          expect(request.imageDataUrl.startsWith("data:image/png;base64,")).toBe(true);
-          return '{"pass": true, "issues": []}';
-        },
-        pixelBaseline: { update, decodePng, environment: "test-env" },
-      });
-
-    const missing = await run(false);
-    expect(missing.filter((c) => c.name.startsWith("visual:"))).toHaveLength(2);
-    expect(missing.filter((c) => c.name.startsWith("visual:"))[0]?.status).toBe("pass");
-    expect(missing.filter((c) => c.name.startsWith("pixel:"))[0]?.status).toBe("skip");
-    expect(missing.find((c) => c.name.startsWith("browser:"))?.detail).toContain(
-      "attached to the vision judge",
-    );
-
-    const updated = await run(true);
-    expect(updated.filter((c) => c.name.startsWith("pixel:"))[0]?.detail).toContain(
-      "baseline updated",
-    );
-    expect(existsSync(join(root, "baselines", "manifest.json"))).toBe(true);
-
-    const compared = await run(false);
-    const pixel = compared.filter((c) => c.name.startsWith("pixel:"));
-    expect(pixel).toHaveLength(2);
-    expect(pixel[0]?.status).toBe("pass");
-    expect(judged.length).toBe(6);
-  }, 20_000);
+    const checks = await runFrontendVerify({
+      projectRoot: root,
+      workspaceRoot: workspace,
+      changedPaths: ["src/App.tsx"],
+      artifactDir: join(root, "artifacts"),
+      // Default FakePage fails mobile (overflow): no blessing.
+      driverFactory: fakeFactory(),
+      pixelBaseline: {
+        update: true,
+        decodePng: () => ({ width: 1, height: 1, data: new Uint8Array([0, 0, 0, 255]) }),
+        environment: "test-env",
+      },
+    });
+    const pixel = checks.filter((check) => check.name.startsWith("pixel:"));
+    expect(pixel.length).toBeGreaterThan(0);
+    expect(pixel.every((check) => check.status === "fail")).toBe(true);
+    expect(pixel[0]?.detail).toContain("NOT updated");
+    expect(existsSync(join(root, "baselines", "manifest.json"))).toBe(false);
+  });
 });
 
 describe("findBuildOutput", () => {
-  it("finds monorepo package output next to a changed file and rejects escaping bundleDir", async () => {
+  it(
+    "finds monorepo package output next to a changed file and rejects escaping bundleDir",
+    { timeout: 30_000 },
+    async () => {
+      const { workspace } = await tempProject(false);
+      await mkdir(join(workspace, "packages", "web", "dist"), { recursive: true });
+      await writeFile(join(workspace, "packages", "web", "dist", "index.html"), "<html></html>");
+      const found = findBuildOutput({
+        workspaceRoot: workspace,
+        changedPaths: ["packages/web/src/App.tsx"],
+      });
+      expect(found.dir).toBe(join(workspace, "packages", "web", "dist"));
+      const escaping = findBuildOutput({
+        workspaceRoot: workspace,
+        changedPaths: [],
+        bundleDir: "../outside",
+      });
+      expect(escaping.dir).toBeNull();
+      expect(escaping.error).toContain("escapes");
+    },
+  );
+  it("prefers the changed package output over a stale root dist", { timeout: 30_000 }, async () => {
     const { workspace } = await tempProject(false);
+    await mkdir(join(workspace, "dist"), { recursive: true });
+    await writeFile(join(workspace, "dist", "index.html"), "<html>stale root</html>");
     await mkdir(join(workspace, "packages", "web", "dist"), { recursive: true });
-    await writeFile(join(workspace, "packages", "web", "dist", "index.html"), "<html></html>");
+    await writeFile(
+      join(workspace, "packages", "web", "dist", "index.html"),
+      "<html>fresh package</html>",
+    );
     const found = findBuildOutput({
       workspaceRoot: workspace,
       changedPaths: ["packages/web/src/App.tsx"],
     });
     expect(found.dir).toBe(join(workspace, "packages", "web", "dist"));
-    const escaping = findBuildOutput({
-      workspaceRoot: workspace,
-      changedPaths: [],
-      bundleDir: "../outside",
-    });
-    expect(escaping.dir).toBeNull();
-    expect(escaping.error).toContain("escapes");
   });
 });

@@ -340,3 +340,103 @@ describe("wrapSandboxedCommand filesystem isolation", () => {
     expect(existsSync(join(outside, "evil.txt"))).toBe(false);
   });
 });
+
+describe("sandbox hardening (19/20)", () => {
+  it("extra vars cannot override the redirect or inject execution hooks", () => {
+    const root = fixture();
+    const env = buildSandboxEnv(root, { PATH: "/usr/bin" } as unknown as NodeJS.ProcessEnv, {
+      CI: "1",
+      HOME: "/home/real-user",
+      TMPDIR: "/tmp",
+      PATH: "/evil/bin",
+      LD_PRELOAD: "/evil.so",
+      NODE_OPTIONS: "--require /evil.js",
+      GIT_DIR: "/evil/.git",
+      DATABASE_URL: "postgres://u:p@host/db",
+    });
+    expect(env.CI).toBe("1");
+    expect(env.HOME).toBe(join(root, ".jin", "cache", "sandbox-home"));
+    expect(env.PATH).toBe("/usr/bin");
+    expect(env.LD_PRELOAD).toBeUndefined();
+    expect(env.NODE_OPTIONS).toBeUndefined();
+    expect(env.GIT_DIR).toBeUndefined();
+    expect(env.DATABASE_URL).toBeUndefined();
+    expect(isSecretEnvName("DATABASE_URL")).toBe(true);
+    expect(isSecretEnvName("MY_APIKEY")).toBe(true);
+  });
+
+  it("node_modules symlink target and .git/hooks are read-only in wraps; .env masked", async () => {
+    const { macosSandboxProfile, protectedWritePaths, sensitiveReadPaths, wrapSandboxedCommand } =
+      await import("./sandbox");
+    const root = fixture();
+    const outside = fixture();
+    mkdirSync(join(outside, "pkg"), { recursive: true });
+    symlinkSync(outside, join(root, "node_modules"));
+    mkdirSync(join(root, ".git", "hooks"), { recursive: true });
+    writeFileSync(join(root, ".git", "config"), "[core]\n", "utf8");
+    writeFileSync(join(root, ".env"), "SECRET=1\n", "utf8");
+    writeFileSync(join(root, ".env.example"), "SECRET=\n", "utf8");
+    expect(protectedWritePaths(root).map(({ path }) => path)).toContain(
+      join(root, ".git", "hooks"),
+    );
+    const sensitive = sensitiveReadPaths(root, outside).map(({ path }) => path);
+    expect(sensitive).toContain(join(root, ".env"));
+    expect(sensitive).not.toContain(join(root, ".env.example"));
+    // bwrap: ro-bind for both, never a writable bind of the target.
+    let calls = 0;
+    const bwrap = wrapSandboxedCommand("/bin/sh", ["-c", "ls"], root, {
+      platform: "linux",
+      runProbe: () => {
+        calls += 1;
+        return calls === 2;
+      },
+    });
+    const joined = bwrap.args.join(" ");
+    expect(joined).toContain(`--ro-bind ${outside} ${outside}`);
+    expect(joined).not.toContain(`--bind ${outside} ${outside}`);
+    expect(joined).toContain(`--ro-bind ${join(root, ".git", "hooks")}`);
+    // macOS: deny after allow for hooks + node_modules target.
+    const profile = macosSandboxProfile(root, outside);
+    expect(profile.indexOf(join(root, ".git", "hooks"))).toBeGreaterThan(
+      profile.indexOf("(allow file-write*"),
+    );
+    expect(profile).toContain(`(deny file-write*`);
+    expect(profile).not.toContain(`(allow file-write* (subpath "${root}") (subpath "${outside}")`);
+  });
+
+  it("allowNetwork keeps filesystem isolation and reports network none", async () => {
+    const { sandboxStatus, wrapSandboxedCommand } = await import("./sandbox");
+    const root = fixture();
+    const wrapped = wrapSandboxedCommand("node", ["server.mjs"], root, {
+      platform: "linux",
+      allowNetwork: true,
+      runProbe: () => true,
+    });
+    expect(wrapped.args[0]).toBe("-rm");
+    expect(wrapped.networkIsolation).toBe("none");
+    expect(wrapped.filesystemIsolation).toBe("unshare-mount");
+    expect(wrapped.readIsolation).toBe("sensitive-masked");
+    const degraded = sandboxStatus(root, { platform: "win32", runProbe: () => false });
+    expect(degraded.degraded).toBe(true);
+    expect(degraded.warning).toMatch(/degraded/);
+  });
+
+  it("write detection flags .git/hooks and .jin config changes", () => {
+    const root = fixture();
+    mkdirSync(join(root, ".git", "hooks"), { recursive: true });
+    mkdirSync(join(root, ".jin", "cache"), { recursive: true });
+    writeFileSync(join(root, ".jin", "frontend-verify.json"), "{}\n", "utf8");
+    const before = snapshotWorkspaceWrites(root);
+    writeFileSync(join(root, ".git", "hooks", "pre-commit"), "#!/bin/sh\n", "utf8");
+    writeFileSync(join(root, ".jin", "frontend-verify.json"), '{"x":1}\n', "utf8");
+    writeFileSync(join(root, ".jin", "cache", "churn.txt"), "ok\n", "utf8");
+    const after = snapshotWorkspaceWrites(root);
+    const diff = diffWorkspaceWrites(root, before, after, [
+      ".git/hooks/pre-commit",
+      ".jin/frontend-verify.json",
+    ]);
+    expect(diff.violations).toContain(".git/hooks/pre-commit");
+    expect(diff.violations).toContain(".jin/frontend-verify.json");
+    expect(diff.changedPaths).not.toContain(".jin/cache/churn.txt");
+  });
+});

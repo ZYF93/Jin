@@ -1039,8 +1039,8 @@ export function GitPage() {
                 <CardTitle>{L("撤销上一步", "Undo last step")}</CardTitle>
                 <p className="mt-2 text-[12.5px] leading-relaxed text-[var(--muted)]">
                   {L(
-                    "把工作区恢复到最近一次 Jin 实现开始前的检查点，不移动 HEAD。检查点只存在本次运行内存里：重启后可能已不存在，那时撤销不会回滚代码，界面会如实提示。WAL 历史不会被抹掉。",
-                    "Restores the working tree to the checkpoint taken before the latest Jin implementation; HEAD does not move. Checkpoints live only in this session's memory: after a restart they may be gone, in which case nothing rolls back and the UI says so. WAL history is never erased.",
+                    "把工作区恢复到最近一次 Jin 实现开始前的检查点，不移动 HEAD。检查点保存在 .jin/cache/checkpoints.json，重启后仍可撤销（过期、超量或文件损坏时会被丢弃并提示）；没有可用检查点时不会回滚代码，界面会如实提示。WAL 历史不会被抹掉。",
+                    "Restores the working tree to the checkpoint taken before the latest Jin implementation; HEAD does not move. Checkpoints persist in .jin/cache/checkpoints.json and survive restarts (expired, over-limit, or corrupt entries are discarded with a notice); with no usable checkpoint nothing rolls back and the UI says so. WAL history is never erased.",
                   )}
                 </p>
                 {undoConfirm ? (

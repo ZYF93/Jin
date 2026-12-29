@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isSensitiveProjectPath } from "./path-safety";
 
 /**
  * First-step execution sandbox for agent shell commands and project checks.
@@ -23,8 +24,12 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
  *   read-write, every other mount is remounted read-only, the redirected
  *   sandbox tmp dir is bound over `/tmp` (unless the root itself lives
  *   under `/tmp`, where covering it would hide the root), and a symlinked
- *   `node_modules` target stays writable so dependency tooling keeps
- *   working in implementation workspaces. `bwrap` (bubblewrap) with a
+ *   `node_modules` target is bound read-only: it points into the real
+ *   project, so a writable exception would let sandboxed code plant
+ *   executables in the user's dependency tree. `.git/hooks`,
+ *   `.git/config` and `.jin/` config files are likewise remounted
+ *   read-only inside the otherwise writable root, so a command cannot
+ *   plant a hook or rewrite Jin's own config for later unsandboxed runs. `bwrap` (bubblewrap) with a
  *   read-only bind of `/` is the fallback when the unshare mount probe
  *   fails. macOS extends the `sandbox-exec` profile with
  *   `(deny file-write*)` plus an allow for the workspace subtree. The
@@ -53,8 +58,9 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
  *   rolled back. Reads outside the credential-store mask are not
  *   restricted (a build needs the toolchain), mountpoints whose paths
  *   contain spaces may stay
- *   writable when the remount loop cannot parse them, and the writable
- *   `node_modules` exception is a deliberate hole. This is a stronger
+ *   writable when the remount loop cannot parse them, and the read-only
+ *   `node_modules` bind can break tools that write caches into it
+ *   (npm/vite caches are redirected under `.jin/cache`). This is a stronger
  *   first step, still NOT a full OS sandbox.
  */
 
@@ -96,12 +102,32 @@ export interface SandboxOptions {
 
 /** Env names that must never reach a sandboxed child, whatever the whitelist. */
 const SECRET_ENV_PATTERN =
-  /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH|PRIVATE|SESSION|COOKIE|BEARER)(?:_|$)/i;
+  /(?:^|_)(?:KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|AUTH|PRIVATE|SESSION|COOKIE|BEARER|DSN|CERTIFICATE|PEM|KEYFILE|KEYSTORE)(?:_|$)/i;
 
 export function isSecretEnvName(name: string): boolean {
   return (
-    SECRET_ENV_PATTERN.test(name) || /^(?:AWS_|GCP_|GOOGLE_APPLICATION_CREDENTIALS)/i.test(name)
+    SECRET_ENV_PATTERN.test(name) ||
+    /^(?:AWS_|GCP_|GOOGLE_APPLICATION_CREDENTIALS|KUBECONFIG|DOCKER_CONFIG|SSH_AUTH_SOCK|GPG_AGENT_INFO)/i.test(
+      name,
+    ) ||
+    /^(?:DATABASE|REDIS|MONGO(?:DB)?|AMQP|POSTGRES(?:QL)?|MYSQL)_(?:URL|URI)$/i.test(name)
   );
+}
+
+/**
+ * Names that change how the child process itself executes (loader/preload
+ * hooks, interpreter startup files, Git config/object redirection, package
+ * manager config) or that would undo the HOME/TMPDIR redirect. `extra` and
+ * env-profile values must never set these: `LD_PRELOAD`/`NODE_OPTIONS`
+ * alone would turn the sandbox wrap into arbitrary code in the wrapper's
+ * own process tree, and `GIT_DIR`/`GIT_CONFIG_COUNT` redirect Git at
+ * attacker-chosen hooks.
+ */
+const DANGEROUS_ENV_PATTERN =
+  /^(?:LD_|DYLD_|NODE_OPTIONS$|NODE_PATH$|PYTHON|RUBYOPT$|RUBYLIB$|PERL|BASH_ENV$|ENV$|ZDOTDIR$|SHELLOPTS$|IFS$|GIT_|npm_config_|YARN_|PNPM_|COREPACK_|PATH$|PATHEXT$|HOME$|USERPROFILE$|TMPDIR$|TMP$|TEMP$|SHELL$|COMSPEC$|SYSTEMROOT$|WINDIR$)/i;
+
+export function isDangerousEnvName(name: string): boolean {
+  return DANGEROUS_ENV_PATTERN.test(name);
 }
 
 /**
@@ -129,17 +155,14 @@ const ENV_WHITELIST = new Set([
   "NUMBER_OF_PROCESSORS",
   "PROCESSOR_ARCHITECTURE",
   // Toolchain homes that are locations, not credentials. JAVA_HOME etc. let
-  // builds find their JDK; they do not carry secrets.
+  // builds find their JDK. Homes that live under the real HOME and carry
+  // credential files (CARGO_HOME, PNPM_HOME, NVM_DIR, …) are deliberately
+  // NOT whitelisted: HOME is redirected, so tools derive fresh locations
+  // inside the workspace instead of reading the user's stores.
   "JAVA_HOME",
   "ANDROID_HOME",
   "ANDROID_SDK_ROOT",
   "GOROOT",
-  "CARGO_HOME",
-  "RUSTUP_HOME",
-  "PNPM_HOME",
-  "NVM_DIR",
-  "VOLTA_HOME",
-  "COREPACK_HOME",
 ]);
 
 /**
@@ -221,7 +244,9 @@ export function buildSandboxEnv(
   // inherited npm_config_cache cannot smuggle a path back in via `extra`.
   env.npm_config_cache = join(cache, "sandbox-npm-cache");
   for (const [name, value] of Object.entries(extra)) {
-    if (isSecretEnvName(name)) continue;
+    // Extra must not smuggle secrets, execution hooks, or an override of
+    // the pinned HOME/TMPDIR/npm-cache redirect back in.
+    if (isSecretEnvName(name) || isDangerousEnvName(name)) continue;
     env[name] = value;
   }
   return env as NodeJS.ProcessEnv;
@@ -239,6 +264,12 @@ export interface NetworkProbeDeps {
   fileExists?: (path: string) => boolean;
   /** Environment for helper discovery (JIN_SANDBOX_HELPER). */
   env?: NodeJS.ProcessEnv;
+  /**
+   * Keep network access (a dev server the browser must reach on loopback)
+   * while retaining filesystem write prevention + credential read masking.
+   * The achieved network level is then honestly reported as "none".
+   */
+  allowNetwork?: boolean;
 }
 
 function defaultProbe(command: string, args: string[]): boolean {
@@ -307,16 +338,36 @@ const SENSITIVE_HOME_DIRS = [
   ".gnupg",
   ".azure",
   ".kube",
+  ".password-store",
+  ".pki",
   join(".config", "gcloud"),
   join(".config", "gh"),
+  join(".config", "git"),
+  join(".config", "google-chrome"),
+  join(".config", "chromium"),
+  join(".config", "BraveSoftware"),
+  join(".mozilla"),
+  join(".local", "share", "keyrings"),
+  join(".local", "share", "kwalletd"),
   join(".docker"),
   join("Library", "Keychains"),
+  join("Library", "Cookies"),
+  join("Library", "Application Support", "Google", "Chrome"),
 ];
 const SENSITIVE_HOME_FILES = [
   ".npmrc",
   ".netrc",
   ".git-credentials",
+  ".gitconfig",
+  ".pypirc",
   join(".docker", "config.json"),
+  join(".cargo", "credentials.toml"),
+  join(".cargo", "credentials"),
+  join(".m2", "settings.xml"),
+  join(".gradle", "gradle.properties"),
+  join(".gem", "credentials"),
+  join(".composer", "auth.json"),
+  join(".config", "composer", "auth.json"),
 ];
 
 export interface SensitiveReadPath {
@@ -336,12 +387,94 @@ export function sensitiveReadPaths(root: string, home: string = homedir()): Sens
     ...SENSITIVE_HOME_DIRS.map((rel) => ({ path: join(home, rel), kind: "dir" as const })),
     ...SENSITIVE_HOME_FILES.map((rel) => ({ path: join(home, rel), kind: "file" as const })),
   ];
-  return paths.filter(({ path }) => {
+  const homePaths = paths.filter(({ path }) => {
     const resolved = resolve(path);
     const rootInside = rootResolved === resolved || rootResolved.startsWith(`${resolved}${sep}`);
     const pathInsideRoot = resolved.startsWith(`${rootResolved}${sep}`);
     return !rootInside && !pathInsideRoot;
   });
+  // Credential files at the workspace root (.env, .npmrc, *.pem, …) are
+  // masked too: the staged-edit layer refuses them, and a shell command
+  // must not simply `cat .env` around that refusal. Templates
+  // (.env.example) stay readable.
+  try {
+    for (const name of readdirSync(rootResolved)) {
+      if (isSensitiveProjectPath(name)) {
+        homePaths.push({ path: join(rootResolved, name), kind: "file" });
+      }
+    }
+  } catch {
+    // Root unreadable/missing: home masking still applies.
+  }
+  return homePaths;
+}
+
+/**
+ * Paths inside the writable root that must stay read-only: Git hooks and
+ * config (a planted hook runs later, unsandboxed, on the user's next git
+ * command; core.hooksPath/fsmonitor in config does the same), and Jin's
+ * own `.jin/` config/WAL (the redirected HOME/TMPDIR under `.jin/cache`
+ * stays writable). Nested package `.git` dirs are included, bounded.
+ */
+export function protectedWritePaths(root: string): SensitiveReadPath[] {
+  const out: SensitiveReadPath[] = [];
+  const add = (path: string, kind: "dir" | "file"): void => {
+    if (existsSync(path) && out.length < 64) out.push({ path, kind });
+  };
+  add(join(root, ".git", "hooks"), "dir");
+  add(join(root, ".git", "config"), "file");
+  add(join(root, ".git", "modules"), "dir");
+  try {
+    for (const name of readdirSync(join(root, ".jin"))) {
+      if (name === "cache") continue;
+      const path = join(root, ".jin", name);
+      try {
+        add(path, lstatSync(path).isDirectory() ? "dir" : "file");
+      } catch {
+        // vanished mid-scan
+      }
+    }
+  } catch {
+    // no .jin yet
+  }
+  // Nested repos (monorepo packages with their own .git), depth-bounded.
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 3 || out.length >= 64) return;
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (name === "node_modules" || name === ".git" || name === ".jin" || name.startsWith(".")) {
+        continue;
+      }
+      const child = join(dir, name);
+      try {
+        if (!lstatSync(child).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      add(join(child, ".git", "hooks"), "dir");
+      add(join(child, ".git", "config"), "file");
+      walk(child, depth + 1);
+    }
+  };
+  walk(resolve(root), 0);
+  return out;
+}
+
+/** True for paths write-detection must flag even inside the allowed set. */
+export function isProtectedWritePath(relPath: string): boolean {
+  const parts = relPath.split("/");
+  if (parts.includes(".git")) {
+    const idx = parts.indexOf(".git");
+    const rest = parts.slice(idx + 1);
+    return rest[0] === "hooks" || rest[0] === "config" || rest[0] === "modules";
+  }
+  if (parts[0] === ".jin") return parts[1] !== "cache";
+  return false;
 }
 
 export type ReadTier = "workspace" | "sensitive" | "toolchain" | "outside";
@@ -361,11 +494,11 @@ const TOOLCHAIN_PREFIXES = [
 export function classifyReadTier(root: string, path: string, home: string = homedir()): ReadTier {
   const resolved = resolve(path);
   const rootResolved = resolve(root);
-  if (resolved === rootResolved || resolved.startsWith(`${rootResolved}${sep}`)) return "workspace";
   for (const sensitive of sensitiveReadPaths(root, home)) {
     const target = resolve(sensitive.path);
     if (resolved === target || resolved.startsWith(`${target}${sep}`)) return "sensitive";
   }
+  if (resolved === rootResolved || resolved.startsWith(`${rootResolved}${sep}`)) return "workspace";
   if (
     TOOLCHAIN_PREFIXES.some(
       (prefix) =>
@@ -425,9 +558,10 @@ export interface SandboxWrapResult {
  * Mount-namespace setup run inside `unshare -rmn`. Positional args:
  * $1 workspace root (bind read-write), $2 sandbox tmp dir to bind over
  * /tmp (empty = leave /tmp to the read-only remount), $3 symlinked
- * node_modules target to keep writable (empty = none), $4 empty dir
+ * node_modules target to bind read-only (empty = none), $4 empty dir
  * bound over credential-store directories, then the sensitive paths
- * to mask, a `--` separator, and the real command. Every other mount is remounted read-only; remount
+ * to mask, a `--`, the protected in-root paths to remount read-only,
+ * a second `--`, and the real command. Every other mount is remounted read-only; remount
  * failures are ignored (proc/sys/devpts refuse, and mountpoints with
  * escaped spaces in /proc/self/mounts do not parse — a named residual).
  * Setup failures before the remount loop exit 126 so the probe can tell
@@ -438,6 +572,8 @@ const UNSHARE_MOUNT_SCRIPT = [
   "mount --make-rprivate / || exit 126",
   'mount --bind "$root" "$root" || exit 126',
   'if [ -n "$tmp" ]; then mount --bind "$tmp" /tmp || exit 126; fi',
+  // node_modules symlink target: bind it so the remount loop below turns
+  // it read-only as its own mount (it is NOT skipped there).
   'if [ -n "$nm" ]; then mount --bind "$nm" "$nm" || exit 126; fi',
   // Mask credential stores (read tier 1): directories get the empty
   // sandbox dir bound over them, files get /dev/null. Best-effort per
@@ -449,10 +585,17 @@ const UNSHARE_MOUNT_SCRIPT = [
   "  shift",
   "done",
   "shift",
+  // Protected paths inside the root (.git/hooks, .git/config, .jin
+  // config): bind each onto itself so the remount loop turns just those
+  // mounts read-only while the rest of the root stays writable.
+  'while [ "$1" != "--" ]; do',
+  '  mount --bind "$1" "$1" 2>/dev/null || true',
+  "  shift",
+  "done",
+  "shift",
   "for mp in $(awk '{print $2}' /proc/self/mounts | sort -ru); do",
   '  case "$mp" in "$root") continue ;; esac',
   '  if [ -n "$tmp" ] && [ "$mp" = /tmp ]; then continue; fi',
-  '  if [ -n "$nm" ] && [ "$mp" = "$nm" ]; then continue; fi',
   '  mount -o remount,ro,bind "$mp" 2>/dev/null || true',
   "done",
   // The inherited cwd references the pre-bind mount; re-resolve it by
@@ -467,30 +610,53 @@ function sandboxTmpDir(root: string): string {
 }
 
 /**
- * Writable exceptions beyond the root itself. The sandbox tmp dir is bound
+ * Bind exceptions beyond the root itself. The sandbox tmp dir is bound
  * over /tmp so tools writing absolute /tmp paths land in the workspace —
  * unless the root lives under /tmp, where covering /tmp would hide the
- * root bind mount. A symlinked node_modules (implementation workspaces
- * link the real project's tree) keeps its target writable so test/build
- * tooling writing caches into it does not break; that target is a
- * deliberate, documented hole in the write whitelist.
+ * root bind mount. Symlinked node_modules dirs (implementation workspaces
+ * link the real project's tree, at the root and in nested packages) have
+ * their targets bound READ-ONLY: writable, they would let sandboxed code
+ * plant executables in the user's real dependency tree for later
+ * unsandboxed runs.
  */
-function writableExceptions(root: string): { tmpBind: string; nodeModulesTarget: string } {
+function bindExceptions(root: string): { tmpBind: string; nodeModulesTargets: string[] } {
   const rootReal = existsSync(root) ? realpathSync(root) : resolve(root);
   const tmpBind = rootReal === "/tmp" || rootReal.startsWith("/tmp/") ? "" : sandboxTmpDir(root);
-  let nodeModulesTarget = "";
-  const nodeModules = join(root, "node_modules");
-  try {
-    if (lstatSync(nodeModules).isSymbolicLink()) {
-      const target = realpathSync(nodeModules);
-      if (target !== rootReal && !target.startsWith(`${rootReal}${sep}`)) {
-        nodeModulesTarget = target;
+  const targets = new Set<string>();
+  const consider = (dir: string): void => {
+    const nodeModules = join(dir, "node_modules");
+    try {
+      if (lstatSync(nodeModules).isSymbolicLink()) {
+        const target = realpathSync(nodeModules);
+        if (target !== rootReal && !target.startsWith(`${rootReal}${sep}`)) targets.add(target);
       }
+    } catch {
+      // No node_modules (or a broken link): no exception needed.
     }
-  } catch {
-    // No node_modules (or a broken link): no exception needed.
-  }
-  return { tmpBind, nodeModulesTarget };
+  };
+  consider(resolve(root));
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 3 || targets.size >= 32) return;
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (name.startsWith(".") || name === "node_modules") continue;
+      const child = join(dir, name);
+      try {
+        if (!lstatSync(child).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      consider(child);
+      walk(child, depth + 1);
+    }
+  };
+  walk(resolve(root), 0);
+  return { tmpBind, nodeModulesTargets: [...targets] };
 }
 
 function existingSensitivePaths(root: string, home?: string): SensitiveReadPath[] {
@@ -502,8 +668,9 @@ function unshareMountWrap(
   args: readonly string[],
   root: string,
   home?: string,
+  allowNetwork = false,
 ): { executable: string; args: string[] } {
-  const { tmpBind, nodeModulesTarget } = writableExceptions(root);
+  const { tmpBind, nodeModulesTargets } = bindExceptions(root);
   const emptyDir = join(root, ".jin", "cache", "sandbox-empty");
   try {
     ensureSandboxDir(root, emptyDir);
@@ -514,16 +681,19 @@ function unshareMountWrap(
   return {
     executable: "unshare",
     args: [
-      "-rmn",
+      allowNetwork ? "-rm" : "-rmn",
       "/bin/sh",
       "-c",
       UNSHARE_MOUNT_SCRIPT,
       "jin-sandbox",
       resolve(root),
       tmpBind,
-      nodeModulesTarget,
+      "",
       emptyDir,
       ...existingSensitivePaths(root, home).map(({ path }) => path),
+      "--",
+      ...protectedWritePaths(root).map(({ path }) => path),
+      ...nodeModulesTargets,
       "--",
       executable,
       ...args,
@@ -538,7 +708,7 @@ function bwrapWrap(
   unshareNet: boolean,
   home?: string,
 ): { executable: string; args: string[] } {
-  const { tmpBind, nodeModulesTarget } = writableExceptions(root);
+  const { tmpBind, nodeModulesTargets } = bindExceptions(root);
   const wrapped = [
     "--die-with-parent",
     "--ro-bind",
@@ -549,7 +719,13 @@ function bwrapWrap(
     resolve(root),
   ];
   if (tmpBind) wrapped.push("--bind", tmpBind, "/tmp");
-  if (nodeModulesTarget) wrapped.push("--bind", nodeModulesTarget, nodeModulesTarget);
+  // Read-only: symlinked node_modules targets and protected in-root paths
+  // (.git/hooks, .git/config, .jin config) must not be writable even
+  // though the root bind above is.
+  for (const target of nodeModulesTargets) wrapped.push("--ro-bind", target, target);
+  for (const protectedPath of protectedWritePaths(root)) {
+    wrapped.push("--ro-bind", protectedPath.path, protectedPath.path);
+  }
   // Mask credential stores (read tier 1): empty tmpfs over directories,
   // /dev/null over files. Only existing paths — bwrap would otherwise
   // create mount points inside the real HOME.
@@ -569,10 +745,11 @@ function sbplString(path: string): string {
 }
 
 /**
- * macOS profile: deny network, deny file writes everywhere except the
- * workspace subtree (and a symlinked node_modules target, same exception
- * as Linux), plus the device nodes tools legitimately write to. SBPL
- * applies the last matching rule, so the allows follow the deny.
+ * macOS profile: deny network (unless allowNetwork, for a dev server),
+ * deny file writes everywhere except the workspace subtree, then deny
+ * protected in-root paths and symlinked node_modules targets again, plus
+ * the device nodes tools legitimately write to. SBPL applies the last
+ * matching rule, so rule order is the enforcement.
  */
 function macosSensitiveReadDeny(root: string, home?: string): string {
   const targets = sensitiveReadPaths(root, home).map(({ path, kind }) =>
@@ -581,14 +758,30 @@ function macosSensitiveReadDeny(root: string, home?: string): string {
   return targets.length > 0 ? `(deny file-read* ${targets.join(" ")})` : "";
 }
 
-export function macosSandboxProfile(root: string, home?: string): string {
-  const { nodeModulesTarget } = writableExceptions(root);
+export function macosSandboxProfile(
+  root: string,
+  home?: string,
+  options: { allowNetwork?: boolean } = {},
+): string {
+  const { nodeModulesTargets } = bindExceptions(root);
   const allows = [`(subpath ${sbplString(resolve(root))})`];
-  if (nodeModulesTarget) allows.push(`(subpath ${sbplString(nodeModulesTarget)})`);
   allows.push('(literal "/dev/null")', '(literal "/dev/tty")', '(subpath "/dev/fd")');
+  // SBPL applies the last matching rule: protected paths and read-only
+  // node_modules targets are denied AFTER the root allow, then the
+  // sandbox cache under .jin/cache is allowed back.
+  const denies = [
+    ...protectedWritePaths(root).map(({ path, kind }) =>
+      kind === "dir" ? `(subpath ${sbplString(path)})` : `(literal ${sbplString(path)})`,
+    ),
+    ...nodeModulesTargets.map((target) => `(subpath ${sbplString(target)})`),
+  ];
   return (
-    "(version 1)(allow default)(deny network*)(deny file-write*)" +
+    "(version 1)(allow default)" +
+    (options.allowNetwork ? "" : "(deny network*)") +
+    "(deny file-write*)" +
     `(allow file-write* ${allows.join(" ")})` +
+    (denies.length > 0 ? `(deny file-write* ${denies.join(" ")})` : "") +
+    `(allow file-write* (subpath ${sbplString(join(resolve(root), ".jin", "cache"))}))` +
     macosSensitiveReadDeny(root, home)
   );
 }
@@ -621,7 +814,8 @@ const mechanismCache = new Map<string, SandboxMechanism>();
 function detectSandboxMechanism(root: string, deps: NetworkProbeDeps): SandboxMechanism {
   const injected =
     deps.platform !== undefined || deps.runProbe !== undefined || deps.helperPath !== undefined;
-  const cacheKey = resolve(root);
+  const allowNetwork = deps.allowNetwork === true;
+  const cacheKey = `${resolve(root)}|${allowNetwork ? "net" : "isolated"}`;
   if (!injected) {
     const cached = mechanismCache.get(cacheKey);
     if (cached) return cached;
@@ -637,9 +831,17 @@ function detectSandboxMechanism(root: string, deps: NetworkProbeDeps): SandboxMe
       ["-c", 'test -w "$1"', "jin-probe", resolve(root)],
       root,
       deps.homeDir,
+      allowNetwork,
     );
     if (probe(mountProbe.executable, mountProbe.args)) {
       mechanism = { kind: "unshare-mount" };
+    } else if (allowNetwork) {
+      // Filesystem/read isolation without a network namespace; a
+      // network-only fallback would defeat the caller's purpose.
+      const bwrapPlain = bwrapWrap("/usr/bin/true", [], root, false, deps.homeDir);
+      if (probe(bwrapPlain.executable, bwrapPlain.args)) {
+        mechanism = { kind: "bwrap", unshareNet: false };
+      }
     } else {
       const bwrapNet = bwrapWrap("/usr/bin/true", [], root, true, deps.homeDir);
       const bwrapPlain = bwrapWrap("/usr/bin/true", [], root, false, deps.homeDir);
@@ -652,9 +854,16 @@ function detectSandboxMechanism(root: string, deps: NetworkProbeDeps): SandboxMe
       }
     }
   } else if (platform === "darwin") {
-    if (probe("sandbox-exec", ["-p", macosSandboxProfile(root, deps.homeDir), "/usr/bin/true"])) {
+    if (
+      probe("sandbox-exec", [
+        "-p",
+        macosSandboxProfile(root, deps.homeDir, { allowNetwork }),
+        "/usr/bin/true",
+      ])
+    ) {
       mechanism = { kind: "sandbox-exec" };
     } else if (
+      !allowNetwork &&
       probe("sandbox-exec", ["-p", macosNetworkOnlyProfile(root, deps.homeDir), "/usr/bin/true"])
     ) {
       mechanism = { kind: "unshare-net-only" };
@@ -682,11 +891,12 @@ export function wrapSandboxedCommand(
   deps: NetworkProbeDeps = {},
 ): SandboxWrapResult {
   const mechanism = detectSandboxMechanism(root, deps);
+  const allowNetwork = deps.allowNetwork === true;
   switch (mechanism.kind) {
     case "unshare-mount":
       return {
-        ...unshareMountWrap(executable, args, root, deps.homeDir),
-        networkIsolation: "unshare",
+        ...unshareMountWrap(executable, args, root, deps.homeDir, allowNetwork),
+        networkIsolation: allowNetwork ? "none" : "unshare",
         filesystemIsolation: "unshare-mount",
         readIsolation: "sensitive-masked",
       };
@@ -700,8 +910,13 @@ export function wrapSandboxedCommand(
     case "sandbox-exec":
       return {
         executable: "sandbox-exec",
-        args: ["-p", macosSandboxProfile(root, deps.homeDir), executable, ...args],
-        networkIsolation: "sandbox-exec",
+        args: [
+          "-p",
+          macosSandboxProfile(root, deps.homeDir, { allowNetwork }),
+          executable,
+          ...args,
+        ],
+        networkIsolation: allowNetwork ? "none" : "sandbox-exec",
         filesystemIsolation: "sandbox-exec",
         readIsolation: "sensitive-masked",
       };
@@ -711,13 +926,13 @@ export function wrapSandboxedCommand(
         args: [
           "--root",
           resolve(root),
-          "--deny-network",
+          ...(allowNetwork ? [] : ["--deny-network"]),
           "--mask-sensitive-reads",
           "--",
           executable,
           ...args,
         ],
-        networkIsolation: "windows-helper",
+        networkIsolation: allowNetwork ? "none" : "windows-helper",
         filesystemIsolation: "windows-helper",
         readIsolation: "windows-helper",
       };
@@ -750,18 +965,56 @@ export function wrapSandboxedCommand(
   }
 }
 
+export interface SandboxStatus {
+  networkIsolation: NetworkIsolation;
+  filesystemIsolation: FilesystemIsolation;
+  readIsolation: ReadIsolation;
+  /** True when any axis fell back to "none" (fail-open): the settings
+   * toggle being ON does not by itself mean isolation was achieved. */
+  degraded: boolean;
+  /** Human-readable degraded warning for UI/backend state, else null. */
+  warning: string | null;
+}
+
+/**
+ * Backend state for the fail-open signal: probe the mechanism for `root`
+ * (cached per root) and report the levels a sandboxed command would
+ * actually get, so the UI can show "sandbox on but degraded" instead of
+ * a bare ON toggle on Windows-without-helper / probe-failure machines.
+ */
+export function sandboxStatus(root: string, deps: NetworkProbeDeps = {}): SandboxStatus {
+  const wrapped = wrapSandboxedCommand("/bin/true", [], root, deps);
+  const degraded =
+    wrapped.networkIsolation === "none" ||
+    wrapped.filesystemIsolation === "none" ||
+    wrapped.readIsolation === "none";
+  return {
+    networkIsolation: wrapped.networkIsolation,
+    filesystemIsolation: wrapped.filesystemIsolation,
+    readIsolation: wrapped.readIsolation,
+    degraded,
+    warning: degraded
+      ? `Sandbox is on but degraded on this machine (network=${wrapped.networkIsolation}, ` +
+        `filesystem=${wrapped.filesystemIsolation}, reads=${wrapped.readIsolation}): ` +
+        `commands still get the env whitelist, HOME/TMPDIR redirect and write ` +
+        `detection, but missing axes are not prevented.`
+      : null,
+  };
+}
+
 /**
  * Directories whose churn is build/test output, not a write-scope escape.
- * `.jin` holds the audit log and the redirected HOME/TMPDIR, so it must be
- * ignored or every sandboxed run would flag itself. `node_modules` is a
- * symlink into the real project in implementation workspaces; writes through
- * it are a known residual gap (see module docstring) — following it here
- * would snapshot the user's real dependency tree on every command.
+ * `.jin/cache` holds the audit log and the redirected HOME/TMPDIR, so it
+ * must be ignored or every sandboxed run would flag itself — but `.jin`
+ * config/WAL files and `.git/hooks` + `.git/config` ARE snapshotted:
+ * when filesystem isolation is unavailable (fail-open), detection is the
+ * only signal that a command planted a hook or rewrote Jin config.
+ * `node_modules` is a symlink into the real project in implementation
+ * workspaces and is bound read-only where a mechanism exists; following
+ * it here would snapshot the user's real dependency tree every command.
  */
 const WRITE_SCAN_SKIP_DIRS = new Set([
   "node_modules",
-  ".git",
-  ".jin",
   ".hg",
   ".svn",
   "dist",
@@ -832,8 +1085,28 @@ export function snapshotWorkspaceWrites(
         continue;
       }
       if (stat.isDirectory()) {
-        if (!WRITE_SCAN_SKIP_DIRS.has(name)) walk(absolute, rel);
+        if (WRITE_SCAN_SKIP_DIRS.has(name)) continue;
+        // .git: only hooks/config/modules matter (objects/index churn is
+        // normal git use). .jin: everything except the cache redirect.
+        if (name === ".git") {
+          for (const sub of ["hooks", "modules"]) {
+            const subAbs = join(absolute, sub);
+            try {
+              if (lstatSync(subAbs).isDirectory()) walk(subAbs, `${rel}/${sub}`);
+            } catch {
+              // absent
+            }
+          }
+          continue;
+        }
+        if (name === "cache" && prefix === ".jin") continue;
+        walk(absolute, rel);
         continue;
+      }
+      // Inside .git only the config file is recorded; other files
+      // (index, HEAD, packed-refs) churn on legitimate git use.
+      if (prefix.endsWith(".git") || prefix.includes("/.git/")) {
+        if (!(name === "config" && (prefix === ".git" || prefix.endsWith("/.git")))) continue;
       }
       if (!stat.isFile()) continue;
       if (entries.size >= maxFiles) {
@@ -889,7 +1162,8 @@ export function diffWorkspaceWrites(
     changed.push(path);
     const outsideScope = allowed !== null && !allowed.has(path);
     const escape = signature !== undefined && symlinkEscapes(root, path, signature);
-    if (outsideScope || escape) violations.push(path);
+    // Protected paths are violations even if a caller allowed them.
+    if (outsideScope || escape || isProtectedWritePath(path)) violations.push(path);
   };
   for (const [path, signature] of after.entries) {
     if (before.entries.get(path) !== signature) consider(path, signature);

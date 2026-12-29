@@ -85,6 +85,42 @@ describe("rag worker", () => {
     }
   });
 
+  it("times out a wedged worker and falls back instead of hanging", async () => {
+    const wedged = join(bundleDir, "wedged-worker.cjs");
+    writeFileSync(
+      wedged,
+      [
+        'const { parentPort } = require("node:worker_threads");',
+        'parentPort.on("message", (msg) => {',
+        '  if (msg.kind === "rag-init") {',
+        '    parentPort.postMessage({ id: msg.id, ok: true, result: { vectorizer: "feature-hash", degraded: true, reason: "missing" } });',
+        "  }",
+        "  // every later request hangs forever",
+        "});",
+      ].join("\n"),
+    );
+    const reasons: string[] = [];
+    const client = createRagClient({
+      dbPath: join(root, "index3.db"),
+      fallbackStore: () => null,
+      workerPath: wedged,
+      requestTimeoutMs: 1000,
+      onFallback: (reason) => reasons.push(reason),
+    });
+    try {
+      await expect(client.update(root, scanProject(root, CONFIG), null)).rejects.toThrow(
+        /timed out/,
+      );
+      expect(client.executionStatus().via).toBe("fallback");
+      expect(reasons.join(" ")).toContain("timed out");
+      // Later requests are served by the fallback, not queued behind the wedge.
+      await client.update(root, scanProject(root, CONFIG), null);
+      expect((await client.search("invoice tax", 3))[0]?.path).toBe("src/invoice.ts");
+    } finally {
+      client.dispose();
+    }
+  });
+
   it("falls back in-process explicitly when the bundle is missing", async () => {
     const reasons: string[] = [];
     const client = createRagClient({

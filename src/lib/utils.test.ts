@@ -11,6 +11,7 @@ import {
   isAgentSettledPhase,
   isAgentWorkingPhase,
   isImeComposing,
+  isChatActionCurrent,
   isRetryDisabled,
   localizeCheckDetail,
   localizeCheckName,
@@ -326,30 +327,157 @@ describe("proposalTaskIssues", () => {
     files: ["src/a.ts"],
     ...patch,
   });
+  const withScope = (
+    tasks: ProposalView["intent"]["tasks"],
+    authorizedPaths: string[],
+    patch: Partial<ProposalView["intent"]> = {},
+  ) => {
+    const proposal = proposalWithTasks(tasks);
+    return { ...proposal, intent: { ...proposal.intent, ...patch }, authorizedPaths };
+  };
 
-  it("blocks tasks with no authorized files or no acceptance", () => {
-    expect(proposalTaskIssues(proposalWithTasks([task({})])).blocked).toBe(false);
-    const noFiles = proposalTaskIssues(proposalWithTasks([task({ files: [] })]));
-    expect(noFiles.blocked).toBe(true);
-    expect(noFiles.issues[0]).toMatchObject({ missingFiles: true, missingAcceptance: false });
-    const noAcceptance = proposalTaskIssues(proposalWithTasks([task({ acceptance: ["  "] })]));
-    expect(noAcceptance.blocked).toBe(true);
-    expect(noAcceptance.issues[0]).toMatchObject({
-      missingFiles: false,
-      missingAcceptance: true,
-    });
-    expect(proposalTaskIssues(proposalWithTasks([task({ files: undefined })])).blocked).toBe(true);
+  it("mirrors the backend guard: plan-wide scope and intent-wide acceptance", () => {
+    expect(proposalTaskIssues(withScope([task({})], ["src/a.ts"])).blocked).toBe(false);
+    // A task without files does not block when ops/touches authorize paths.
+    expect(proposalTaskIssues(withScope([task({ files: [] })], ["src/a.ts"])).blocked).toBe(false);
+    // No authorized path anywhere blocks, even if a task lists files the
+    // backend scope computation dropped.
+    const noScope = proposalTaskIssues(withScope([task({})], []));
+    expect(noScope).toMatchObject({ scopeEmpty: true, blocked: true });
+    // One task without acceptance does not block when another carries it,
+    // and node-intent invariants count as acceptance too.
+    expect(
+      proposalTaskIssues(
+        withScope([task({ acceptance: ["  "] }), task({ id: "task-2" })], ["src/a.ts"]),
+      ).blocked,
+    ).toBe(false);
+    expect(
+      proposalTaskIssues(
+        withScope([task({ acceptance: [] })], ["src/a.ts"], {
+          nodeIntents: [
+            { nodeId: "n1", statement: "s", invariants: ["holds"], acceptance: [] },
+          ] as ProposalView["intent"]["nodeIntents"],
+        }),
+      ).blocked,
+    ).toBe(false);
+    const noAcceptance = proposalTaskIssues(
+      withScope([task({ acceptance: ["  "] })], ["src/a.ts"]),
+    );
+    expect(noAcceptance).toMatchObject({ acceptanceEmpty: true, blocked: true });
   });
 
-  it("blocks an empty task list and exempts architecture-only proposals", () => {
-    expect(proposalTaskIssues(proposalWithTasks([]))).toMatchObject({
-      noTasks: true,
-      blocked: true,
-    });
+  it("blocks UI tasks without an executable assertion, like the backend", () => {
+    const ui = proposalTaskIssues(withScope([task({ files: ["src/App.tsx"] })], ["src/App.tsx"]));
+    expect(ui.blocked).toBe(true);
+    expect(ui.issues[0]).toMatchObject({ title: "Do it", missingUiAssertion: true });
+    const withAssertion = proposalTaskIssues(
+      withScope(
+        [
+          task({
+            files: ["src/App.tsx"],
+            assertions: [{ kind: "command", command: "pnpm build" }] as never,
+          }),
+        ],
+        ["src/App.tsx"],
+      ),
+    );
+    expect(withAssertion.blocked).toBe(false);
+  });
+
+  it("exempts architecture-only and architecture-mode proposals", () => {
     expect(
       proposalTaskIssues(proposalWithTasks([task({ files: [], acceptance: [] })], true)).blocked,
     ).toBe(false);
+    expect(
+      proposalTaskIssues(
+        withScope([task({ files: [], acceptance: [] })], [], { mode: "architecture" }),
+      ).blocked,
+    ).toBe(false);
     expect(proposalTaskIssues(null).blocked).toBe(false);
+    // No tasks alone does not block when scope + acceptance exist elsewhere.
+    expect(
+      proposalTaskIssues(
+        withScope([], ["src/a.ts"], {
+          nodeIntents: [
+            { nodeId: "n1", statement: "s", invariants: [], acceptance: ["ok"] },
+          ] as ProposalView["intent"]["nodeIntents"],
+        }),
+      ),
+    ).toMatchObject({ noTasks: true, blocked: false });
+  });
+});
+
+describe("isChatActionCurrent", () => {
+  const msg = (patch: Partial<ChatMessage>): ChatMessage => ({
+    id: "m1",
+    role: "assistant",
+    kind: "error",
+    content: "x",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    ...patch,
+  });
+
+  it("expires plain error retry once the conversation moved on", () => {
+    const error = msg({ id: "e1" });
+    expect(isChatActionCurrent({ message: error, messages: [error] })).toBe(true);
+    expect(
+      isChatActionCurrent({
+        message: error,
+        messages: [error, msg({ id: "u1", role: "user", kind: "text" })],
+      }),
+    ).toBe(false);
+  });
+
+  it("expires scan retry after completion and superseded duplicates", () => {
+    const first = msg({ id: "s1", kind: "scan", action: "retry-scan" });
+    const second = msg({ id: "s2", kind: "scan", action: "retry-scan" });
+    expect(
+      isChatActionCurrent({ message: first, messages: [first, second], firstScanComplete: false }),
+    ).toBe(false);
+    expect(
+      isChatActionCurrent({ message: second, messages: [first, second], firstScanComplete: false }),
+    ).toBe(true);
+    expect(
+      isChatActionCurrent({
+        message: second,
+        messages: [first, second],
+        firstScanComplete: true,
+        semanticRetryPending: false,
+      }),
+    ).toBe(false);
+    // Accepted-partial: complete but retry still pending stays live.
+    expect(
+      isChatActionCurrent({
+        message: second,
+        messages: [first, second],
+        firstScanComplete: true,
+        semanticRetryPending: true,
+      }),
+    ).toBe(true);
+  });
+
+  it("expires implementation retry for settled versions and later outcomes", () => {
+    const retry = msg({ id: "r1", action: "retry-implementation", proposalId: "v1" });
+    expect(
+      isChatActionCurrent({
+        message: retry,
+        messages: [retry],
+        versionStatus: "pending_implementation",
+      }),
+    ).toBe(true);
+    for (const status of ["verified", "cancelled", "rolled_back", "rejected"] as const) {
+      expect(
+        isChatActionCurrent({ message: retry, messages: [retry], versionStatus: status }),
+      ).toBe(false);
+    }
+    const landed = msg({ id: "i1", kind: "implementation", proposalId: "v1" });
+    expect(
+      isChatActionCurrent({
+        message: retry,
+        messages: [retry, landed],
+        versionStatus: "implemented",
+      }),
+    ).toBe(false);
   });
 });
 

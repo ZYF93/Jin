@@ -38,6 +38,7 @@ import {
   formatDuration,
   formatRate,
   formatRelative,
+  isAgentWorkingPhase,
   isReviewing,
   localizeCheckDetail,
   localizeCheckName,
@@ -239,9 +240,7 @@ function ProposalCard({ proposal }: { proposal: ProposalView }) {
             disabled={reviewOpen}
           >
             <ShieldCheck size={14} />
-            {proposal.architectureOnly || stale
-              ? t("review.approveArchitecture")
-              : t("review.approveImplement")}
+            {stale ? t("review.replan") : t("intent.inspectReview")}
           </button>
           <button
             className="btn btn-danger w-full"
@@ -336,22 +335,30 @@ function VersionRow({ version, current }: { version: VersionState; current: bool
   const intent = snapshot?.intents[version.intentId];
   const selectedReplay = selected && replay?.versionId === version.id ? replay : null;
   const configured = isProviderConfigured(app?.settings.provider);
+  const idle = app?.agent.phase === "idle" || app?.agent.phase === "error";
+  // Mirror the backend entry guards: no retry/cancel/amend while a scan
+  // runs, a proposal awaits decision, or the WAL is in repair mode —
+  // those clicks only produced error toasts.
+  const blocked =
+    !idle ||
+    app?.scan.phase === "scanning" ||
+    isReviewing(app?.proposal ?? null) ||
+    app?.wal.repairMode === true;
   const canRetry =
     configured &&
+    !blocked &&
     intent?.mode !== "architecture" &&
-    ["approved", "pending_implementation", "implemented", "verified"].includes(version.status) &&
-    (app?.agent.phase === "idle" || app?.agent.phase === "error");
-  const idle = app?.agent.phase === "idle" || app?.agent.phase === "error";
+    ["approved", "pending_implementation", "implemented", "verified"].includes(version.status);
   const canCancel =
-    idle &&
+    !blocked &&
     (version.status === "pending_implementation" ||
       version.status === "approved" ||
       version.status === "implemented" ||
       version.status === "verified");
   const canAmend =
+    !blocked &&
     version.status === "implemented" &&
-    hasFailedDrift(snapshot ? latestImplementation(snapshot, version) : null) &&
-    (app?.agent.phase === "idle" || app?.agent.phase === "error");
+    hasFailedDrift(snapshot ? latestImplementation(snapshot, version) : null);
   return (
     <details
       className={`group border-b border-[var(--border)] last:border-0 ${
@@ -713,7 +720,9 @@ function ProjectHealth() {
         <button
           className="flex w-full items-center gap-2 rounded-lg border border-[var(--warning)]/30 bg-[var(--warning)]/[0.06] px-2.5 py-2 text-left text-[11.5px] text-[var(--muted)] transition-colors hover:border-[var(--warning)]/50 hover:bg-[var(--warning)]/[0.1] disabled:opacity-50"
           onClick={() => void retrySemantic()}
-          disabled={busy === t("busy.scanning")}
+          disabled={
+            Boolean(busy) || isAgentWorkingPhase(app.agent.phase) || app.scan.phase === "scanning"
+          }
         >
           <ScanSearch size={13} className="shrink-0 text-[var(--warning)]" />
           {t("session.semanticPartialButton")}
@@ -742,7 +751,7 @@ function ProjectHealth() {
               — {t("intent.walConflictsNote")}
             </span>
           </button>
-          {app.proposal?.status !== "in_review" && !app.wal.repairMode ? (
+          {!isReviewing(app.proposal) && !app.wal.repairMode ? (
             <button
               className="btn mt-2 h-7 w-full text-[11px]"
               disabled={Boolean(busy)}
@@ -766,6 +775,11 @@ function ProjectHealth() {
                 {warning}
               </div>
             ))}
+            {warnings.length > 5 ? (
+              <div className="text-[11px] leading-relaxed text-[var(--faint)]">
+                {t("intent.warningsHidden", { count: warnings.length - 5 })}
+              </div>
+            ) : null}
           </div>
         </details>
       ) : null}
@@ -803,6 +817,7 @@ export function IntentPanel() {
   const retryImplementation = useJin((state) => state.retryImplementation);
   const cancelVersion = useJin((state) => state.cancelVersion);
   const agentPhase = app?.agent.phase ?? "idle";
+  const busy = useJin((state) => state.busy);
   const providerConfigured = isProviderConfigured(app?.settings.provider);
 
   return (
@@ -841,20 +856,29 @@ export function IntentPanel() {
               {proposal.intent.title}
             </div>
             {providerConfigured &&
+            !proposal.architectureOnly &&
             proposal.intent.mode !== "architecture" &&
+            app?.scan.phase !== "scanning" &&
+            !app?.wal.repairMode &&
             (agentPhase === "idle" || agentPhase === "error") ? (
               <button
                 className="btn mt-2.5 h-8 w-full text-[11.5px]"
+                disabled={Boolean(busy)}
                 onClick={() => void retryImplementation(proposal.id)}
               >
                 <RotateCcw size={12} />
                 {t("intent.reRunImplementation")}
               </button>
             ) : null}
-            {app?.snapshot?.versions[proposal.id]?.status === "pending_implementation" &&
+            {["pending_implementation", "approved"].includes(
+              app?.snapshot?.versions[proposal.id]?.status ?? "",
+            ) &&
+            app?.scan.phase !== "scanning" &&
+            !app?.wal.repairMode &&
             (agentPhase === "idle" || agentPhase === "error") ? (
               <button
                 className="btn mt-1.5 h-8 w-full text-[11.5px] text-[var(--danger)]"
+                disabled={Boolean(busy)}
                 title={t("intent.cancelVersionHint")}
                 onClick={() => void cancelVersion(proposal.id)}
               >

@@ -639,13 +639,10 @@ function ReviewDetails({ proposal }: { proposal: ProposalView }) {
             {t("review.planIncomplete")}
           </div>
           <ul className="mt-1.5 space-y-1 text-[11.5px] leading-relaxed text-[var(--muted)]">
-            {taskCheck.noTasks ? <li>{t("review.planNoTasks")}</li> : null}
+            {taskCheck.scopeEmpty ? <li>{t("review.taskMissingFiles")}</li> : null}
+            {taskCheck.acceptanceEmpty ? <li>{t("review.taskMissingAcceptance")}</li> : null}
             {taskCheck.issues.map((issue) => (
-              <li key={issue.taskId}>
-                <span className="font-medium text-[var(--text)]">{issue.title}</span>
-                {issue.missingFiles ? <> — {t("review.taskMissingFiles")}</> : null}
-                {issue.missingAcceptance ? <> — {t("review.taskMissingAcceptance")}</> : null}
-              </li>
+              <li key={issue.taskId}>{t("error.uiTaskNoAssertion", { title: issue.title })}</li>
             ))}
           </ul>
         </div>
@@ -772,16 +769,10 @@ function ReviewDetails({ proposal }: { proposal: ProposalView }) {
                       ))}
                     </div>
                   ) : null}
-                  {issue?.missingFiles ? (
+                  {issue?.missingUiAssertion ? (
                     <div className="mt-1.5 flex items-start gap-1.5 text-[11px] font-medium leading-relaxed text-[var(--danger)]">
                       <XCircle size={11} className="mt-0.5 shrink-0" />
-                      {t("review.taskMissingFiles")}
-                    </div>
-                  ) : null}
-                  {issue?.missingAcceptance ? (
-                    <div className="mt-1 flex items-start gap-1.5 text-[11px] font-medium leading-relaxed text-[var(--danger)]">
-                      <XCircle size={11} className="mt-0.5 shrink-0" />
-                      {t("review.taskMissingAcceptance")}
+                      {t("error.uiTaskNoAssertion", { title: task.title })}
                     </div>
                   ) : null}
                 </div>

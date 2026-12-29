@@ -57,6 +57,12 @@ if (!parentPort) {
 }
 
 let rag: RagService | null = null;
+/**
+ * RAG requests run strictly one at a time: an update mutates the index
+ * while a search reads it, and two updates would interleave their doc
+ * replacement. Scan/list requests are one-per-worker and unaffected.
+ */
+let ragChain: Promise<unknown> = Promise.resolve();
 
 async function handleRag(request: RagWorkerRequest): Promise<unknown> {
   switch (request.kind) {
@@ -97,7 +103,9 @@ parentPort.on("message", (request: ScanWorkerRequest | RagWorkerRequest) => {
     );
   };
   if (request.kind.startsWith("rag-")) {
-    handleRag(request as RagWorkerRequest).then(
+    const run = ragChain.catch(() => undefined).then(() => handleRag(request as RagWorkerRequest));
+    ragChain = run;
+    run.then(
       (result) => reply(true, result),
       (error: unknown) => reply(false, error instanceof Error ? error.message : String(error)),
     );

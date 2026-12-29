@@ -47,6 +47,17 @@ describe("evaluateBundleBudget", () => {
     expect(result.detail).toContain("no bundle budgets");
   });
 
+  it("fails (not empty pass) when budgets measure no assets", () => {
+    expect(evaluateBundleBudget([], { totalBytes: 1000 }).status).toBe("fail");
+    expect(evaluateBundleBudget([], { totalBytes: 1000 }).detail).toContain("no assets");
+    expect(
+      evaluateBundleBudget([{ path: "index.html", bytes: 10 }], { jsBytes: 1000 }).status,
+    ).toBe("fail");
+    expect(
+      evaluateBundleBudget([{ path: "a.js", bytes: 10 }], { cssBytes: 1000 }).detail,
+    ).toContain("no CSS assets");
+  });
+
   it("formats bytes", () => {
     expect(formatBytes(512)).toBe("512 B");
     expect(formatBytes(2048)).toBe("2.0 KiB");

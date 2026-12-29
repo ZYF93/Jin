@@ -20,9 +20,12 @@ import { packageManagerFor } from "./verify";
  * sooner). This catches "compiles and tests pass, but the app crashes on
  * boot" — the class of failure typecheck/test/lint cannot see.
  *
- * HTTP probe: while the process runs, `GET /` is polled on the injected
- * PORT and on any `localhost:<port>` / `127.0.0.1:<port>` the script
- * prints. A response below 500 passes early with the status recorded;
+ * HTTP probe: while the process runs, `GET /` is polled ONLY on the
+ * injected PORT (pre-probed free before spawn, so an answer is
+ * attributable to the child). Ports the script merely prints are never
+ * probed or credited — they may belong to another server the user
+ * already runs, and crediting them verified that server, not this
+ * script. A response below 500 on the injected port passes early;
  * only-5xx responses fail at the window end (the server is up but broken);
  * no HTTP response at all still passes on liveness in the default "auto"
  * mode, because the script may not be an HTTP server — the detail says no
@@ -36,10 +39,12 @@ import { packageManagerFor } from "./verify";
  * - Liveness/HTTP-200 on `/` is not correctness: routes, auth, and data
  *   are unchecked.
  * - `PORT`/`HOST` are injected best-effort; scripts that hard-code a port
- *   ignore them and may collide with a dev server the user already runs
- *   (output-discovered ports are probed too, which can hit that other
- *   server — the detail names the port that answered). That is why this
- *   is opt-in (settings `agent.smokeTest`, default off) and only ever
+ *   ignore them. Their printed port is named in the detail as
+ *   unattributed, never probed. Ready/listening output alone never
+ *   passes early either (a script can print "ready" and then crash, or
+ *   print it about something else): without an HTTP answer on the
+ *   injected port the full probe window must elapse alive. This is
+ *   opt-in (settings `agent.smokeTest`, default off) and only ever
  *   runs in the isolated workspace copy.
  * - The process group is always killed when the probe ends, pass or fail.
  */
@@ -47,10 +52,10 @@ import { packageManagerFor } from "./verify";
 export const DEFAULT_SMOKE_PROBE_MS = 8_000;
 const MAX_OUTPUT_BYTES = 32 * 1024;
 const READY_PATTERN =
-  /\b(?:ready|listening|started|server running|running at|localhost|127\.0\.0\.1)\b/i;
+  /\b(?:ready|listening|server running|running at|started server|server started)\b/i;
+const NOT_READY_PATTERN =
+  /\b(?:not ready|failed to (?:start|listen)|error|exception|eaddrinuse)\b/i;
 const OUTPUT_PORT_PATTERN = /(?:localhost|127\.0\.0\.1):(\d{2,5})\b/g;
-/** After ready output, wait this long for an HTTP answer before passing. */
-const READY_HTTP_GRACE_MS = 1_500;
 const HTTP_POLL_MS = 250;
 const HTTP_TIMEOUT_MS = 800;
 
@@ -180,7 +185,13 @@ export async function runSmokeCheck(
     200,
     Math.min(30_000, Math.round(options.probeMs ?? DEFAULT_SMOKE_PROBE_MS)),
   );
-  const port = await freePort();
+  // Pick an injected port that is not already answering: an answer from
+  // a pre-existing server must never be credited to the child.
+  let port = await freePort();
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    if ((await probeHttp(port, "/")) === null) break;
+    port = await freePort();
+  }
   if (options.signal?.aborted) throw abortError();
   const manager = packageManagerFor(root);
   const isWindows = process.platform === "win32";
@@ -223,7 +234,8 @@ export async function runSmokeCheck(
     let readySeen = false;
     let httpOk: { status: number; port: number } | null = null;
     let httpServerError: { status: number; port: number } | null = null;
-    const candidatePorts = new Set<number>([port]);
+    const printedPorts = new Set<number>();
+    let exited = false;
     const started = Date.now();
     const child = spawn(wrapped.executable, wrapped.args, {
       cwd: root,
@@ -247,11 +259,14 @@ export async function runSmokeCheck(
       if (httpServerError) {
         return ` HTTP GET ${httpPath} on 127.0.0.1:${httpServerError.port} answered ${httpServerError.status} (server error) and never recovered within the probe window.`;
       }
-      return ` No HTTP answer on the injected PORT=${port} or any printed localhost port (the script may not be an HTTP server, or hard-codes its own port).`;
+      const printed =
+        printedPorts.size > 0
+          ? ` It printed loopback port(s) ${[...printedPorts].join(", ")}, which were not probed or credited (unattributed — they may belong to another server); make the script honour $PORT to get HTTP credit.`
+          : "";
+      return ` No HTTP answer on the injected PORT=${port} (the script may not be an HTTP server, or hard-codes its own port).${printed}`;
     };
     const cleanup = (): void => {
       clearTimeout(timer);
-      if (graceTimer) clearTimeout(graceTimer);
       if (pollTimer) clearInterval(pollTimer);
       options.signal?.removeEventListener("abort", onAbort);
     };
@@ -312,21 +327,17 @@ export async function runSmokeCheck(
       });
     }, probeMs);
     timer.unref?.();
-    let graceTimer: NodeJS.Timeout | null = null;
     let pollTimer: NodeJS.Timeout | null = null;
     const pollHttp = async (): Promise<void> => {
-      if (settled || httpOk) return;
-      for (const candidate of candidatePorts) {
-        if (settled || httpOk) return;
-        const status = await probeHttp(candidate, httpPath);
-        if (settled || status === null) continue;
-        if (status < 500) {
-          httpOk = { status, port: candidate };
-          finish({ name, status: "pass", detail: passDetail("served HTTP") });
-          return;
-        }
-        httpServerError = { status, port: candidate };
+      if (settled || httpOk || exited) return;
+      const status = await probeHttp(port, httpPath);
+      if (settled || exited || status === null) return;
+      if (status < 500) {
+        httpOk = { status, port };
+        finish({ name, status: "pass", detail: passDetail("served HTTP") });
+        return;
       }
+      httpServerError = { status, port };
     };
     if (httpEnabled) {
       pollTimer = setInterval(() => void pollHttp(), HTTP_POLL_MS);
@@ -340,38 +351,18 @@ export async function runSmokeCheck(
     options.signal?.addEventListener("abort", onAbort, { once: true });
     const onData = (chunk: Buffer): void => {
       output = (output + chunk.toString("utf8")).slice(-MAX_OUTPUT_BYTES);
-      if (httpEnabled) {
-        for (const match of output.matchAll(OUTPUT_PORT_PATTERN)) {
-          const discovered = Number(match[1]);
-          if (discovered > 0 && discovered <= 65_535) candidatePorts.add(discovered);
+      for (const match of output.matchAll(OUTPUT_PORT_PATTERN)) {
+        const discovered = Number(match[1]);
+        if (discovered > 0 && discovered <= 65_535 && discovered !== port) {
+          printedPorts.add(discovered);
         }
       }
-      if (!settled && !readySeen && READY_PATTERN.test(output)) {
-        readySeen = true;
-        if (!httpEnabled) {
-          finish({
-            name,
-            status: "pass",
-            detail: passDetail("printed ready/listening output and was still alive"),
-          });
-          return;
-        }
-        // Give the HTTP probe a short grace period after ready output so
-        // a real server is verified over HTTP, not just by its log line;
-        // a 5xx-only server keeps the full window to recover.
-        graceTimer = setTimeout(
-          () => {
-            if (settled || httpOk || httpServerError) return;
-            if (httpMode === "require") return; // full window decides
-            finish({
-              name,
-              status: "pass",
-              detail: passDetail("printed ready/listening output and was still alive"),
-            });
-          },
-          Math.min(READY_HTTP_GRACE_MS, probeMs),
-        );
-        graceTimer.unref?.();
+      if (!readySeen) {
+        // Affirmative ready line only; "not ready"/error lines do not
+        // count, and ready output never passes early by itself.
+        readySeen = output
+          .split("\n")
+          .some((line) => READY_PATTERN.test(line) && !NOT_READY_PATTERN.test(line));
       }
     };
     child.stdout?.on("data", onData);
@@ -384,6 +375,7 @@ export async function runSmokeCheck(
       });
     });
     child.on("close", (code) => {
+      exited = true;
       if (settled) return;
       finish({
         name,

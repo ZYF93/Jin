@@ -144,7 +144,7 @@ describe("git freshness", () => {
           id: "m1",
           role: "system",
           kind: "implementation",
-          content: "restored",
+          content: "Restored the checkpoint: 1 file(s) restored.",
           createdAt: "2026-01-01T00:00:00.000Z",
         } as AppState["messages"][number],
       ]),

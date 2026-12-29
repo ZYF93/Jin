@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import {
   parseWorktreeList,
@@ -98,6 +101,40 @@ describe("WorktreeService", () => {
     const service = new WorktreeService(ROOT, dirty);
     await expect(service.remove(ROOT)).rejects.toMatchObject({ code: "is-main" });
     await expect(service.remove("fix-login")).rejects.toMatchObject({ code: "dirty" });
+  });
+
+  it("refuses removal when only ignored files would be deleted", async () => {
+    const ignored: GitRunner = async (_root, args) => {
+      if (args[0] === "worktree") return { stdout: LIST, stderr: "", code: 0 };
+      expect(args).toContain("--ignored=matching");
+      return { stdout: "!! .env\n", stderr: "", code: 0 };
+    };
+    const service = new WorktreeService(ROOT, ignored);
+    await expect(service.remove("fix-login")).rejects.toMatchObject({ code: "dirty" });
+  });
+
+  it("refuses removal when git status itself fails", async () => {
+    const broken: GitRunner = async (_root, args) => {
+      if (args[0] === "worktree") return { stdout: LIST, stderr: "", code: 0 };
+      return { stdout: "", stderr: "fatal: not a git repository", code: 128 };
+    };
+    const service = new WorktreeService(ROOT, broken);
+    await expect(service.remove("fix-login")).rejects.toMatchObject({ code: "git-failed" });
+  });
+
+  it("sees through a symlinked base directory into the repo", () => {
+    const root = mkdtempSync(join(tmpdir(), "jin-worktree-"));
+    try {
+      mkdirSync(join(root, "repo", "nested"), { recursive: true });
+      symlinkSync(join(root, "repo", "nested"), join(root, "link"));
+      const { run } = fakeGit({});
+      const service = new WorktreeService(join(root, "repo"), run);
+      expect(() => service.pathFor("x", join(root, "link"))).toThrowError(
+        expect.objectContaining({ code: "inside-repo" }),
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("force-removes a dirty worktree and keeps the branch", async () => {

@@ -64,6 +64,26 @@ describe("implementation workspace", () => {
     }
   });
 
+  it("excludes nested package build output and coverage, keeps source build dirs", async () => {
+    const root = fixture();
+    mkdirSync(join(root, "packages", "web", "dist"), { recursive: true });
+    mkdirSync(join(root, "packages", "web", "coverage"), { recursive: true });
+    mkdirSync(join(root, "packages", "web", "src", "build"), { recursive: true });
+    writeFileSync(join(root, "packages", "web", "package.json"), JSON.stringify({ name: "web" }));
+    writeFileSync(join(root, "packages", "web", "dist", "index.html"), "stale");
+    writeFileSync(join(root, "packages", "web", "coverage", "lcov.info"), "stale");
+    writeFileSync(join(root, "packages", "web", "src", "build", "helper.ts"), "export {};");
+    const workspace = await createImplementationWorkspace(root);
+    try {
+      expect(existsSync(join(workspace, "packages", "web", "dist"))).toBe(false);
+      expect(existsSync(join(workspace, "packages", "web", "coverage"))).toBe(false);
+      expect(existsSync(join(workspace, "packages", "web", "src", "build", "helper.ts"))).toBe(
+        true,
+      );
+    } finally {
+      await disposeImplementationWorkspace(workspace);
+    }
+  });
   it("rejects an already-aborted copy instead of leaving a partial workspace", async () => {
     const root = fixture();
     const controller = new AbortController();

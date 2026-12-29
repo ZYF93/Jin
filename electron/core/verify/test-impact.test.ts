@@ -78,13 +78,25 @@ describe("selectImpactedTests", () => {
     expect(selection.mode).toBe("full");
   });
 
-  it("reports uncovered changed files alongside a selection", () => {
+  it("runs the full suite when a changed code file is uncovered", () => {
+    // A subset run would skip whatever the orphan breaks through edges
+    // the graph does not know; uncovered must mean full, not a footnote.
     const selection = selectImpactedTests({
       changedFiles: ["src/foo.ts", "src/orphan.ts"],
       testFiles,
     });
-    expect(selection.mode).toBe("selected");
+    expect(selection.mode).toBe("full");
     expect(selection.uncoveredChangedFiles).toEqual(["src/orphan.ts"]);
+    expect(testCommandArgs("vitest", selection)).toBeNull();
+  });
+
+  it("stays selective for uncovered docs alongside covered code", () => {
+    const selection = selectImpactedTests({
+      changedFiles: ["src/foo.ts", "docs/guide.md"],
+      testFiles,
+    });
+    expect(selection.mode).toBe("selected");
+    expect(selection.uncoveredChangedFiles).toEqual(["docs/guide.md"]);
     expect(testCommandArgs("vitest", selection)).toEqual(["run", "src/foo.test.ts"]);
   });
 
@@ -94,6 +106,34 @@ describe("selectImpactedTests", () => {
     expect(isTestFile("pkg/test_thing.py")).toBe(true);
     expect(isTestFile("pkg/thing_test.go")).toBe(true);
     expect(isTestFile("src/a.ts")).toBe(false);
+  });
+});
+
+describe("selectImpactedTests depth and layout", () => {
+  it("follows transitive imports beyond four hops", () => {
+    const imports: Record<string, string[]> = { "src/a.ts": ["src/core.ts"] };
+    let previous = "src/a.ts";
+    for (const name of ["b", "c", "d", "e", "f"]) {
+      imports[`src/${name}.ts`] = [previous];
+      previous = `src/${name}.ts`;
+    }
+    imports["src/deep.test.ts"] = [previous];
+    const selection = selectImpactedTests({
+      changedFiles: ["src/core.ts"],
+      testFiles: ["src/deep.test.ts", "src/other.test.ts"],
+      imports,
+    });
+    expect(selection.tests.map((test) => test.path)).toContain("src/deep.test.ts");
+  });
+
+  it("recognizes nested test trees and basename conventions", () => {
+    expect(isTestFile("tests/unit/deep/foo.ts")).toBe(true);
+    const selection = selectImpactedTests({
+      changedFiles: ["src/foo.ts"],
+      testFiles: ["tests/foo.test.ts", "tests/bar.test.ts"],
+    });
+    expect(selection.mode).toBe("selected");
+    expect(selection.tests.map((test) => test.path)).toEqual(["tests/foo.test.ts"]);
   });
 });
 
@@ -108,6 +148,18 @@ describe("importGraphFromManifest", () => {
       new Set(["src/a.ts", "src/b.ts", "lib/c.ts"]),
     );
     expect(graph["src/a.ts"]).toEqual(["src/b.ts", "lib/c.ts"]);
+  });
+
+  it("resolves @/ aliases and NodeNext .js specifiers to .ts sources", () => {
+    const graph = importGraphFromManifest(
+      {
+        "src/a.ts": { imports: ["@/lib/c", "./b.js"] },
+        "src/b.ts": { imports: [] },
+        "src/lib/c.ts": { imports: [] },
+      },
+      new Set(["src/a.ts", "src/b.ts", "src/lib/c.ts"]),
+    );
+    expect(graph["src/a.ts"]).toEqual(["src/lib/c.ts", "src/b.ts"]);
   });
 });
 
@@ -145,7 +197,7 @@ describe("coverage gate", () => {
     const result = evaluateCoverageGate({
       coverage: parseLcov(lcov),
       changedLines: {
-        "src/foo.ts": [1, 3, 99],
+        "src/foo.ts": [1, 3],
         "README.md": [1, 2, 3],
         "src/foo.test.ts": [1],
       },

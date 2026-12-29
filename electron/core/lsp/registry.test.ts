@@ -15,6 +15,20 @@ describe("languageServerSpecFor", () => {
     }
   });
 
+  it("bundled spec runs Electron as Node in the packaged app", () => {
+    const versions = process.versions as Record<string, string | undefined>;
+    versions.electron = "44.0.0";
+    try {
+      const statuses = detectLanguageServers(["src/a.ts"], []);
+      const bundled = statuses.find((status) => status.id === "typescript-bundled");
+      if (bundled) {
+        const spec = languageServerSpecFor(bundled, []);
+        expect(spec?.env?.ELECTRON_RUN_AS_NODE).toBe("1");
+      }
+    } finally {
+      delete versions.electron;
+    }
+  });
   it("returns null for unknown server ids", () => {
     const spec = languageServerSpecFor(
       {

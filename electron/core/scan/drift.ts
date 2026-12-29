@@ -53,15 +53,17 @@ function memberNames(entry: ScanManifestEntry): string[] {
 }
 
 function sameList(a: readonly string[], b: readonly string[]): boolean {
-  if (a.length !== b.length) return false;
-  const sortedA = sorted(a);
-  const sortedB = sorted(b);
-  return sortedA.every((value, index) => value === sortedB[index]);
+  // Set comparison: duplicate exports/members from the parser (or a
+  // manifest written by an older parser) are not structural movement.
+  const setA = new Set(a);
+  const setB = new Set(b);
+  if (setA.size !== setB.size) return false;
+  return [...setA].every((value) => setB.has(value));
 }
 
 /**
  * Structural diff between two scan manifests. A file whose mtime/size moved
- * but whose imports/exports/members/kind/title/responsibility are identical
+ * but whose imports/exports/members/kind/language are identical
  * (touch, formatter-only whitespace that the parser cannot see) is NOT a
  * change — rescan budget should follow architecture-relevant movement.
  */
@@ -85,8 +87,9 @@ export function diffScanManifests(previous: ScanManifest, next: ScanManifest): M
     if (!sameList(before.exports, after.exports)) fields.push("exports");
     if (!sameList(memberNames(before), memberNames(after))) fields.push("members");
     if (before.kind !== after.kind) fields.push("kind");
-    if (before.title !== after.title) fields.push("title");
-    if (before.responsibility !== after.responsibility) fields.push("responsibility");
+    // title/responsibility are derived/semantic, not structural: a
+    // reparse resets responsibility to "" and a parser-version bump
+    // re-derives titles, so either would report every file changed.
     if (before.language !== after.language) fields.push("language");
     if (fields.length === 0) {
       unchangedFiles += 1;
@@ -148,7 +151,7 @@ export interface DriftThresholds {
   majorRatio?: number;
   /** Drift ratio at/above which severity becomes `stale` + full rescan. Default 0.35. */
   staleRatio?: number;
-  /** Absolute changed+added+removed files that alone force `major`. Default 25. */
+  /** Absolute drift units (orphaned+missing+uncovered) that alone force `major`. Default 25. */
   majorFileCount?: number;
 }
 
@@ -205,39 +208,52 @@ export function assessArchitectureDrift(input: {
     if (node.level === "L0") moduleIds.add(node.id);
   };
 
+  // An L1 entity may claim several files (metadata.files); node.file is
+  // only its primary. Coverage/orphan/symbol checks must use the whole
+  // claimed set or every secondary file reads as uncovered drift.
+  const claimedFiles = (node: ArchNode): string[] => {
+    const meta = Array.isArray(node.metadata?.files)
+      ? node.metadata.files.filter((value): value is string => typeof value === "string")
+      : [];
+    return [...new Set([...meta, ...(node.file ? [node.file] : [])])];
+  };
+
   for (const node of Object.values(input.nodes)) {
     if (node.status === "deprecated") continue;
-    if (!node.file) continue;
-    if (node.level === "L1") coveredFiles.add(node.file);
-    const entry = input.currentManifest[node.file];
-    if (!entry) {
+    const files = claimedFiles(node);
+    if (files.length === 0) continue;
+    if (node.level === "L1") for (const file of files) coveredFiles.add(file);
+    const existing = files.filter((file) => input.currentManifest[file]);
+    for (const file of files) {
+      if (input.currentManifest[file]) continue;
       // A node may point at a directory-ish path the scanner never emits;
       // only flag it when the previous manifest knew the file (it was real
       // and disappeared) or the path looks like a source file.
-      if (node.file in input.previousManifest || /\.[a-z0-9]+$/i.test(node.file)) {
+      if (file in input.previousManifest || /\.[a-z0-9]+$/i.test(file)) {
         orphanedNodes.push({
           nodeId: node.id,
           name: node.name,
           level: node.level,
-          file: node.file,
+          file,
           symbol: node.symbol,
         });
         markAffected(node);
       }
-      continue;
     }
-    if (node.symbol) {
-      const known = new Set([
-        ...entry.exports,
-        ...entry.members.map((member) => member.name),
-        entry.title,
-      ]);
+    if (node.symbol && existing.length > 0) {
+      const known = new Set<string>();
+      for (const file of existing) {
+        const entry = input.currentManifest[file]!;
+        for (const name of entry.exports) known.add(name);
+        for (const member of entry.members) known.add(member.name);
+        known.add(entry.title);
+      }
       if (!known.has(node.symbol)) {
         missingSymbols.push({
           nodeId: node.id,
           name: node.name,
           level: node.level,
-          file: node.file,
+          file: node.file || existing[0]!,
           symbol: node.symbol,
         });
         markAffected(node);
@@ -253,14 +269,14 @@ export function assessArchitectureDrift(input: {
     ...manifest.changedFiles.map((change) => change.path),
   ]);
   for (const node of Object.values(input.nodes)) {
-    if (node.file && changedPaths.has(node.file)) markAffected(node);
+    if (claimedFiles(node).some((file) => changedPaths.has(file))) markAffected(node);
   }
 
   const uncoveredFiles = sorted([...currentFiles].filter((path) => !coveredFiles.has(path)));
 
   const graphSurface = Math.max(
     1,
-    Object.values(input.nodes).filter((node) => node.level !== "L0").length,
+    Object.values(input.nodes).filter((node) => node.level === "L1").length,
     currentFiles.size,
   );
   const driftUnits = orphanedNodes.length + missingSymbols.length + uncoveredFiles.length;
@@ -270,9 +286,14 @@ export function assessArchitectureDrift(input: {
 
   let severity: DriftSeverity = "fresh";
   if (hasGraph && driftUnits > 0) severity = "minor";
+  // Changed-but-covered files are incremental scope, not drift: a large
+  // refactor touching 25 covered files with every symbol intact is not
+  // major drift. majorFileCount therefore counts drift units
+  // (orphaned + missing + uncovered), not raw manifest movement.
   if (
     hasGraph &&
-    (driftRatio >= thresholds.majorRatio || movedFiles >= thresholds.majorFileCount)
+    driftUnits > 0 &&
+    (driftRatio >= thresholds.majorRatio || driftUnits >= thresholds.majorFileCount)
   ) {
     severity = "major";
   }

@@ -75,26 +75,59 @@ export function frontendPaths(paths: readonly string[]): string[] {
 
 /**
  * Deterministic runtime evidence for a frontend change: a passing build
- * (root or monorepo package variant), a passing startup smoke probe, or a
- * passing command assertion. Typecheck/lint/test alone do not prove the UI
- * bundles or renders, so they do not count.
+ * (root or monorepo package variant), a passing startup smoke probe that
+ * actually answered HTTP, a passing command assertion that plausibly
+ * builds/renders, or a passing browser check. Typecheck/lint/test alone
+ * do not prove the UI bundles or renders, so they do not count.
+ *
+ * Name-only trust is the failure mode here: a script called `build:docs`,
+ * a check named `anything: build`, an assertion `$ echo ok`, or a smoke
+ * pass that only proved the process stayed alive must not count as
+ * frontend runtime evidence. Build names are restricted to the variants
+ * the verify stage actually selects (plus prod/production), with an
+ * optional monorepo `dir: ` prefix; command assertions must mention a
+ * build/render/start tool or script; smoke must carry its HTTP answer
+ * in the detail the smoke stage recorded.
  */
+const BUILD_EVIDENCE_NAMES = new Set([
+  "build",
+  "build:app",
+  "build:web",
+  "build:client",
+  "build:renderer",
+  "build:frontend",
+  "build:prod",
+  "build:production",
+  "compile",
+]);
+
+const RENDER_COMMAND =
+  /\b(?:build(?::[a-z-]+)?|vite|webpack|rollup|esbuild|parcel|next|nuxt|astro|svelte-kit|ng\s+build|expo|storybook|playwright|cypress|preview|serve|dev|start)\b/i;
+
 export function hasFrontendRuntimeEvidence(checks: readonly ImplementationCheck[]): boolean {
   return checks.some((check) => {
     if (check.status !== "pass") return false;
-    const name =
-      check.name.includes(": ") && !check.name.startsWith("assertion:")
-        ? check.name.slice(check.name.lastIndexOf(": ") + 2)
-        : check.name;
-    return (
-      /^(build(:[a-z-]+)?|compile)$/.test(name) ||
-      check.name === "smoke: startup" ||
-      check.name.startsWith("assertion: $") ||
-      // A passing browser check loaded the real frontend in a hidden
-      // window — the strongest runtime evidence there is. A skip (no
-      // Electron/display, no build output) never counts.
-      check.name.startsWith("browser:")
-    );
+    if (check.name.startsWith("browser: ")) return true;
+    if (check.name === "smoke: startup") {
+      // Liveness-only smoke (no HTTP answer) proves the process did not
+      // crash; it does not prove the frontend serves/renders.
+      return /HTTP GET \S+ on 127\.0\.0\.1:\d+ answered [1-4]\d\d/.test(check.detail);
+    }
+    if (check.name.startsWith("assertion: $")) {
+      const command = check.name.slice("assertion: $".length).trim();
+      // `$ echo build` mentions a build; it does not run one.
+      if (/^(?:echo|printf|true|:|exit\s+0)\b/.test(command)) return false;
+      return RENDER_COMMAND.test(command);
+    }
+    if (check.name.startsWith("assertion:") || check.name.startsWith("constraint:")) return false;
+    // Monorepo checks are labelled "<dir>: <script>"; the script part is
+    // what must be a known build variant. A bare "<anything>: build"
+    // from some other stage is not evidence either — the prefix must
+    // look like a package directory (contains "/" or is a plain dir
+    // name) AND the script must be a build variant; both are checked.
+    const labelled = /^([A-Za-z0-9@._/-]+): ([a-z][a-z0-9:-]*)$/.exec(check.name);
+    const script = labelled ? labelled[2]! : check.name;
+    return BUILD_EVIDENCE_NAMES.has(script);
   });
 }
 
@@ -140,11 +173,24 @@ export function frontendEvidenceCheck(
 
 /** Find an explicit frontend-evidence waiver among acceptance criteria. */
 export function frontendEvidenceWaiver(criteria: readonly string[]): string | undefined {
-  return criteria.find(
-    (criterion) =>
-      /(waiv|豁免)/i.test(criterion) &&
-      /(frontend|ui|runtime evidence|前端|界面|运行证据)/i.test(criterion),
-  );
+  return criteria.find((criterion) => {
+    if (!/(waiv|豁免)/i.test(criterion)) return false;
+    if (!/(frontend|ui|runtime evidence|前端|界面|运行证据)/i.test(criterion)) return false;
+    // A negated waiver ("do not waive…", "frontend evidence must not be
+    // waived", "不豁免前端运行证据", "禁止豁免") is the opposite of a
+    // waiver; keyword matching alone turned it into one.
+    if (
+      /(?:do\s+not|does\s+not|must\s+not|shall\s+not|never|no|not|n't|cannot|can't|without)\b[^.;。；]{0,40}\bwaiv/i.test(
+        criterion,
+      ) ||
+      /\bwaiv\w*\b[^.;。；]{0,30}\b(?:not|never|no\s+longer)\b/i.test(criterion) ||
+      /(?:不|未|无|禁止|不得|不能|不要|拒绝|取消)[^。；;]{0,12}豁免/.test(criterion) ||
+      /豁免[^。；;]{0,12}(?:不成立|无效|取消|拒绝)/.test(criterion)
+    ) {
+      return false;
+    }
+    return true;
+  });
 }
 
 /**

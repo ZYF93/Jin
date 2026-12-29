@@ -532,12 +532,11 @@ const en = {
   "review.warningsHint":
     "Parts of the generated plan were dropped or adjusted before review. Check them before approving — you are approving the trimmed plan.",
   "review.planIncomplete": "This plan is incomplete and cannot be approved yet:",
-  "review.planNoTasks": "The plan has no tasks.",
   "review.taskMissingFiles": "No authorized files — implementation would have no writable scope.",
   "review.taskMissingAcceptance": "No acceptance criteria — verification cannot pass.",
   "review.approveBlocked": "Plan incomplete",
   "review.approveBlockedHint":
-    "Reject this plan and describe the change again — a task is missing authorized files or acceptance criteria.",
+    "Reject this plan and describe the change again — see the blocking reasons above (no authorized scope, no acceptance, or a UI task without an executable assertion).",
   "review.staleApprove": "Plan expired",
   "review.expandAll": "Show all {count} changes",
   "review.assertions": "Deterministic assertions (checked by code)",
@@ -1246,7 +1245,7 @@ const en = {
   "session.retainedEditsTooLarge":
     "The staged edits ({mb} MB) exceeded the retained-staging size cap, so only the failure evidence was kept; retrying will inject the failure reason and re-derive the edits.",
   "session.retainedPersistFailed":
-    "Retained staging could not be saved to .jin/cache/retained.json, so it only lives in memory this session and will not survive a restart.",
+    "Retained staging could not be saved to .jin/cache/retained.json, so its on-disk state may be stale after a restart (kept staging may be lost, or discarded staging may reappear until WAL alignment prunes it).",
   "session.retainedRestored":
     "Retained staging from a failed implementation was restored ({count} staged file, failure evidence kept). Retry or re-run acceptance to pick up where it stopped.|Retained staging from a failed implementation was restored ({count} staged files, failure evidence kept). Retry or re-run acceptance to pick up where it stopped.",
   "session.retainedRestoredEvidenceOnly":
@@ -1264,7 +1263,7 @@ const en = {
   "session.checkpointDropOverCount": "over the checkpoint limit (newest 20 kept)",
   "session.checkpointDropMissing": "version no longer in the WAL",
   "session.checkpointPersistFailed":
-    "The pre-implementation checkpoint could not be saved to .jin/cache/checkpoints.json, so undo only works in this session and will not survive a restart.",
+    "The checkpoint state could not be saved to .jin/cache/checkpoints.json, so undo/rollback availability may differ after a restart (a new checkpoint may be lost, or a retired one may reappear until WAL alignment prunes it).",
   "checkpoint.cacheCorrupt":
     "The checkpoint file (checkpoints.json) was corrupt or in an unsupported format, so no checkpoints were restored and undo/rollback from before the restart is unavailable. The original was preserved as {backup} and Jin will not overwrite it; fix or remove .jin/cache/checkpoints.json to re-enable checkpoint persistence.",
   "error.invariantTextRequired": "An invariant description is required to draft a property test.",
@@ -1534,11 +1533,34 @@ const en = {
   "verify.projectChecks": "project checks",
   "verify.reuseCheck": "reuse",
   "verify.languageDiagnostics": "language diagnostics",
+  "error.partialScanNotPending":
+    "There is no incomplete first scan waiting to be accepted — it already completed, or no partial design is pending. Rescan if the architecture looks out of date.",
+  "error.cancelWalFailed":
+    "The cancel/rollback decision could not be written to the WAL, so the version state was not changed: {message}. Nothing was discarded; fix the ledger problem and retry.",
+  "session.emptyProjectPersistFailed":
+    "Chat was unlocked for this empty project, but the unlock could not be saved ({message}), so a restart may ask for a first scan again.",
+  "session.undoRescanSkipped":
+    "The checkpoint was restored, but the follow-up rescan was skipped ({message}), so the architecture view may be stale until the next scan.",
+  "scan.moreWarnings": " (+{count} more warning(s) not shown)",
+  "intent.warningsHidden": "… {count} more warning(s) not shown",
+  "toast.noStaleProposal": "There is no stale proposal to re-plan.",
+  "toast.noProposalRevise": "There is no proposal in review to revise, or the feedback was empty.",
 } as const;
-
 export type MessageKey = keyof typeof en;
 
 const zh: Record<MessageKey, string> = {
+  "error.partialScanNotPending":
+    "没有等待接受的不完整首次扫描——它已经完成，或没有待处理的半成品设计。若架构看起来过期，请重新扫描。",
+  "error.cancelWalFailed":
+    "取消/回滚决定未能写入 WAL，版本状态没有改变：{message}。没有任何东西被丢弃；修复账本问题后重试。",
+  "session.emptyProjectPersistFailed":
+    "已为这个空项目解锁聊天，但解锁状态未能保存（{message}），重启后可能再次要求首次扫描。",
+  "session.undoRescanSkipped":
+    "检查点已恢复，但后续重新扫描被跳过（{message}），下次扫描前架构视图可能过期。",
+  "scan.moreWarnings": "（另有 {count} 条警告未显示）",
+  "intent.warningsHidden": "…另有 {count} 条警告未显示",
+  "toast.noStaleProposal": "没有已过期的提案可重新规划。",
+  "toast.noProposalRevise": "没有审阅中的提案可修改，或反馈为空。",
   "common.cancel": "取消",
   "common.save": "保存",
   "common.refresh": "刷新",
@@ -2028,11 +2050,11 @@ const zh: Record<MessageKey, string> = {
   "review.warningsHint":
     "生成的计划在审阅前有部分被丢弃或调整。批准前请确认——你批准的是削减后的计划。",
   "review.planIncomplete": "此计划不完整，暂时无法批准：",
-  "review.planNoTasks": "计划没有任何任务。",
   "review.taskMissingFiles": "未授权任何文件——实现时没有可写范围。",
   "review.taskMissingAcceptance": "缺少验收标准——验证无法通过。",
   "review.approveBlocked": "计划不完整，无法批准",
-  "review.approveBlockedHint": "请拒绝后重新描述——有任务缺少授权文件或验收标准。",
+  "review.approveBlockedHint":
+    "请拒绝后重新描述——阻断原因见上方（无授权范围、无验收标准，或 UI 任务缺少可执行断言）。",
   "review.staleApprove": "计划已过期",
   "review.expandAll": "展开全部 {count} 项变更",
   "review.assertions": "确定性断言（代码检查）",
@@ -2702,7 +2724,7 @@ const zh: Record<MessageKey, string> = {
   "session.retainedEditsTooLarge":
     "暂存编辑（{mb} MB）超过保留暂存的大小上限，因此只保留了失败证据；重试时会注入失败原因并重新生成编辑。",
   "session.retainedPersistFailed":
-    "保留暂存未能保存到 .jin/cache/retained.json，本会话只存在内存中，重启后不会保留。",
+    "保留暂存未能保存到 .jin/cache/retained.json，重启后磁盘状态可能过期（保留的暂存可能丢失，或已丢弃的暂存可能再出现，直到 WAL 对齐时被清理）。",
   "session.retainedRestored":
     "已恢复失败实现的保留暂存（{count} 个暂存文件与失败证据）。重试或仅重新验收即可接着上次继续。",
   "session.retainedRestoredEvidenceOnly":
@@ -2719,7 +2741,7 @@ const zh: Record<MessageKey, string> = {
   "session.checkpointDropOverCount": "超过 checkpoint 数量上限（只保留最新 20 个）",
   "session.checkpointDropMissing": "版本已不在 WAL 中",
   "session.checkpointPersistFailed":
-    "实现前 checkpoint 未能保存到 .jin/cache/checkpoints.json，本会话内仍可撤销，但重启后不会保留。",
+    "checkpoint 状态未能保存到 .jin/cache/checkpoints.json，重启后撤销/回滚可用性可能不同（新 checkpoint 可能丢失，或已退役的可能再出现，直到 WAL 对齐时被清理）。",
   "checkpoint.cacheCorrupt":
     "checkpoint 文件（checkpoints.json）已损坏或为不支持的格式，因此没有恢复任何 checkpoint，重启前的撤销/回滚不可用。原文已保留为 {backup}，Jin 不会覆盖它；修复或删除 .jin/cache/checkpoints.json 后可重新启用 checkpoint 落盘。",
   "error.invariantTextRequired": "生成 property 测试需要不变量描述。",

@@ -17,6 +17,7 @@ import type {
 import { deleteSetting, getSetting, setSetting, type AppDatabase } from "../db/app-db";
 import { normalizeKeybindingOverrides } from "../../../shared/keybindings";
 import { ulid } from "../ids/ulid";
+import { sandboxStatus, type SandboxStatus } from "../agent/sandbox";
 
 const SETTINGS_KEY = "app.settings.v1";
 const API_KEY = "app.provider.apiKey.v1";
@@ -42,7 +43,10 @@ interface StoredSettings {
   glass: GlassStrength;
   provider: StoredProvider;
   providerProfiles: ProviderProfile[];
-  agent: AppSettings["agent"];
+  agent: AppSettings["agent"] & {
+    /** Set once the sandbox default-on migration has run (see normalize). */
+    sandboxDefaultMigrated?: boolean;
+  };
   identity: AppSettings["identity"];
   ui: AppSettings["ui"];
   updates: AppSettings["updates"];
@@ -106,6 +110,7 @@ function defaults(): StoredSettings {
       // with env whitelist + isolation unless the user opts out. A stored
       // explicit false is preserved; only unset/new installs get the default.
       sandbox: true,
+      sandboxDefaultMigrated: true,
       maxSteps: 32,
       repairRounds: 2,
       commandTimeoutSeconds: 120,
@@ -130,6 +135,26 @@ function defaults(): StoredSettings {
       feedUrl: RELEASES_FEED_URL,
     },
   };
+}
+
+/**
+ * Update feed must be HTTPS (loopback HTTP allowed for local dev feeds),
+ * with no embedded credentials: the feed decides what code the updater
+ * downloads, so a stored/imported http:// or credential-bearing URL is
+ * refused and the default feed is used instead.
+ */
+export function normalizeFeedUrlSetting(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  try {
+    const url = new URL(value.trim());
+    const loopback =
+      url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "::1";
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) return null;
+    if (url.username || url.password) return null;
+    return url.toString().replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -277,7 +302,16 @@ function normalize(raw: unknown): StoredSettings {
         agent.smokeTest === "auto" || agent.smokeTest === "off"
           ? agent.smokeTest
           : fallback.agent.smokeTest,
-      sandbox: typeof agent.sandbox === "boolean" ? agent.sandbox : fallback.agent.sandbox,
+      // Default-on migration: settings written before sandbox defaulted
+      // ON carry an explicit-looking `sandbox: false` that was really
+      // just the old default, so existing installs never got the new
+      // default. Without the migration marker, force ON once; a later
+      // explicit opt-out (marker present) is preserved.
+      sandbox:
+        agent.sandboxDefaultMigrated === true && typeof agent.sandbox === "boolean"
+          ? agent.sandbox
+          : true,
+      sandboxDefaultMigrated: true,
       maxSteps: Math.round(
         clamp(
           typeof agent.maxSteps === "number" ? agent.maxSteps : fallback.agent.maxSteps,
@@ -361,16 +395,13 @@ function normalize(raw: unknown): StoredSettings {
     updates: {
       autoCheck:
         typeof updates.autoCheck === "boolean" ? updates.autoCheck : fallback.updates.autoCheck,
-      feedUrl:
-        typeof updates.feedUrl === "string" && updates.feedUrl.trim()
-          ? updates.feedUrl.trim()
-          : fallback.updates.feedUrl,
+      feedUrl: normalizeFeedUrlSetting(updates.feedUrl) ?? fallback.updates.feedUrl,
     },
   };
 }
 
 function encodeSecret(value: string): string {
-  if (safeStorage.isEncryptionAvailable()) {
+  if (safeStorage?.isEncryptionAvailable?.()) {
     return `enc:${safeStorage.encryptString(value).toString("base64")}`;
   }
   return `b64:${Buffer.from(value, "utf8").toString("base64")}`;
@@ -379,7 +410,7 @@ function encodeSecret(value: string): string {
 function decodeSecret(value: string): string | null {
   try {
     if (value.startsWith("enc:")) {
-      return safeStorage.decryptString(Buffer.from(value.slice(4), "base64"));
+      return safeStorage?.decryptString(Buffer.from(value.slice(4), "base64")) ?? null;
     }
     if (value.startsWith("b64:")) {
       return Buffer.from(value.slice(4), "base64").toString("utf8");
@@ -463,6 +494,39 @@ export class SettingsStore {
     setSetting(this.app, SETTINGS_KEY, JSON.stringify(settings));
   }
 
+  /**
+   * Apply settings + secret writes in ONE SQLite transaction. Previously
+   * the API key row and the settings row were written separately, so a
+   * crash/failure between them could leave a new provider endpoint paired
+   * with the previous provider's key (sent to the wrong origin on the
+   * next call) or a cleared key with stale config.
+   */
+  private writeAtomic(
+    settings: StoredSettings,
+    secrets: Array<{ key: string; value: string | null }>,
+  ): void {
+    // Touch the DB through the reopening accessor first so a closed
+    // handle self-heals before we open the transaction on it.
+    getSetting(this.app, SETTINGS_KEY);
+    const db = this.app.db;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const secret of secrets) {
+        if (secret.value === null) deleteSetting(this.app, secret.key);
+        else setSetting(this.app, secret.key, secret.value);
+      }
+      this.writeRaw(settings);
+      db.exec("COMMIT");
+    } catch (error) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Transaction already gone; surface the original error.
+      }
+      throw error;
+    }
+  }
+
   get(): AppSettings {
     const raw = this.readRaw();
     // A stored key only counts if it can actually be decrypted; otherwise the
@@ -479,7 +543,7 @@ export class SettingsStore {
         hasSearchApiKey: searchKeyUsable,
       },
       providerProfiles: raw.providerProfiles,
-      agent: raw.agent,
+      agent: (({ sandboxDefaultMigrated: _marker, ...agent }) => agent)(raw.agent),
       identity: raw.identity,
       ui: raw.ui,
       updates: {
@@ -500,6 +564,16 @@ export class SettingsStore {
     return stored ? decodeSecret(stored) : null;
   }
 
+  /**
+   * Backend fail-open state for the sandbox toggle: the isolation levels
+   * a command in `root` would actually achieve. The toggle alone does
+   * not say whether network/filesystem/read isolation exists on this
+   * machine (Windows without helper, failed probes).
+   */
+  sandboxStatus(root: string): SandboxStatus & { enabled: boolean } {
+    return { enabled: this.get().agent.sandbox === true, ...sandboxStatus(root) };
+  }
+
   isAgentConfigured(): boolean {
     return isProviderConfigured(this.get().provider);
   }
@@ -513,15 +587,21 @@ export class SettingsStore {
       throw new Error(this.corrupt.warning);
     }
     if (patch.resetDefaults === true) {
-      // Restore defaults without touching stored secrets (separate keys) or
-      // the user's identity/actor id; provider profiles are cleared too.
+      // Restore defaults, keeping only identity/actor id. Stored secrets
+      // are cleared too: an orphaned key left behind by a reset would be
+      // sent to whatever provider is configured next.
       const identity = this.readRaw().identity;
       const fresh = defaults();
       fresh.identity = identity;
-      this.writeRaw(fresh);
+      this.writeAtomic(fresh, [
+        { key: API_KEY, value: null },
+        { key: SEARCH_API_KEY, value: null },
+      ]);
       return this.get();
     }
     const raw = this.readRaw();
+    const previousProvider = { ...raw.provider };
+    const secretWrites: Array<{ key: string; value: string | null }> = [];
 
     if (isLanguage(patch.language)) raw.language = patch.language;
     if (patch.theme && THEMES.has(patch.theme)) raw.theme = patch.theme;
@@ -586,25 +666,50 @@ export class SettingsStore {
                 .map(([key, value]) => [key, value as string]),
             );
     }
+    // Provider switch: a stored key belongs to the endpoint/kind it was
+    // entered for. Changing kind or baseUrl without supplying a new key
+    // in the same patch clears the old key (and custom headers, which
+    // may carry Authorization for the old origin) instead of sending it
+    // to the new provider. Same for the search endpoint/key pair.
+    const providerSwitched =
+      raw.provider.kind !== previousProvider.kind ||
+      raw.provider.baseUrl !== previousProvider.baseUrl;
+    if (providerSwitched && patch.apiKey === undefined) {
+      secretWrites.push({ key: API_KEY, value: null });
+      if (patch.providerCustomHeaders === undefined) raw.provider.customHeaders = {};
+    }
+    if (
+      raw.provider.searchEndpoint !== previousProvider.searchEndpoint &&
+      patch.searchApiKey === undefined
+    ) {
+      secretWrites.push({ key: SEARCH_API_KEY, value: null });
+    }
     if (patch.apiKey !== undefined) {
-      if (patch.apiKey === null || patch.apiKey.trim() === "") {
-        deleteSetting(this.app, API_KEY);
-      } else {
-        setSetting(this.app, API_KEY, encodeSecret(patch.apiKey.trim()));
-      }
+      secretWrites.push({
+        key: API_KEY,
+        value:
+          patch.apiKey === null || patch.apiKey.trim() === ""
+            ? null
+            : encodeSecret(patch.apiKey.trim()),
+      });
     }
     if (patch.searchApiKey !== undefined) {
-      if (patch.searchApiKey === null || patch.searchApiKey.trim() === "") {
-        deleteSetting(this.app, SEARCH_API_KEY);
-      } else {
-        setSetting(this.app, SEARCH_API_KEY, encodeSecret(patch.searchApiKey.trim()));
-      }
+      secretWrites.push({
+        key: SEARCH_API_KEY,
+        value:
+          patch.searchApiKey === null || patch.searchApiKey.trim() === ""
+            ? null
+            : encodeSecret(patch.searchApiKey.trim()),
+      });
     }
     // Snapshot the profile after the key so a freshly-typed key is reflected in
     // the profile's hasApiKey flag.
     if (patch.saveProviderProfile?.name) {
       const current = raw.provider;
-      const hasKey = Boolean(getSetting(this.app, API_KEY));
+      const pendingKey = secretWrites.find((write) => write.key === API_KEY);
+      const hasKey = pendingKey
+        ? pendingKey.value !== null
+        : Boolean(getSetting(this.app, API_KEY));
       const profile: ProviderProfile = {
         id: patch.saveProviderProfile.id || ulid(),
         name: patch.saveProviderProfile.name.trim().slice(0, 80) || "Provider",
@@ -705,10 +810,13 @@ export class SettingsStore {
       raw.updates.autoCheck = patch.updateAutoCheck;
     }
     if (typeof patch.updateFeedUrl === "string") {
-      raw.updates.feedUrl = patch.updateFeedUrl.trim();
+      // Invalid/non-HTTPS feed URLs are refused, keeping the current feed
+      // rather than pointing the updater at an attacker-chosen origin.
+      const feed = normalizeFeedUrlSetting(patch.updateFeedUrl);
+      if (feed) raw.updates.feedUrl = feed;
     }
 
-    this.writeRaw(raw);
+    this.writeAtomic(raw, secretWrites);
     return this.get();
   }
 

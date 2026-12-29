@@ -401,6 +401,8 @@ export class ProjectSession {
   private walRepair: { details: string[]; unknownType: boolean } | null = null;
   private walRepairAnnounced = false;
   private archProgressNotices = new Set<string>();
+  /** Persist-failure warnings already announced (per cache file). */
+  private persistFailureNotices = new Set<string>();
   /** Config values replaced with defaults at open (announced in chat). */
   private configWarnings: string[] = [];
   /**
@@ -709,6 +711,7 @@ export class ProjectSession {
     state.walRepair = null;
     state.walRepairAnnounced = false;
     state.archProgressNotices = new Set();
+    state.persistFailureNotices = new Set();
     state.configWarnings = [];
     state.chatPersistBlocked = false;
     state.proposalPersistBlocked = false;
@@ -825,7 +828,12 @@ export class ProjectSession {
       // requirement; the architecture grows from that plan. Adding files
       // first and rescanning also works — scan() handles the empty case
       // with zero model calls too.
-      if (isEmptyProjectRoot(this.root)) {
+      // A persisted empty-project unlock counts even when files have
+      // since been added: the user already chose to grow the
+      // architecture from chat, and no WAL version exists yet to prove
+      // it. Without the marker a restart re-locked chat behind a scan.
+      if (isEmptyProjectRoot(this.root) || this.hasEmptyProjectMarker()) {
+        this.persistEmptyProjectMarker();
         this.scanStatus = {
           ...this.scanStatus,
           phase: "ready",
@@ -1019,6 +1027,69 @@ export class ProjectSession {
 
   private assertWalWritable(): void {
     if (this.walRepair) throw new Error(this.t("error.walRepairMode"));
+  }
+
+  /**
+   * Surface a cache persist failure once per file (until a later write
+   * succeeds): silently swallowing it would let the user believe undo /
+   * retained staging survives a restart when it does not.
+   */
+  private announcePersistFailure(kind: "checkpoint" | "retained", ok: boolean): void {
+    if (ok) {
+      this.persistFailureNotices.delete(kind);
+      return;
+    }
+    if (this.persistFailureNotices.has(kind)) return;
+    this.persistFailureNotices.add(kind);
+    this.addMessage(
+      "system",
+      "text",
+      this.t(
+        kind === "checkpoint" ? "session.checkpointPersistFailed" : "session.retainedPersistFailed",
+      ),
+    );
+  }
+
+  /** Marker that this project was unlocked as an empty project. */
+  private emptyProjectMarkerPath(): string {
+    return join(cachePath(this.root), "empty-project.json");
+  }
+
+  private hasEmptyProjectMarker(): boolean {
+    try {
+      return existsSync(this.emptyProjectMarkerPath());
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Persist the empty-project unlock so a restart (possibly after the
+   * user added files, before any WAL version exists) does not re-lock
+   * chat behind a first scan. Failure is announced, never silent: the
+   * in-memory unlock still applies for this session.
+   */
+  private persistEmptyProjectMarker(): void {
+    if (this.hasEmptyProjectMarker()) return;
+    try {
+      mkdirSync(cachePath(this.root), { recursive: true });
+      const target = this.emptyProjectMarkerPath();
+      const temp = `${target}.${process.pid}.tmp`;
+      writeFileSync(
+        temp,
+        `${JSON.stringify({ version: 1, unlockedAt: nowIso() }, null, 2)}\n`,
+        "utf8",
+      );
+      renameSync(temp, target);
+    } catch (error) {
+      this.addMessage(
+        "system",
+        "text",
+        this.t("session.emptyProjectPersistFailed", {
+          message: error instanceof Error ? error.message : String(error),
+        }),
+      );
+    }
   }
 
   private announceWalRepair(): void {
@@ -1520,7 +1591,7 @@ export class ProjectSession {
     if (dropped.length > 0) {
       // Persist the pruned set so dead staging does not reappear (and get
       // re-announced) on every open.
-      this.persistRetained();
+      this.announcePersistFailure("retained", this.persistRetained().ok);
       this.announceRetainedDropped(dropped);
     }
     for (const entry of kept) {
@@ -1586,7 +1657,9 @@ export class ProjectSession {
    * cancelled versions never restore).
    */
   private dropRetained(versionId: string): void {
-    if (this.retainedImplementations.delete(versionId)) this.persistRetained();
+    if (this.retainedImplementations.delete(versionId)) {
+      this.announcePersistFailure("retained", this.persistRetained().ok);
+    }
   }
 
   /**
@@ -1603,7 +1676,7 @@ export class ProjectSession {
     });
     if (dropped.length === 0) return;
     for (const drop of dropped) this.retainedImplementations.delete(drop.versionId);
-    this.persistRetained();
+    this.announcePersistFailure("retained", this.persistRetained().ok);
     this.announceRetainedDropped(dropped);
   }
 
@@ -1668,7 +1741,7 @@ export class ProjectSession {
       if (dropped.length > 0) {
         // Persist the pruned set so dead checkpoints do not reappear (and
         // get re-announced) on every open.
-        this.persistCheckpoints();
+        this.announcePersistFailure("checkpoint", this.persistCheckpoints());
         this.announceCheckpointsDropped(dropped);
       }
     }
@@ -1730,7 +1803,7 @@ export class ProjectSession {
       this.checkpoints.delete(drop.versionId);
       if (this.lastCheckpointVersionId === drop.versionId) this.lastCheckpointVersionId = null;
     }
-    this.persistCheckpoints();
+    this.announcePersistFailure("checkpoint", this.persistCheckpoints());
     this.announceCheckpointsDropped(dropped);
   }
 
@@ -2201,7 +2274,12 @@ export class ProjectSession {
   }
 
   private scanStatusSummary(scan: ScanResult, lspFacts: LspFacts | null = null): string {
-    const warnings = scan.warnings.slice(0, 3).join(" ");
+    // Cap the inline list but never swallow the rest silently.
+    const warnings =
+      scan.warnings.slice(0, 3).join(" ") +
+      (scan.warnings.length > 3
+        ? this.t("scan.moreWarnings", { count: scan.warnings.length - 3 })
+        : "");
     const base = warnings
       ? this.t("scan.summaryWarnings", {
           files: scan.stats.files,
@@ -3564,6 +3642,37 @@ export class ProjectSession {
     return state;
   }
 
+  /**
+   * Settle a user-stopped scan/retry: not an error row, but when the
+   * first scan is still incomplete (or a semantic retry is pending) the
+   * chat must keep a live retry entry — otherwise Stop dead-ends behind
+   * the first-scan gate with no button anywhere.
+   */
+  private announceScanCancelled(): void {
+    const checkpoint = this.readCheckpoint();
+    const checkpointPending =
+      checkpoint.pending.l1Files.length > 0 || checkpoint.pending.facetEntities.length > 0;
+    const retryPending =
+      checkpointPending ||
+      this.pendingSemanticUnrefined !== null ||
+      this.scanStatus.semanticRetryPending;
+    this.scanStatus = {
+      ...this.scanStatus,
+      phase: "ready",
+      message: this.t("session.cancellationRequested"),
+      semanticRetryPending: retryPending,
+      ...(retryPending && this.scanStatus.firstScanComplete
+        ? { architectureIncomplete: true }
+        : {}),
+    };
+    if (!this.scanStatus.firstScanComplete || retryPending) {
+      this.addMessage("assistant", "scan", this.t("session.cancellationRequested"), {
+        action: "retry-scan",
+      });
+    }
+    this.emitState();
+  }
+
   async scan(options: { amendmentOf?: string; within?: OperationHandle } = {}): Promise<AppState> {
     this.assertWalWritable();
     // A stale proposal blocks rescanning too: scan must not silently
@@ -3593,6 +3702,7 @@ export class ProjectSession {
       // add files and scan again. An established project that lost all
       // files keeps its first-scan state; only the guidance is shown.
       if (scan.files.length === 0) {
+        this.persistEmptyProjectMarker();
         this.scanResult = scan;
         this.scanStatus = {
           ...this.scanStatus,
@@ -3923,13 +4033,9 @@ export class ProjectSession {
       if (operation.signal.aborted) {
         // User pressed Stop: not a scan failure, and no error row. The
         // running operation (this scan) is the one that was cancelled —
-        // nothing else was touched.
-        this.scanStatus = {
-          ...this.scanStatus,
-          phase: "ready",
-          message: this.t("session.cancellationRequested"),
-        };
-        this.emitState();
+        // nothing else was touched. A live retry entry remains when the
+        // first scan / semantic retry is still pending.
+        this.announceScanCancelled();
         return this.getState();
       }
       this.scanStatus = {
@@ -3943,7 +4049,9 @@ export class ProjectSession {
         this.t("session.scanFailed", {
           message: error instanceof Error ? error.message : String(error),
         }),
-        this.scanStatus.firstScanComplete ? {} : { action: "retry-scan" as const },
+        !this.scanStatus.firstScanComplete || this.scanStatus.semanticRetryPending
+          ? { action: "retry-scan" as const }
+          : {},
       );
       this.emitState();
       return this.getState();
@@ -4175,10 +4283,61 @@ export class ProjectSession {
   async acceptPartialScan(): Promise<AppState> {
     this.assertWalWritable();
     this.assertOperationIdle("scan");
-    const scan = this.scanResult;
-    if (!scan || this.scanStatus.firstScanComplete || !this.pendingSemanticUnrefined) {
+    this.assertNoPendingProposal("error.rescanBlocked");
+    if (this.scanStatus.firstScanComplete) {
+      // Never a silent no-op: the button may be a historical row.
+      throw new Error(this.t("error.partialScanNotPending"));
+    }
+    let scan = this.scanResult;
+    if (!scan || !this.pendingSemanticUnrefined) {
+      // Restart / switch-back: the in-memory pending set is gone, but the
+      // design checkpoint still knows what is undescribed. Revive from
+      // it (structural refresh only, zero model calls) instead of
+      // no-oping behind a dead button.
+      const checkpoint = this.readCheckpoint();
+      if (
+        checkpoint.pending.l1Files.length === 0 &&
+        checkpoint.pending.facetEntities.length === 0
+      ) {
+        throw new Error(this.t("error.partialScanNotPending"));
+      }
+      const operation = this.acquireOperation("scan");
+      try {
+        scan = await this.refreshFacts(operation.signal);
+      } finally {
+        operation.release();
+      }
+      this.pendingSemanticUnrefined = {
+        files: scan.files,
+        modules: scan.nodes.filter(
+          (node) => node.level === "L0" && node.kind !== "system" && node.kind !== "external",
+        ),
+      };
+      this.scanStatus = {
+        ...this.scanStatus,
+        semanticRetryPending: true,
+        architectureIncomplete: true,
+        firstScanComplete: false,
+      };
+    }
+    if (scan.files.length === 0) {
+      // Nothing to commit as a partial architecture: this is the empty
+      // project unlock, persisted like the other empty paths.
+      this.persistEmptyProjectMarker();
+      this.pendingSemanticUnrefined = null;
+      this.scanStatus = {
+        ...this.scanStatus,
+        phase: "ready",
+        message: this.t("session.emptyProjectReady"),
+        firstScanComplete: true,
+        semanticRetryPending: false,
+        architectureIncomplete: false,
+      };
+      this.addMessage("assistant", "scan", this.t("session.emptyScanGuide"));
+      this.emitState();
       return this.getState();
     }
+    const pending = this.pendingSemanticUnrefined;
     const importResult = diffScanToOps(this.snapshot, scan);
     const intent: Intent = {
       id: ulid(),
@@ -4220,8 +4379,8 @@ export class ProjectSession {
       "assistant",
       "scan",
       this.t("session.partialScanAccepted", {
-        files: this.pendingSemanticUnrefined.files.length,
-        modules: this.pendingSemanticUnrefined.modules.length,
+        files: pending?.files.length ?? scan.files.length,
+        modules: pending?.modules.length ?? 0,
       }),
       { action: "retry-scan" },
     );
@@ -4472,13 +4631,9 @@ export class ProjectSession {
         if (operation.signal.aborted) {
           // User pressed Stop: not a scan failure, and no error row. The
           // running operation (this scan) is the one that was cancelled —
-          // nothing else was touched.
-          this.scanStatus = {
-            ...this.scanStatus,
-            phase: "ready",
-            message: this.t("session.cancellationRequested"),
-          };
-          this.emitState();
+          // nothing else was touched. A live retry entry remains when the
+          // first scan / semantic retry is still pending.
+          this.announceScanCancelled();
           return this.getState();
         }
         this.scanStatus = {
@@ -4492,7 +4647,9 @@ export class ProjectSession {
           this.t("session.scanFailed", {
             message: error instanceof Error ? error.message : String(error),
           }),
-          this.scanStatus.firstScanComplete ? {} : { action: "retry-scan" as const },
+          !this.scanStatus.firstScanComplete || this.scanStatus.semanticRetryPending
+            ? { action: "retry-scan" as const }
+            : {},
         );
         this.emitState();
         return this.getState();
@@ -5018,18 +5175,27 @@ export class ProjectSession {
     let committed = false;
     let walRecorded = false;
     let latestChanged: StagedFileEdit[] = [];
+    // Live view of the staging area once it exists, so the catch block can
+    // retain partial staging even when staging itself throws mid-batch.
+    let stagedSnapshot: () => StagedFileEdit[] = () => latestChanged;
     let latestProjectChecks: ImplementationCheck[] = retained?.projectChecks ?? [];
     let latestAcceptanceDetail: string | undefined = retained?.acceptanceDetail;
     const metricTokensAtStart = this.usageTokensTotal();
     // Hard token budget for the whole run (workers + repair + acceptance):
     // crossing it aborts the operation instead of letting a runaway loop
-    // spend unbounded tokens under the step cap. Retained edits survive
-    // through the normal cancellation path.
+    // spend unbounded tokens under the step cap. A budget stop is NOT a
+    // user cancellation: it is recorded as a failure and the staged edits
+    // are retained for retry (the budget message promises exactly that).
     const implementBudget = new TokenBudget();
+    let budgetExceeded: { usedTokens: number; limitTokens: number } | null = null;
     const onImplementUsage = (source: UsageSource, usage: ProviderTokenUsage): void => {
       this.recordUsage(source, provider.model, usage);
       const snapshot = implementBudget.record(usage);
       if (snapshot.justExceeded && !signal.aborted) {
+        budgetExceeded = {
+          usedTokens: snapshot.usedTokens,
+          limitTokens: snapshot.limitTokens,
+        };
         this.addMessage(
           "assistant",
           "error",
@@ -5135,6 +5301,7 @@ export class ProjectSession {
       }
       await this.ensureScan(signal);
       const workspace = await createImplementationWorkspace(this.root, signal);
+      const workspaceCreatedAtMs = Date.now();
       implementationWorkspace = workspace;
       const reusePlan =
         proposal.reusePlan ??
@@ -5510,7 +5677,10 @@ ${TOOL_HIERARCHY_RULES}
         const errors: string[] = [];
         for (const batch of batches)
           for (const raw of batch.edits) {
-            if (signal.aborted) throw new Error(this.t("error.implementationCancelled"));
+            // No abort throw here: staging returned edits is local work
+            // with no model spend, and keeping them is exactly how a
+            // Stop / budget stop retains recoverable staging instead of
+            // discarding work the workers already produced.
             if (typeof raw !== "object" || raw === null) {
               errors.push("The model returned an edit that is not an object.");
               continue;
@@ -5611,6 +5781,7 @@ ${TOOL_HIERARCHY_RULES}
             ? edit.originalExists
             : !edit.originalExists || edit.content !== edit.originalContent,
         );
+      stagedSnapshot = currentChanged;
       let editErrors: string[] = [];
       if (reacceptOnly && retained) {
         // Rebuild the staging area from the retained edits, preserving their
@@ -5806,7 +5977,9 @@ ${TOOL_HIERARCHY_RULES}
             // Changed-line coverage gate: only when the project's own test
             // run produced a coverage artifact in the workspace. No
             // artifact = no check at all (never a fabricated pass).
-            const coverageArtifact = loadCoverageArtifact(workspace);
+            const coverageArtifact = loadCoverageArtifact(workspace, {
+              notBeforeMs: workspaceCreatedAtMs,
+            });
             if (coverageArtifact) {
               const changedLines: Record<string, number[]> = {};
               for (const edit of currentChanged()) {
@@ -6233,7 +6406,15 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       this.agentStatus = this.emptyAgentStatus();
       this.emitState();
     } catch (error) {
-      const cancelled = signal.aborted || (error instanceof Error && /cancel/i.test(error.message));
+      // Only our own signal counts as cancellation. Matching /cancel/i
+      // against the failure text misclassified real failures whose
+      // message merely mentions cancelling (provider errors, check
+      // output) as a clean Stop and discarded their retained staging.
+      // A budget stop aborts the same signal but is a failure.
+      // Assigned from the usage callback closure; TS cannot see that flow.
+      const budget = budgetExceeded as { usedTokens: number; limitTokens: number } | null;
+      const budgetStop = budget !== null;
+      const cancelled = signal.aborted && !budgetStop;
       const pipelineError = error instanceof ImplementationPipelineError ? error : null;
       const stage: ImplementationFailureStage = pipelineError?.stage ?? failureStage;
       if (pipelineError) {
@@ -6248,9 +6429,18 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       );
       const toolsUnsupported =
         !cancelled &&
+        !budgetStop &&
         ((error instanceof ProviderError && error.code === "tools-unsupported") ||
           consumeToolsUnsupportedHint());
       const rawMessage = error instanceof Error ? error.message : String(error);
+      const failureReason = budget
+        ? this.t("error.implementationTokenBudget", {
+            used: budget.usedTokens.toLocaleString(),
+            limit: budget.limitTokens.toLocaleString(),
+          })
+        : cancelled
+          ? this.t("session.implementationCancelled")
+          : rawMessage;
       const message = toolsUnsupported
         ? this.t("error.toolsUnsupported", { model: provider.model })
         : this.errorMessage(error);
@@ -6261,14 +6451,26 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       // attempt is never retained — its code already landed.
       let retainedNow: RetainedImplementation | null = null;
       let retainedPersistOk = true;
-      if (!cancelled && !committed) {
-        const stagedNow = pipelineError ? pipelineError.staged : latestChanged;
+      let stagedNow: StagedFileEdit[] = [];
+      try {
+        stagedNow = pipelineError ? pipelineError.staged : stagedSnapshot();
+      } catch {
+        stagedNow = latestChanged;
+      }
+      if (cancelled && !committed && stagedNow.length === 0 && retained) {
+        // Stopped before any new staging existed: the previous attempt's
+        // retained edits are still the recovery point — keep them and
+        // offer the retry instead of overwriting with empty evidence.
+        retainedNow = this.retainedImplementations.get(proposal.id) ?? retained;
+      } else if (!committed && (!cancelled || stagedNow.length > 0)) {
+        // Failures, budget stops, and user Stops with staging all retain:
+        // Stop must not discard work the workers already produced.
         retainedNow = {
           versionId: proposal.id,
           stage,
-          reason: rawMessage,
+          reason: failureReason,
           ...(stage === "acceptance"
-            ? { acceptanceDetail: pipelineError?.acceptanceCheck?.detail ?? rawMessage }
+            ? { acceptanceDetail: pipelineError?.acceptanceCheck?.detail ?? failureReason }
             : latestAcceptanceDetail && stage !== "acceptance-call"
               ? { acceptanceDetail: latestAcceptanceDetail }
               : {}),
@@ -6287,7 +6489,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
         // message below (and the action button) match what was kept.
         retainedPersistOk = this.persistRetained().ok;
         retainedNow = this.retainedImplementations.get(proposal.id) ?? retainedNow;
-        if (stage === "acceptance") {
+        if (stage === "acceptance" && !cancelled) {
           // A retained acceptance failure is correction-shaped evidence:
           // distill a pending constraint proposal from it (best effort,
           // non-blocking) so the same miss can become a deterministic
@@ -6303,8 +6505,9 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
         committed && !walRecorded && !cancelled
           ? this.t("session.implementationCommittedFailed", { count: committedCount })
           : "";
-      const displayMessage =
-        stage === "acceptance" && !toolsUnsupported
+      const displayMessage = budgetStop
+        ? failureReason
+        : stage === "acceptance" && !toolsUnsupported
           ? this.t("session.acceptanceFailed", { detail: rawMessage })
           : stage === "project-checks" && pipelineError
             ? this.t("session.projectChecksFailed", {
@@ -6354,7 +6557,10 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
               this.t(committedCancellationKey(walRecorded), { count: committedCount }),
             )
           : cancelled
-            ? stoppedMessage(stoppedContent, this.t("session.implementationCancelled"))
+            ? stoppedMessage(
+                stoppedContent,
+                `${this.t("session.implementationCancelled")}${retainedLine ? `\n${retainedLine}` : ""}`,
+              )
             : // Failure keeps the streamed draft too, not only Stop.
               `${stoppedContent ? `${stoppedContent}\n\n` : ""}${committedLine ? `${committedLine}\n` : ""}${displayMessage}${retainedLine ? `\n${retainedLine}` : ""}`,
         {
@@ -6390,13 +6596,14 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
                 ? "call-failed"
                 : acceptanceStateFor(pipelineError?.acceptanceCheck ?? latestAcceptanceCheck),
             ...(stage === "acceptance-call" ? { acceptanceCallError: rawMessage } : {}),
-            edits: pipelineError ? pipelineError.staged : latestChanged,
+            edits: stagedNow,
             committed,
           }),
           ...extras,
           // Acceptance call itself failed with staging retained: offer the
-          // acceptance-only re-run. Other failures offer an evidence-fed retry.
-          ...(cancelled
+          // acceptance-only re-run. Other failures — and Stops/budget
+          // stops with retained staging — offer an evidence-fed retry.
+          ...(cancelled && !retainedNow
             ? {}
             : retainedNow?.reacceptOnly
               ? { action: "reaccept-implementation" as const }
@@ -6442,16 +6649,22 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       let result: Awaited<ReturnType<typeof restoreCheckpoint>>;
       try {
         result = await restoreCheckpoint(this.root, checkpoint.hash);
-      } catch {
+      } catch (error) {
         // A missing checkpoint must never surface as a scary error toast: the
-        // recall itself already happened, so just report the best-effort state.
-        this.addMessage("system", "text", this.t("chat.nothingToRestore"));
+        // recall itself already happened, so just report the best-effort
+        // state — with the real reason, and keep the checkpoint entry so
+        // a retry after fixing the cause can still restore.
+        this.addMessage(
+          "system",
+          "text",
+          `${this.t("chat.nothingToRestore")} (${error instanceof Error ? error.message : String(error)})`,
+        );
         this.emitState();
         return this.getState();
       }
       this.checkpoints.delete(targetVersion as string);
       if (this.lastCheckpointVersionId === targetVersion) this.lastCheckpointVersionId = null;
-      this.persistCheckpoints();
+      this.announcePersistFailure("checkpoint", this.persistCheckpoints());
       this.recordTaskMetric({
         kind: "undo",
         ...(targetVersion ? { versionId: targetVersion } : {}),
@@ -6459,17 +6672,27 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       this.addMessage(
         "system",
         "text",
-        this.t("session.checkpointRestored", {
-          files: result.restored,
-          hash: checkpoint.hash.slice(0, 12),
-        }),
+        [
+          this.t("session.checkpointRestored", {
+            files: result.restored,
+            hash: checkpoint.hash.slice(0, 12),
+          }),
+          ...result.warnings,
+        ].join("\n"),
       );
       // Refresh the architecture view against the restored tree. A scan can be
-      // blocked while a proposal is under review; that must not fail the recall.
+      // blocked while a proposal is under review; that must not fail the
+      // recall, but the stale view must be said out loud.
       try {
         await this.scan({ within: operation });
-      } catch {
-        // Keep the restored state even if the follow-up scan is skipped.
+      } catch (error) {
+        this.addMessage(
+          "system",
+          "text",
+          this.t("session.undoRescanSkipped", {
+            message: error instanceof Error ? error.message : String(error),
+          }),
+        );
       }
       this.emitState();
       return this.getState();
@@ -6500,19 +6723,18 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
         throw new Error(this.t("error.versionNotCancellable"));
       }
       let restoredFiles = 0;
+      let restoreWarnings: string[] = [];
       if (implemented) {
         const checkpoint = this.checkpoints.get(versionId);
         if (!checkpoint) throw new Error(this.t("error.rollbackNoCheckpoint"));
         const result = await restoreCheckpoint(this.root, checkpoint.hash);
         restoredFiles = result.restored;
-        this.checkpoints.delete(versionId);
-        if (this.lastCheckpointVersionId === versionId) this.lastCheckpointVersionId = null;
-      } else if (this.checkpoints.delete(versionId)) {
-        // Cancelling a pending version retires its checkpoint too; the
-        // WAL decision below is the backstop if this write ever fails.
-        if (this.lastCheckpointVersionId === versionId) this.lastCheckpointVersionId = null;
+        restoreWarnings = result.warnings;
       }
-      this.persistCheckpoints();
+      // Order matters: the WAL decision lands BEFORE the checkpoint /
+      // retained staging are discarded. If the WAL append fails, the
+      // version state is unchanged and nothing was thrown away, so the
+      // user can fix the ledger and retry (restoring again is safe).
       const createdAt = nowIso();
       const diffHash = version.diffHash ?? hashSnapshot(this.snapshot);
       const payload: Decision = {
@@ -6531,23 +6753,44 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
         this.recordBase(versionId, walHeads(this.records)),
         payload,
       );
-      appendRecord(walPath(this.root), record);
+      try {
+        appendRecord(walPath(this.root), record);
+      } catch (error) {
+        throw new Error(
+          this.t("error.cancelWalFailed", {
+            message: error instanceof Error ? error.message : String(error),
+          }),
+        );
+      }
       this.localWrites.add(record.id);
-      // Cancel/rollback discards retained staging on disk too; the WAL
-      // decision above is the backstop if this write ever fails.
+      // Decision is durable now: retire the checkpoint and retained
+      // staging. Persist failures are announced; WAL alignment on the
+      // next open is the backstop against resurrection.
+      if (this.checkpoints.delete(versionId)) {
+        if (this.lastCheckpointVersionId === versionId) this.lastCheckpointVersionId = null;
+        this.announcePersistFailure("checkpoint", this.persistCheckpoints());
+      }
       this.dropRetained(versionId);
       if (this.proposal?.id === versionId) this.setProposal(null);
-      this.refreshFromWal();
+      if (!this.refreshFromWal()) {
+        // The decision landed but the ledger now reads as damaged:
+        // repair mode was announced; do not claim a clean cancel.
+        this.emitState();
+        return this.getState();
+      }
       this.recordTaskMetric({ kind: "undo", versionId });
       this.addMessage(
         "system",
         "text",
-        implemented
-          ? this.t("session.versionRolledBack", {
-              ordinal: version.ordinal ?? "?",
-              files: restoredFiles,
-            })
-          : this.t("session.versionCancelled", { ordinal: version.ordinal ?? "?" }),
+        [
+          implemented
+            ? this.t("session.versionRolledBack", {
+                ordinal: version.ordinal ?? "?",
+                files: restoredFiles,
+              })
+            : this.t("session.versionCancelled", { ordinal: version.ordinal ?? "?" }),
+          ...restoreWarnings,
+        ].join("\n"),
       );
       this.emitState();
       return this.getState();

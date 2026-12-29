@@ -181,6 +181,38 @@ describe("RagService", () => {
       expect(restored.size).toBe(2);
       const restoredResults = await restored.search("发票税额", 3);
       expect(restoredResults[0]?.path).toBe("src/billing.ts");
+      // Persisted vectors carry their embedding-space tag.
+      for (const doc of store.loadAll()) {
+        expect(["bge", "feature-hash"]).toContain(doc.vectorizer);
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("re-embeds legacy/foreign-space vectors instead of mixing spaces", async () => {
+    const root = fixture({
+      "billing.ts": "/** invoice tax totals */\nexport function invoiceTax() { return 0; }\n",
+    });
+    const db = openSqlite(join(root, "index.db"));
+    try {
+      const store = new RagStore(db);
+      const service = new RagService(store);
+      await service.update(root, scanProject(root, CONFIG), null);
+      // Simulate a row written by a BGE build (or pre-tag legacy row)
+      // being read by a feature-hash build, and vice versa.
+      const [doc] = store.loadAll();
+      store.syncChanged(
+        [{ ...doc, vectorizer: doc.vectorizer === "bge" ? "feature-hash" : "bge" }],
+        [],
+      );
+      const restored = new RagService(store);
+      restored.hydrate();
+      // Search still answers (keywords) without cross-space cosine.
+      expect((await restored.search("invoice tax", 3))[0]?.path).toBe("src/billing.ts");
+      await restored.update(root, scanProject(root, CONFIG), null);
+      const [after] = store.loadAll();
+      expect(after.vectorizer).toBe(restored.vectorizerStatus().vectorizer);
     } finally {
       db.close();
     }

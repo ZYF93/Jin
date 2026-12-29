@@ -443,37 +443,151 @@ export function precedingUserMessage(
 export interface ProposalTaskIssue {
   taskId: string;
   title: string;
-  missingFiles: boolean;
-  missingAcceptance: boolean;
+  /** UI task with no executable assertion (backend approval blocker). */
+  missingUiAssertion: boolean;
+}
+
+export interface ProposalApprovalIssues {
+  issues: ProposalTaskIssue[];
+  noTasks: boolean;
+  /** No authorized source path anywhere in the plan (backend scopeEmpty). */
+  scopeEmpty: boolean;
+  /** No acceptance anywhere in the intent (backend acceptanceEmpty). */
+  acceptanceEmpty: boolean;
+  blocked: boolean;
+}
+
+/** Frontend file extensions, mirroring the backend UI-assertion guard. */
+const FRONTEND_FILE = /\.(tsx|jsx|vue|svelte|astro|css|scss|sass|less|html|htm)$/i;
+
+/**
+ * Approval blockers, mirroring the backend guard in
+ * `ProjectSession.approveProposal` exactly so the review UI never enables
+ * an approval the backend refuses (or blocks one it would accept):
+ *
+ * - scope is the plan-wide authorized path set (`authorizedPaths`, the
+ *   same implementationScopePaths result the backend enforces), not
+ *   per-task files — a task without files is fine when ops/touches/
+ *   node-intents authorize paths;
+ * - acceptance is intent-wide: task acceptance/assertions/browser
+ *   assertions plus node-intent invariants/acceptance/assertions — one
+ *   task without acceptance does not block when another carries it;
+ * - a UI task (frontend files) without an executable assertion blocks,
+ *   even with prose acceptance;
+ * - architecture-only / architecture-mode proposals are exempt, exactly
+ *   like the backend.
+ */
+export function proposalTaskIssues(
+  proposal:
+    | (Pick<ProposalView, "intent" | "architectureOnly"> & {
+        authorizedPaths?: readonly string[];
+      })
+    | null
+    | undefined,
+): ProposalApprovalIssues {
+  const empty: ProposalApprovalIssues = {
+    issues: [],
+    noTasks: false,
+    scopeEmpty: false,
+    acceptanceEmpty: false,
+    blocked: false,
+  };
+  if (!proposal || proposal.architectureOnly || proposal.intent.mode === "architecture") {
+    return empty;
+  }
+  const tasks: IntentTask[] = proposal.intent.tasks ?? [];
+  const nodeIntents = proposal.intent.nodeIntents ?? [];
+  // Older payloads may lack authorizedPaths; fall back to the union of
+  // task files (the only scope the renderer can see then).
+  const scopeEmpty =
+    proposal.authorizedPaths !== undefined
+      ? !proposal.authorizedPaths.some((path) => path.trim())
+      : !tasks.some((task) => (task.files ?? []).some((file) => file.trim()));
+  const hasText = (items: readonly string[] | undefined): boolean =>
+    (items ?? []).some((item) => item.trim());
+  const acceptanceEmpty = !(
+    tasks.some(
+      (task) =>
+        hasText(task.acceptance) ||
+        (task.assertions ?? []).length > 0 ||
+        (task.browserAssertions ?? []).length > 0,
+    ) ||
+    nodeIntents.some(
+      (node) =>
+        hasText(node.invariants) ||
+        hasText(node.acceptance) ||
+        (node.assertions ?? []).length > 0 ||
+        (node.browserAssertions ?? []).length > 0,
+    )
+  );
+  const issues = tasks
+    .filter(
+      (task) =>
+        (task.files ?? []).some((file) => FRONTEND_FILE.test(file.replace(/\\/g, "/"))) &&
+        !(task.assertions ?? []).length &&
+        !(task.browserAssertions ?? []).length,
+    )
+    .map((task) => ({ taskId: task.id, title: task.title, missingUiAssertion: true }));
+  return {
+    issues,
+    noTasks: tasks.length === 0,
+    scopeEmpty,
+    acceptanceEmpty,
+    blocked: scopeEmpty || acceptanceEmpty || issues.length > 0,
+  };
 }
 
 /**
- * Deterministic dead ends in a proposal's tasks: a task with no authorized
- * files can never write anything, and one with no acceptance criteria can
- * never pass verification. Architecture-only proposals never implement code
- * (their sync tasks legitimately carry no files), so they are exempt.
+ * Whether a chat message's inline action button is still the live entry
+ * point, or a historical row whose action has been superseded/settled.
+ * Historical retry buttons must expire: re-running a settled version,
+ * re-accepting a partial scan after it completed, or retrying an old
+ * failed turn after the conversation moved on all act on stale state.
  */
-export function proposalTaskIssues(
-  proposal: Pick<ProposalView, "intent" | "architectureOnly"> | null | undefined,
-): { issues: ProposalTaskIssue[]; noTasks: boolean; blocked: boolean } {
-  if (!proposal || proposal.architectureOnly) {
-    return { issues: [], noTasks: false, blocked: false };
+export function isChatActionCurrent(input: {
+  message: Pick<ChatMessage, "id" | "action" | "proposalId" | "kind">;
+  messages: readonly ChatMessage[];
+  /** WAL status of message.proposalId, when it names a version. */
+  versionStatus?: VersionStatus;
+  firstScanComplete?: boolean;
+  semanticRetryPending?: boolean;
+}): boolean {
+  const { message, messages } = input;
+  const index = messages.findIndex((entry) => entry.id === message.id);
+  if (index < 0) return false;
+  const later = messages.slice(index + 1);
+  if (!message.action) {
+    // Plain error-row "retry this turn": only while it is the newest row.
+    // Once any later turn exists, retrying would duplicate history.
+    return message.kind === "error" && later.length === 0;
   }
-  const tasks: IntentTask[] = proposal.intent.tasks ?? [];
-  const issues = tasks
-    .map((task) => ({
-      taskId: task.id,
-      title: task.title,
-      missingFiles: !(task.files ?? []).some((file) => file.trim()),
-      // Deterministic assertions are acceptance too (checked by code).
-      missingAcceptance:
-        !(task.acceptance ?? []).some((item) => item.trim()) &&
-        !(task.assertions ?? []).length &&
-        !(task.browserAssertions ?? []).length,
-    }))
-    .filter((issue) => issue.missingFiles || issue.missingAcceptance);
-  const noTasks = tasks.length === 0;
-  return { issues, noTasks, blocked: noTasks || issues.length > 0 };
+  // A newer message carrying the same action for the same target
+  // supersedes this one (e.g. the next failure's retry button).
+  const superseded = later.some(
+    (entry) => entry.action === message.action && entry.proposalId === message.proposalId,
+  );
+  if (superseded) return false;
+  if (message.action === "retry-scan" || message.action === "use-partial-scan") {
+    // Live while the first scan is incomplete or a semantic retry is
+    // still pending (accepted-partial state). Once complete with nothing
+    // pending, the button is history.
+    return input.firstScanComplete === false || input.semanticRetryPending === true;
+  }
+  // Implementation actions target one version.
+  if (
+    input.versionStatus !== undefined &&
+    !["approved", "pending_implementation", "implemented"].includes(input.versionStatus)
+  ) {
+    // verified = settled successfully; cancelled/rolled_back/rejected/
+    // superseded/conflicted/draft/in_review/stale cannot be retried here.
+    return false;
+  }
+  // A later implementation outcome for the same version settles this
+  // entry point (its own message carries the next action, if any).
+  const settledLater = later.some(
+    (entry) => entry.proposalId === message.proposalId && entry.kind === "implementation",
+  );
+  return !settledLater;
 }
 
 /**

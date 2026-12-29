@@ -30,6 +30,21 @@ export class ImportRefError extends Error {
 const OWNER_REPO = /^[A-Za-z0-9_.-]+$/;
 
 /**
+ * A repo-relative path safe to use as an implementation scope bound:
+ * no absolute paths, no `..` traversal, no backslash/NUL smuggling.
+ * PR changed-file lists are attacker-controlled input (a fork PR can
+ * name any path), so anything unsafe is dropped, never passed through.
+ */
+export function safeRepoPath(path: string): string | null {
+  if (!path || path.includes("\0") || path.includes("\\")) return null;
+  const normalized = path.replace(/^\.\//, "");
+  if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) return null;
+  const parts = normalized.split("/");
+  if (parts.some((part) => part === "" || part === "." || part === "..")) return null;
+  return normalized;
+}
+
+/**
  * Parse the reference forms users actually paste:
  * - `https://github.com/owner/repo/issues/12` / `.../pull/34`
  * - `owner/repo#12`, `owner/repo/issues/12`, `owner/repo/pull/34`
@@ -60,7 +75,13 @@ export function parseIssueRef(input: string): IssueRef {
 
 function checkedRef(owner: string, repo: string, number: number, kind: IssueRef["kind"]): IssueRef {
   const cleanRepo = repo.replace(/\.git$/, "");
-  if (!OWNER_REPO.test(owner) || !OWNER_REPO.test(cleanRepo)) {
+  // "." / ".." pass the character class but traverse the API path
+  // (repos/../../issues/1), sending the caller's token to a different
+  // endpoint than the one named. Leading dots/dashes are not valid
+  // GitHub owner/repo names either.
+  const validName = (name: string): boolean =>
+    OWNER_REPO.test(name) && !name.startsWith(".") && !name.startsWith("-") && name !== "..";
+  if (!validName(owner) || !validName(cleanRepo)) {
     throw new ImportRefError(`Invalid owner/repo in reference: ${owner}/${repo}`);
   }
   if (!Number.isInteger(number) || number <= 0) {
@@ -152,7 +173,13 @@ export function normalizeIssuePayload(
           pull: {
             headBranch: asString(head.ref),
             baseBranch: asString(base.ref),
-            changedFiles: [...changedFiles],
+            changedFiles: [
+              ...new Set(
+                changedFiles
+                  .map((file) => safeRepoPath(file))
+                  .filter((file): file is string => file !== null),
+              ),
+            ],
             draft: record.draft === true,
             merged: record.merged === true || record.merged_at != null,
           },
@@ -241,18 +268,37 @@ export async function importWorkItem(
   input: string | IssueRef,
   options: ImportOptions = {},
 ): Promise<ImportedWorkItem> {
-  const ref = typeof input === "string" ? parseIssueRef(input) : input;
+  // Object refs are validated exactly like parsed ones: a caller-built
+  // {owner: "..", repo: ".."} must not traverse the API path.
+  const ref =
+    typeof input === "string"
+      ? parseIssueRef(input)
+      : checkedRef(input.owner, input.repo, input.number, input.kind);
   const fetcher = options.fetcher ?? defaultImportFetcher;
-  const apiBase = (options.apiBase ?? "https://api.github.com").replace(/\/$/, "");
+  const apiBase = (options.apiBase ?? "https://api.github.com").replace(/\/+$/, "");
+  let apiUrl: URL;
+  try {
+    apiUrl = new URL(apiBase);
+  } catch {
+    throw new ImportRefError(`Invalid GitHub API base: ${apiBase}`);
+  }
+  const isLocalhost = ["localhost", "127.0.0.1", "::1"].includes(apiUrl.hostname);
+  if (apiUrl.protocol !== "https:" && !(apiUrl.protocol === "http:" && isLocalhost)) {
+    // The token rides in a header; never send it over plaintext or to a
+    // URL with embedded credentials/query that could redirect the path.
+    throw new ImportRefError(`GitHub API base must be https: ${apiBase}`);
+  }
+  if (apiUrl.username || apiUrl.password || apiUrl.search || apiUrl.hash) {
+    throw new ImportRefError(`GitHub API base must not carry credentials or query: ${apiBase}`);
+  }
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
     ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
   };
+  const repoPath = `${apiBase}/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}`;
   const endpoint =
-    ref.kind === "pull"
-      ? `${apiBase}/repos/${ref.owner}/${ref.repo}/pulls/${ref.number}`
-      : `${apiBase}/repos/${ref.owner}/${ref.repo}/issues/${ref.number}`;
+    ref.kind === "pull" ? `${repoPath}/pulls/${ref.number}` : `${repoPath}/issues/${ref.number}`;
   const response = await fetcher(endpoint, headers);
   if (response.status === 404) {
     throw new ImportRefError(
@@ -268,12 +314,27 @@ export async function importWorkItem(
   const isPull = ref.kind === "pull" || record.pull_request !== undefined;
   let changedFiles: string[] = [];
   if (isPull) {
-    const files = await fetcher(
-      `${apiBase}/repos/${ref.owner}/${ref.repo}/pulls/${ref.number}/files?per_page=100`,
-      headers,
-    );
-    if (files.status === 200 && Array.isArray(files.json)) {
-      changedFiles = files.json.map((file) => asString(asRecord(file).filename)).filter(Boolean);
+    // Page through the full file list: stopping at the first 100 would
+    // silently under-bound the implementation scope of a large PR.
+    for (let page = 1; page <= 30; page += 1) {
+      const files = await fetcher(
+        `${repoPath}/pulls/${ref.number}/files?per_page=100&page=${page}`,
+        headers,
+      );
+      if (files.status !== 200 || !Array.isArray(files.json)) {
+        throw new ImportRefError(
+          `GitHub PR file list failed with HTTP ${files.status} for ${ref.owner}/${ref.repo}#${ref.number}; refusing a partial scope.`,
+        );
+      }
+      changedFiles.push(
+        ...files.json.map((file) => asString(asRecord(file).filename)).filter(Boolean),
+      );
+      if (files.json.length < 100) break;
+      if (page === 30) {
+        throw new ImportRefError(
+          `PR ${ref.owner}/${ref.repo}#${ref.number} changes more than 3000 files; refusing a partial scope.`,
+        );
+      }
     }
   }
   return normalizeIssuePayload(ref, response.json, changedFiles);

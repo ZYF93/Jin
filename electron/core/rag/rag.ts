@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { ArchSnapshot } from "../../../shared/ledger/types";
@@ -5,7 +6,7 @@ import { translate, type Language } from "../../../shared/i18n";
 import type { ReuseCandidate, ReusePlan } from "../../../shared/ipc";
 import type { ScanResult, ScannedFile } from "../scan/scanner";
 import { bgeModelStatus, bgePipeline, type BgeModelStatus } from "./bge";
-import { RagStore, type PersistedRagDoc } from "./rag-store";
+import { RagStore, type PersistedRagDoc, type RagVectorizerKind } from "./rag-store";
 import { cosine, tokenMap, tokenize, vectorize } from "./tokens";
 
 interface RagDoc {
@@ -17,6 +18,8 @@ interface RagDoc {
   nodeId: string | null;
   tokens: Map<string, number>;
   vector: Float32Array;
+  /** Embedding space `vector` belongs to; cosine only within one space. */
+  vectorizer: RagVectorizerKind;
   architectureText: string;
   sourceMtimeMs: number;
   sourceSize: number;
@@ -97,6 +100,8 @@ export class RagService {
    * parallel calls never double-load the ONNX session.
    */
   private bgeEmbedCache = new Map<string, Promise<Float32Array>>();
+  /** Serializes update() calls; concurrent index builds must not interleave. */
+  private updateChain: Promise<unknown> = Promise.resolve();
 
   constructor(store: RagStore | null = null) {
     this.store = store;
@@ -108,12 +113,20 @@ export class RagService {
    * Return the warm BGE pipeline. Triggers the first-time ONNX load.
    * Throws when the model file is missing or the runtime is broken.
    */
+  /** Vectorizer new docs/queries use right now (BGE until it fails). */
+  private effectiveVectorizer(): "bge" | "feature-hash" {
+    return this.vectorizer === "bge" && !this.bgeLoadFailed ? "bge" : "feature-hash";
+  }
+
   private async bge(): Promise<{
     embed: (text: string) => Promise<Float32Array>;
     dims: number;
   }> {
     if (!this.bgePromise) {
-      this.bgePromise = bgePipeline();
+      this.bgePromise = bgePipeline().catch((error: unknown) => {
+        this.bgePromise = null;
+        throw error;
+      });
     }
     return this.bgePromise;
   }
@@ -130,17 +143,28 @@ export class RagService {
     text: string;
     architectureText: string;
   }): Promise<Float32Array | null> {
-    if (this.vectorizer !== "bge") return null;
+    if (this.effectiveVectorizer() !== "bge") return null;
     const text = `${doc.path}\n${doc.title}\n${doc.symbols}\n${doc.responsibility}\n${doc.text}\n${doc.architectureText}`;
-    const key = `${doc.path}\n${doc.text.length}\n${doc.title}`;
+    // Key on the full embed text: the old path+length+title key returned
+    // a stale vector when content changed at the same length, or when
+    // symbols/responsibility/architecture text changed at all.
+    const key = createHash("sha256").update(text).digest("hex");
     let job = this.bgeEmbedCache.get(key);
     if (!job) {
       job = this.bge().then((pipeline) => pipeline.embed(text));
       this.bgeEmbedCache.set(key, job);
+      // Bounded: a long-lived session must not retain every embedding
+      // promise it ever computed.
+      while (this.bgeEmbedCache.size > 512) {
+        const oldest = this.bgeEmbedCache.keys().next();
+        if (oldest.done) break;
+        this.bgeEmbedCache.delete(oldest.value);
+      }
     }
     try {
       return await job;
     } catch {
+      this.bgeEmbedCache.delete(key);
       // The ONNX session failed to load or crashed mid-call. Fall back to
       // the feature-hash vector so retrieval quality degrades gracefully,
       // and record it so the settings page can show the degradation.
@@ -167,6 +191,7 @@ export class RagService {
           `${doc.path}\n${doc.title}\n${doc.symbols}\n${doc.responsibility}\n${doc.text}\n${doc.architectureText}`,
         ),
         vector: doc.vector,
+        vectorizer: doc.vectorizer ?? "unknown",
         architectureText: doc.architectureText,
         sourceMtimeMs: doc.sourceMtimeMs,
         sourceSize: doc.sourceSize,
@@ -183,7 +208,19 @@ export class RagService {
     this.hydrated = true;
   }
 
-  async update(root: string, scan: ScanResult, snapshot: ArchSnapshot | null): Promise<void> {
+  update(root: string, scan: ScanResult, snapshot: ArchSnapshot | null): Promise<void> {
+    const run = this.updateChain
+      .catch(() => undefined)
+      .then(() => this.updateOnce(root, scan, snapshot));
+    this.updateChain = run;
+    return run;
+  }
+
+  private async updateOnce(
+    root: string,
+    scan: ScanResult,
+    snapshot: ArchSnapshot | null,
+  ): Promise<void> {
     this.hydrate();
     const previous = new Map(this.docs.map((doc) => [doc.path, doc]));
     // Every architecture node that lives in a file, including facet members.
@@ -284,43 +321,68 @@ export class RagService {
       }
       const nodeId = node?.id ?? null;
       const architectureText = architectureParts.join("\n");
-      const doc: RagDoc =
-        cached && sourceUnchanged
-          ? {
-              ...cached,
-              nodeId,
-              architectureText,
-              sourceMtimeMs,
-              sourceSize,
-            }
-          : (() => {
-              const tokens = tokenMap(
-                `${file.path}\n${file.title}\n${file.exports.join(" ")}\n${file.responsibility}\n${text}\n${architectureText}`,
-              );
-              const featureHashVector = vectorize(tokens);
-              return {
-                path: file.path,
-                title: file.title,
-                symbols,
-                responsibility: file.responsibility,
-                text,
-                nodeId,
-                tokens,
-                // When BGE is present the vector is a placeholder; the caller
-                // replaces it with the BGE embedding after this pass.
-                vector: featureHashVector,
-                architectureText,
-                sourceMtimeMs,
-                sourceSize,
-              };
-            })();
+      const desired = this.effectiveVectorizer();
+      const metadataChanged = Boolean(
+        cached &&
+        (cached.nodeId !== nodeId ||
+          cached.architectureText !== architectureText ||
+          cached.title !== file.title ||
+          cached.symbols !== symbols ||
+          cached.responsibility !== file.responsibility),
+      );
+      let doc: RagDoc;
+      if (cached && sourceUnchanged) {
+        // Architecture/metadata changes alter the embed text even when the
+        // source file is untouched, so tokens (and the vector) must be
+        // recomputed then — the old spread kept both stale. A cached
+        // vector from the other embedding space (or an untagged legacy
+        // row) is likewise re-embedded, never mixed into this index.
+        const tokens = metadataChanged
+          ? tokenMap(
+              `${file.path}\n${file.title}\n${symbols}\n${file.responsibility}\n${text}\n${architectureText}`,
+            )
+          : cached.tokens;
+        const keepVector = !metadataChanged && cached.vectorizer === desired;
+        doc = {
+          ...cached,
+          title: file.title,
+          symbols,
+          responsibility: file.responsibility,
+          nodeId,
+          architectureText,
+          sourceMtimeMs,
+          sourceSize,
+          tokens,
+          vector: keepVector ? cached.vector : vectorize(tokens),
+          vectorizer: keepVector ? cached.vectorizer : "feature-hash",
+        };
+      } else {
+        const tokens = tokenMap(
+          `${file.path}\n${file.title}\n${file.exports.join(" ")}\n${file.responsibility}\n${text}\n${architectureText}`,
+        );
+        doc = {
+          path: file.path,
+          title: file.title,
+          symbols,
+          responsibility: file.responsibility,
+          text,
+          nodeId,
+          tokens,
+          // Feature-hash placeholder; replaced by the BGE embedding below
+          // when BGE is live, and the fallback if that embed fails.
+          vector: vectorize(tokens),
+          vectorizer: "feature-hash",
+          architectureText,
+          sourceMtimeMs,
+          sourceSize,
+        };
+      }
       if (
+        !cached ||
         !sourceUnchanged ||
-        cached?.nodeId !== doc.nodeId ||
-        cached?.architectureText !== doc.architectureText ||
-        cached?.title !== doc.title ||
-        cached?.symbols !== doc.symbols ||
-        cached?.responsibility !== doc.responsibility
+        metadataChanged ||
+        cached.vectorizer !== desired ||
+        doc.vectorizer !== desired
       ) {
         changed.push(doc);
       }
@@ -329,17 +391,26 @@ export class RagService {
     this.docs = docs;
     this.updatedAt = now;
     this.hydrated = true;
-    // When BGE is available, replace the feature-hash placeholder with real
-    // BGE embeddings for new/changed docs. Cached docs keep their vectors.
-    // BGE model load failures are swallowed — the index still works with
-    // feature-hash vectors, just at slightly lower quality.
-    if (this.vectorizer === "bge") {
-      const jobs: Array<Promise<Float32Array | null>> = changed.map((doc) => this.bgeEmbedDoc(doc));
-      const vectors = await Promise.allSettled(jobs);
-      for (let index = 0; index < changed.length; index += 1) {
-        const result = vectors[index];
-        if (result && result.status === "fulfilled" && result.value) {
-          changed[index].vector = result.value;
+    // When BGE is live, embed every doc that is not already in BGE space.
+    // If ANY embed fails the whole index downgrades to feature-hash:
+    // a half-BGE/half-hash index would cosine-compare across spaces.
+    if (this.effectiveVectorizer() === "bge") {
+      const targets = changed.filter((doc) => doc.vectorizer !== "bge");
+      const vectors = await Promise.all(targets.map((doc) => this.bgeEmbedDoc(doc)));
+      if (vectors.every((vector) => vector !== null)) {
+        targets.forEach((doc, index) => {
+          const vector = vectors[index];
+          if (vector) {
+            doc.vector = vector;
+            doc.vectorizer = "bge";
+          }
+        });
+      } else {
+        for (const doc of this.docs) {
+          if (doc.vectorizer === "feature-hash") continue;
+          doc.vector = vectorize(doc.tokens);
+          doc.vectorizer = "feature-hash";
+          if (!changed.includes(doc)) changed.push(doc);
         }
       }
     }
@@ -356,6 +427,7 @@ export class RagService {
             text: doc.text,
             nodeId: doc.nodeId,
             vector: doc.vector,
+            vectorizer: doc.vectorizer,
             updatedAt: now,
             sourceMtimeMs: doc.sourceMtimeMs,
             sourceSize: doc.sourceSize,
@@ -380,8 +452,11 @@ export class RagService {
     if (terms.length === 0) return [];
     // Pick the query vector to match the docs' vectorizer. When BGE is
     // available we embed the query with BGE; otherwise the feature-hash.
-    const queryVector =
-      this.vectorizer === "bge" ? await this.bgeQueryVector(query) : vectorize(tokenMap(query));
+    const queryEmbedding =
+      this.effectiveVectorizer() === "bge"
+        ? await this.bgeQueryVector(query)
+        : { vector: vectorize(tokenMap(query)), vectorizer: "feature-hash" as const };
+    const queryVector = queryEmbedding.vector;
     const documentCount = Math.max(1, this.docs.length);
     const averageLength =
       this.docs.reduce((sum, doc) => sum + doc.tokens.size, 0) / documentCount || 1;
@@ -411,7 +486,12 @@ export class RagService {
         if (doc.architectureText.toLowerCase().includes(term)) lexical += 0.5;
       }
       if (ftsPaths.has(doc.path)) lexical += 0.35;
-      const vectorScore = Math.max(0, cosine(queryVector, doc.vector));
+      // Cosine only inside one embedding space; a doc still in the other
+      // space (or an untagged legacy row) scores on keywords alone.
+      const vectorScore =
+        doc.vectorizer === queryEmbedding.vectorizer
+          ? Math.max(0, cosine(queryVector, doc.vector))
+          : 0;
       return { doc, score: lexical + vectorScore * 2.8 };
     });
 
@@ -491,7 +571,10 @@ export class RagService {
         if (doc.architectureText.toLowerCase().includes(term)) lexical += 0.5;
       }
       if (ftsPaths.has(doc.path)) lexical += 0.35;
-      const vectorScore = Math.max(0, cosine(queryVector, doc.vector));
+      // searchSync's query is feature-hash; BGE-space docs get no vector
+      // score here rather than a meaningless cross-space cosine.
+      const vectorScore =
+        doc.vectorizer === "feature-hash" ? Math.max(0, cosine(queryVector, doc.vector)) : 0;
       return { doc, score: lexical + vectorScore * 2.8 };
     });
     const preliminary = scored.sort((a, b) => b.score - a.score);
@@ -513,14 +596,18 @@ export class RagService {
    * Embed a query string with the BGE model. Returns the feature-hash vector
    * when BGE is not available so the caller never sees a missing vector.
    */
-  private async bgeQueryVector(query: string): Promise<Float32Array> {
-    if (this.vectorizer !== "bge") return vectorize(tokenMap(query));
+  private async bgeQueryVector(
+    query: string,
+  ): Promise<{ vector: Float32Array; vectorizer: "bge" | "feature-hash" }> {
+    if (this.effectiveVectorizer() !== "bge") {
+      return { vector: vectorize(tokenMap(query)), vectorizer: "feature-hash" };
+    }
     try {
       const pipeline = await this.bge();
-      return await pipeline.embed(query);
+      return { vector: await pipeline.embed(query), vectorizer: "bge" };
     } catch {
       this.bgeLoadFailed = true;
-      return vectorize(tokenMap(query));
+      return { vector: vectorize(tokenMap(query)), vectorizer: "feature-hash" };
     }
   }
 
@@ -529,7 +616,7 @@ export class RagService {
    * want a semantic vector without running the full `search` path.
    */
   async embedQuery(query: string): Promise<Float32Array> {
-    return this.bgeQueryVector(query);
+    return (await this.bgeQueryVector(query)).vector;
   }
 
   plan(query: string, language: Language = "en"): ReusePlan {

@@ -98,7 +98,7 @@ describe("settings page additions (constants opened as settings)", () => {
     expect(saved.ui.fontScale).toBe(1.2);
   });
 
-  it("reset restores defaults but keeps identity and stored keys", () => {
+  it("reset restores defaults, keeps identity, clears stored keys", () => {
     const { settings, app } = store();
     settings.save({ userName: "keeper", agentMaxSteps: 64 });
     // Seed a stored key directly: safeStorage is unavailable in tests.
@@ -111,8 +111,9 @@ describe("settings page additions (constants opened as settings)", () => {
     const reset = settings.save({ resetDefaults: true });
     expect(reset.agent.maxSteps).toBe(32);
     expect(reset.identity.name).toBe("keeper");
-    expect(reset.provider.hasApiKey).toBe(true);
-    expect(settings.getProviderApiKey()).toBe("secret-value");
+    // Orphaned keys must not survive a reset into the next provider.
+    expect(reset.provider.hasApiKey).toBe(false);
+    expect(settings.getProviderApiKey()).toBeNull();
   });
 
   it("imported profiles never claim a stored key", () => {
@@ -132,5 +133,83 @@ describe("settings page additions (constants opened as settings)", () => {
     });
     expect(saved.providerProfiles).toHaveLength(1);
     expect(saved.providerProfiles[0]?.hasApiKey).toBe(false);
+  });
+});
+
+describe("sandbox migration, provider switch, feedUrl, atomic save", () => {
+  it("migrates legacy sandbox:false to ON once, preserves explicit opt-out", () => {
+    const { settings, app } = store();
+    settings.get();
+    // Legacy stored value: explicit-looking false, no migration marker.
+    setSetting(app, "app.settings.v1", JSON.stringify({ agent: { sandbox: false } }));
+    expect(settings.get().agent.sandbox).toBe(true);
+    const optedOut = settings.save({ agentSandbox: false });
+    expect(optedOut.agent.sandbox).toBe(false);
+    expect(settings.get().agent.sandbox).toBe(false);
+  });
+
+  it("provider switch clears the old key and headers; same endpoint keeps it", () => {
+    const { settings } = store();
+    settings.save({
+      providerKind: "openai-compatible",
+      providerBaseUrl: "https://api-a.example.com/v1",
+      apiKey: "key-for-a",
+      providerCustomHeaders: { Authorization: "Bearer a" },
+    });
+    expect(settings.getProviderApiKey()).toBe("key-for-a");
+    // Unrelated patch with same endpoint values: key kept.
+    settings.save({ providerModel: "m2" });
+    expect(settings.getProviderApiKey()).toBe("key-for-a");
+    // Switch endpoint without a new key: old key/headers cleared.
+    const switched = settings.save({ providerBaseUrl: "https://api-b.example.com/v1" });
+    expect(settings.getProviderApiKey()).toBeNull();
+    expect(switched.provider.hasApiKey).toBe(false);
+    expect(switched.provider.customHeaders).toEqual({});
+    // Switch with a new key in the same patch: new key stored.
+    settings.save({ providerBaseUrl: "https://api-c.example.com/v1", apiKey: "key-for-c" });
+    expect(settings.getProviderApiKey()).toBe("key-for-c");
+  });
+
+  it("refuses non-HTTPS / credential-bearing feed URLs", () => {
+    const { settings, app } = store();
+    const before = settings.get().updates.feedUrl;
+    expect(settings.save({ updateFeedUrl: "http://evil.example.com/feed" }).updates.feedUrl).toBe(
+      before,
+    );
+    expect(
+      settings.save({ updateFeedUrl: "https://user:pw@evil.example.com/feed" }).updates.feedUrl,
+    ).toBe(before);
+    expect(settings.save({ updateFeedUrl: "file:///etc/passwd" }).updates.feedUrl).toBe(before);
+    expect(
+      settings.save({ updateFeedUrl: "https://updates.example.com/jin/" }).updates.feedUrl,
+    ).toBe("https://updates.example.com/jin");
+    // Stored malicious value falls back to the default on read.
+    setSetting(
+      app,
+      "app.settings.v1",
+      JSON.stringify({ updates: { feedUrl: "http://evil.example.com/x" } }),
+    );
+    expect(settings.get().updates.feedUrl).toBe(before);
+  });
+
+  it("settings + secret writes are atomic (failure rolls both back)", () => {
+    const { settings, app } = store();
+    settings.save({
+      providerKind: "openai-compatible",
+      providerBaseUrl: "https://api-a.example.com/v1",
+      apiKey: "key-for-a",
+    });
+    // Fail the settings-row write inside the transaction.
+    app.db.exec(
+      "CREATE TRIGGER fail_settings BEFORE UPDATE ON settings " +
+        "WHEN NEW.key = 'app.settings.v1' BEGIN SELECT RAISE(ABORT, 'boom'); END",
+    );
+    expect(() =>
+      settings.save({ providerBaseUrl: "https://api-b.example.com/v1", apiKey: "key-for-b" }),
+    ).toThrow();
+    app.db.exec("DROP TRIGGER fail_settings");
+    // Neither the new endpoint nor the new key landed.
+    expect(settings.get().provider.baseUrl).toBe("https://api-a.example.com/v1");
+    expect(settings.getProviderApiKey()).toBe("key-for-a");
   });
 });

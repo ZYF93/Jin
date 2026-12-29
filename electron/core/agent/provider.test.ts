@@ -87,6 +87,34 @@ describe("extractUsage", () => {
         },
       }),
     ).toEqual({ promptTokens: 1000, completionTokens: 10, cachedPromptTokens: 500 });
+    // DeepSeek cache-hit subset.
+    expect(
+      extractUsage({
+        usage: {
+          prompt_tokens: 1000,
+          completion_tokens: 10,
+          prompt_cache_hit_tokens: 640,
+          prompt_cache_miss_tokens: 360,
+        },
+      }),
+    ).toEqual({ promptTokens: 1000, completionTokens: 10, cachedPromptTokens: 640 });
+    // OpenAI-compatible gateway surfacing Anthropic field names next to
+    // prompt_tokens: already included in the total, never added twice.
+    expect(
+      extractUsage({
+        usage: {
+          prompt_tokens: 1000,
+          completion_tokens: 10,
+          cache_read_input_tokens: 700,
+          cache_creation_input_tokens: 100,
+        },
+      }),
+    ).toEqual({
+      promptTokens: 1000,
+      completionTokens: 10,
+      cachedPromptTokens: 700,
+      cacheWriteTokens: 100,
+    });
   });
 
   it("returns null when the provider reports no tokens", () => {

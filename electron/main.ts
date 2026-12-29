@@ -14,7 +14,15 @@ import {
   type OpenDialogOptions,
 } from "electron";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { pathToFileURL } from "node:url";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -352,6 +360,12 @@ function sessionState(): AppState {
   return session ? session.getState() : emptyState();
 }
 
+/** State of a specific window (never falls back to a different window). */
+function stateForWindow(windowId: number | null): AppState {
+  const session = windowId === null ? null : sessionRegistry.sessionForWindow(windowId);
+  return session ? session.getState() : emptyState();
+}
+
 function sendEvent(event: JinEvent, windowId?: number): void {
   const targetId = windowId ?? currentWindowId();
   const win = targetId === null ? null : windows.get(targetId);
@@ -465,9 +479,72 @@ async function confirmInitialize(root: string): Promise<boolean> {
   return result.response === 0;
 }
 
-async function openProjectPath(
+/**
+ * Canonical project identity: symlinks (and macOS /var -> /private/var)
+ * must not let the same project open twice under two spellings, with two
+ * sessions double-writing one WAL/index. Falls back to the lexical path
+ * when the target vanished between the existence check and here.
+ */
+function canonicalProjectPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/** Window owning a canonical root, tolerating pre-canonical session roots. */
+function windowForCanonicalRoot(root: string): number | null {
+  const direct = sessionRegistry.windowForRoot(root);
+  if (direct !== null) return direct;
+  for (const windowId of sessionRegistry.windowIds()) {
+    const session = sessionRegistry.sessionForWindow(windowId);
+    if (session && canonicalProjectPath(session.root) === root) return windowId;
+  }
+  return null;
+}
+
+/**
+ * Open serialization (multi-window race): opens in the SAME window queue
+ * behind each other (two interleaved opens used to attach/rollback over
+ * each other), and a root being opened in one window is reserved until
+ * that open settles — a second window opening the same project waits,
+ * then focuses the owner instead of racing a second session into
+ * existence between the owner check and the attach.
+ */
+const windowOpenChains = new Map<number, Promise<unknown>>();
+const pendingProjectOpens = new Map<
+  string,
+  { windowId: number | null; done: Promise<void>; release: () => void }
+>();
+
+function openProjectPath(
   inputPath: string,
   options: { initialize?: boolean; configResetTried?: boolean } = {},
+): Promise<AppState> {
+  const windowId = currentWindowId();
+  const chainKey = windowId ?? 0;
+  const previous = windowOpenChains.get(chainKey) ?? Promise.resolve();
+  const run = previous
+    .catch(() => undefined)
+    .then(() =>
+      windowId === null
+        ? openProjectPathQueued(inputPath, options, null)
+        : runInWindow(windowId, () => openProjectPathQueued(inputPath, options, windowId)),
+    );
+  windowOpenChains.set(chainKey, run);
+  void run
+    .catch(() => undefined)
+    .finally(() => {
+      if (windowOpenChains.get(chainKey) === run) windowOpenChains.delete(chainKey);
+    });
+  return run;
+}
+
+async function openProjectPathQueued(
+  inputPath: string,
+  options: { initialize?: boolean; configResetTried?: boolean },
+  windowId: number | null,
 ): Promise<AppState> {
   const selected = resolve(inputPath);
   if (!existsSync(selected)) {
@@ -476,46 +553,75 @@ async function openProjectPath(
   if (!statSync(selected).isDirectory()) {
     throw new Error(t("error.notFolder", { path: selected }));
   }
-
-  const located = locateProject(selected);
-  const root = located?.root ?? selected;
+  const canonicalSelected = canonicalProjectPath(selected);
+  const located = locateProject(canonicalSelected);
+  const root = canonicalProjectPath(located?.root ?? canonicalSelected);
   // Shape/permission preflight: .jin-as-file, config/wal-as-directory and
   // read-only projects fail here with path + remedy, not a bare errno from
   // deep inside init/session construction.
   preflightProjectPaths(root);
 
-  const windowId = currentWindowId();
-  const current = activeSession();
-  if (current?.root === root) {
-    await current.refresh();
-    broadcastState();
-    return sessionState();
-  }
-  // Same project in another window: focus it instead of a second session
-  // over the same WAL/index (batch 18).
-  const ownerWindow = sessionRegistry.windowForRoot(root);
-  if (ownerWindow !== null && ownerWindow !== windowId) {
-    const owner = windows.get(ownerWindow);
-    if (owner && !owner.isDestroyed()) {
-      if (owner.isMinimized()) owner.restore();
-      owner.show();
-      owner.focus();
-      return sessionState();
+  for (;;) {
+    if (windowId !== null && !windows.has(windowId)) return emptyState();
+    const current = windowId === null ? null : sessionRegistry.sessionForWindow(windowId);
+    if (current && canonicalProjectPath(current.root) === root) {
+      await current.refresh();
+      broadcastState();
+      return stateForWindow(windowId);
     }
+    // Same project in another window: focus it instead of a second
+    // session over the same WAL/index (batch 18).
+    const ownerWindow = windowForCanonicalRoot(root);
+    if (ownerWindow !== null && ownerWindow !== windowId) {
+      const owner = windows.get(ownerWindow);
+      if (owner && !owner.isDestroyed()) {
+        if (owner.isMinimized()) owner.restore();
+        owner.show();
+        owner.focus();
+        return stateForWindow(windowId);
+      }
+      // Owner window is gone but its session registration lingered;
+      // detach it instead of letting attach() throw on the stale owner.
+      sessionRegistry.detach(ownerWindow);
+    }
+    const pending = pendingProjectOpens.get(root);
+    if (!pending || pending.windowId === windowId) break;
+    await pending.done;
   }
 
+  let releaseReservation = (): void => undefined;
+  const done = new Promise<void>((resolveDone) => {
+    releaseReservation = resolveDone;
+  });
+  pendingProjectOpens.set(root, { windowId, done, release: releaseReservation });
+  try {
+    return await openProjectPathReserved(root, options, windowId);
+  } finally {
+    pendingProjectOpens.delete(root);
+    releaseReservation();
+  }
+}
+
+async function openProjectPathReserved(
+  root: string,
+  options: { initialize?: boolean; configResetTried?: boolean },
+  windowId: number | null,
+): Promise<AppState> {
   if (!existsSync(configPath(root))) {
     // A bare `.jin/` (partial init, deleted config, moved project) already
     // signals intent to use Jin here: heal it in place, preserving the WAL.
     // Only a project with no `.jin/` at all needs the initialize prompt.
     if (!existsSync(jinDir(root))) {
       const allowed = options.initialize === true || (await confirmInitialize(root));
-      if (!allowed) return sessionState();
+      if (!allowed) return stateForWindow(windowId);
     }
     initProject(root);
   }
+  if (windowId !== null && !windows.has(windowId)) return emptyState();
 
-  const previous = current;
+  // Re-read the window's session after the awaits above: it may have been
+  // closed while the initialize/config dialog was up.
+  const previous = windowId === null ? null : sessionRegistry.sessionForWindow(windowId);
   let next: ProjectSession;
   try {
     next = new ProjectSession(root, {
@@ -550,12 +656,13 @@ async function openProjectPath(
       });
       if (choice.response === 0) {
         resetCorruptConfig(root);
-        return openProjectPath(inputPath, { ...options, configResetTried: true });
+        // Same reservation: recurse into the reserved path, not the queue.
+        return openProjectPathReserved(root, { ...options, configResetTried: true }, windowId);
       }
       if (choice.response === 1) {
         await shell.openPath(error.configFile);
       }
-      return sessionState();
+      return stateForWindow(windowId);
     }
     throw error;
   }
@@ -565,28 +672,43 @@ async function openProjectPath(
   // fails it is reattached untouched, matching the old rollback.
   if (windowId !== null) {
     sessionRegistry.release(windowId);
-    sessionRegistry.attach(windowId, next);
+    try {
+      sessionRegistry.attach(windowId, next);
+    } catch (error) {
+      next.close();
+      if (previous && windows.has(windowId)) sessionRegistry.attach(windowId, previous);
+      throw error;
+    }
   }
   try {
     await next.initialize();
   } catch (error) {
-    if (windowId !== null) {
+    if (windowId !== null && windows.has(windowId)) {
       sessionRegistry.detach(windowId);
       if (previous) sessionRegistry.attach(windowId, previous);
     } else {
-      next.close();
+      if (windowId !== null) sessionRegistry.detach(windowId);
+      else next.close();
+      previous?.close();
     }
     broadcastState();
     throw error;
   }
-  previous?.close();
+  if (windowId !== null && !windows.has(windowId)) {
+    // Window closed during initialize: do not leak a session registered
+    // to a dead window (it would block the project in every other window).
+    sessionRegistry.detach(windowId);
+    previous?.close();
+    return emptyState();
+  }
+  if (previous && previous !== next) previous.close();
   recordRecentProject(requireDatabase(), {
     path: next.root,
     name: next.config.project.name,
   });
   rebuildApplicationMenu();
   broadcastState();
-  return sessionState();
+  return stateForWindow(windowId);
 }
 
 async function openProjectFromDialog(): Promise<AppState> {
@@ -1193,8 +1315,11 @@ function registerIpcHandlers(): void {
     applyNativeTheme(settings.theme);
     for (const session of sessionRegistry.sessions()) {
       session.setConfigTheme(settings.theme, settings.glass);
-      session.resumePendingImplementation();
     }
+    // Only the window that saved settings resumes its pending
+    // implementation notice; saving a theme in one window must not
+    // surface (or restart) pending work in every other project window.
+    activeSession()?.resumePendingImplementation();
     if (updateService) {
       updateService.configure({
         autoCheck: settings.updates.autoCheck,

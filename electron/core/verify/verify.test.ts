@@ -135,6 +135,31 @@ describe("build gate selection (frontend acceptance batch 1)", () => {
     ).toEqual(["test", "build"]);
   });
 
+  it("explicit script typos and echo-tsc do not silently pass", () => {
+    const typo = selectVerifyScripts({
+      scripts: { test: "vitest", build: "vite build" },
+      jin: { verify: { scripts: ["test", "typechek"] } },
+    });
+    expect(typo.configError).toContain("typechek");
+    expect(
+      selectVerifyScripts({
+        scripts: { typecheck: "tsc --noEmit", build: "echo tsc && vite build" },
+      }).selected,
+    ).toEqual(["typecheck", "build"]);
+    expect(
+      selectVerifyScripts({
+        scripts: { typecheck: "tsc --noEmit", build: "tsc --version && vite build" },
+      }).selected,
+    ).toEqual(["typecheck", "build"]);
+    // Variant-only projects still get gates.
+    expect(
+      selectVerifyScripts({ scripts: { "type-check": "tsc", "test:unit": "vitest" } }).selected,
+    ).toEqual(["type-check", "test:unit"]);
+    expect(
+      selectVerifyScripts({ scripts: { test: "t" }, jin: { verify: { scripts: [] } } }).configError,
+    ).toContain("empty");
+  });
+
   it("actually runs the build script as a check", async () => {
     const root = mkdtempSync(join(tmpdir(), "jin-verify-build-"));
     writeFileSync(
@@ -209,6 +234,35 @@ describe("monorepo affected packages", () => {
       ]);
       // Unknown scope: root only (legacy).
       expect(affectedPackages(root).map((p) => p.dir)).toEqual([""]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("root package depending on a workspace package is affected too", () => {
+    const root = monorepo();
+    try {
+      writeFileSync(
+        join(root, "package.json"),
+        JSON.stringify({
+          name: "root",
+          private: true,
+          workspaces: ["packages/*", "!packages/other"],
+          dependencies: { "@x/ui": "workspace:*" },
+          scripts: { test: "node -e \"console.log('root')\"" },
+        }),
+        "utf8",
+      );
+      expect(affectedPackages(root, ["packages/ui/src/Button.tsx"]).map((p) => p.dir)).toEqual([
+        "",
+        "packages/app",
+        "packages/ui",
+      ]);
+      // Negated workspace pattern excludes the package from discovery;
+      // a change there falls back to the nearest enclosing package.
+      expect(affectedPackages(root, ["tsconfig.json"]).map((p) => p.dir)).not.toContain(
+        "packages/other",
+      );
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

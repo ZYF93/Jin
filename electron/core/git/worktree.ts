@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isValidBranchName } from "../../../shared/git";
 
 /**
@@ -117,9 +117,34 @@ export function defaultWorktreeBase(root: string): string {
   return join(dirname(absolute), `${basename(absolute)}-jin-worktrees`);
 }
 
+/**
+ * Canonical form for path comparison: resolve symlinks on the deepest
+ * existing ancestor (the leaf may not exist yet), so a base directory
+ * that is a symlink INTO the repo is recognised as inside it.
+ */
+function canonicalPath(path: string): string {
+  const absolute = resolve(path);
+  const suffix: string[] = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      return join(realpathSync(current), ...suffix);
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return absolute;
+      suffix.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
+
 function isInside(parent: string, child: string): boolean {
-  const rel = resolve(child).slice(resolve(parent).length);
-  return rel === "" || rel.startsWith(sep);
+  const rel = relative(canonicalPath(parent), canonicalPath(child));
+  return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
+}
+
+function samePath(a: string, b: string): boolean {
+  return canonicalPath(a) === canonicalPath(b);
 }
 
 /**
@@ -152,7 +177,7 @@ export function parseWorktreeList(porcelain: string, mainRoot: string): Worktree
         bare: false,
         detached: false,
         locked: false,
-        isMain: resolve(value) === main,
+        isMain: samePath(value, main),
       };
     } else if (!current) {
       continue;
@@ -190,7 +215,7 @@ export class WorktreeService {
   private readonly run: GitRunner;
 
   constructor(root: string, run: GitRunner = defaultGitRunner) {
-    this.root = resolve(root);
+    this.root = canonicalPath(root);
     this.run = run;
   }
 
@@ -213,7 +238,7 @@ export class WorktreeService {
   /** Path a slug would occupy, without creating anything. */
   pathFor(slug: string, baseDir?: string): string {
     assertWorktreeSlug(slug);
-    const base = resolve(baseDir ?? defaultWorktreeBase(this.root));
+    const base = canonicalPath(baseDir ?? defaultWorktreeBase(this.root));
     if (isInside(this.root, base)) {
       throw new WorktreeError(
         `Worktree base ${base} is inside the repository; nested checkouts break scanning and git status.`,
@@ -232,8 +257,16 @@ export class WorktreeService {
     if (existsSync(path)) {
       throw new WorktreeError(`Worktree path already exists: ${path}`, "already-exists");
     }
+    if (
+      input.baseRef !== undefined &&
+      (input.baseRef.startsWith("-") || /[\s\0]/.test(input.baseRef) || !input.baseRef)
+    ) {
+      // A baseRef is a positional commit-ish; a leading dash would be
+      // parsed by git as an option.
+      throw new WorktreeError(`Invalid base ref: ${input.baseRef}`, "invalid-branch");
+    }
     const existing = await this.list();
-    if (existing.some((entry) => resolve(entry.path) === path)) {
+    if (existing.some((entry) => samePath(entry.path, path))) {
       throw new WorktreeError(`Worktree already registered: ${path}`, "already-exists");
     }
     if (existing.some((entry) => entry.branch === branch)) {
@@ -246,7 +279,7 @@ export class WorktreeService {
       ? ["worktree", "add", path, branch]
       : ["worktree", "add", "-b", branch, path, input.baseRef ?? "HEAD"];
     await this.git(args);
-    const created = (await this.list()).find((entry) => resolve(entry.path) === path);
+    const created = (await this.list()).find((entry) => samePath(entry.path, path));
     return (
       created ?? {
         path,
@@ -271,22 +304,35 @@ export class WorktreeService {
   ): Promise<void> {
     const path = SLUG_PATTERN.test(pathOrSlug)
       ? this.pathFor(pathOrSlug, options.baseDir)
-      : resolve(pathOrSlug);
-    if (path === this.root) {
+      : canonicalPath(pathOrSlug);
+    if (samePath(path, this.root)) {
       throw new WorktreeError("Refusing to remove the main worktree.", "is-main");
     }
-    const entry = (await this.list()).find((item) => resolve(item.path) === path);
+    const entry = (await this.list()).find((item) => samePath(item.path, path));
     if (!entry) {
       throw new WorktreeError(`No worktree registered at ${path}.`, "not-found");
     }
     if (entry.isMain) {
       throw new WorktreeError("Refusing to remove the main worktree.", "is-main");
     }
+    if (entry.locked && !options.force) {
+      throw new WorktreeError(`Worktree ${path} is locked; unlock or force-remove.`, "dirty");
+    }
     if (!options.force) {
-      const status = await this.run(path, ["status", "--porcelain"]);
-      if (status.code === 0 && status.stdout.trim()) {
+      // --ignored=matching is essential: plain porcelain hides ignored
+      // files (.env, local config, build state), and `git worktree
+      // remove` deletes them without complaint. They count as dirty
+      // here so removal never silently destroys them.
+      const status = await this.run(path, ["status", "--porcelain", "--ignored=matching"]);
+      if (status.code !== 0) {
         throw new WorktreeError(
-          `Worktree ${path} has uncommitted changes; commit, stash, or force-remove.`,
+          status.stderr.trim() || `git status failed in ${path}; refusing to remove blind.`,
+          "git-failed",
+        );
+      }
+      if (status.stdout.trim()) {
+        throw new WorktreeError(
+          `Worktree ${path} has uncommitted or ignored files; commit, stash, move them, or force-remove.`,
           "dirty",
         );
       }

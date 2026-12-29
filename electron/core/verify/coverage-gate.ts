@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { ImplementationCheck } from "../../../shared/arch/types";
 
@@ -93,22 +93,38 @@ const COVERAGE_CANDIDATES = [
   "lcov.info",
 ] as const;
 
-/** Load the first coverage artifact present under root, or null. */
-export function loadCoverageArtifact(root: string): { path: string; coverage: CoverageMap } | null {
+/**
+ * Load the NEWEST coverage artifact present under root, or null.
+ * Fixed candidate order credited a stale lcov.info left by an earlier
+ * run over the coverage-final.json the just-finished test run wrote.
+ * `notBeforeMs` (e.g. workspace creation / check start) rejects
+ * artifacts older than the run being judged — a pre-existing artifact
+ * is not evidence about the new code. Callers that cannot supply it
+ * still get newest-wins; the isolated workspace also excludes copied
+ * coverage/ directories so a workspace artifact was produced there.
+ */
+export function loadCoverageArtifact(
+  root: string,
+  options: { notBeforeMs?: number } = {},
+): { path: string; coverage: CoverageMap; mtimeMs: number } | null {
+  let best: { path: string; coverage: CoverageMap; mtimeMs: number } | null = null;
   for (const candidate of COVERAGE_CANDIDATES) {
     const absolute = join(root, candidate);
     if (!existsSync(absolute)) continue;
     try {
+      const mtimeMs = statSync(absolute).mtimeMs;
+      if (options.notBeforeMs !== undefined && mtimeMs < options.notBeforeMs) continue;
+      if (best && mtimeMs <= best.mtimeMs) continue;
       const text = readFileSync(absolute, "utf8");
       const coverage = candidate.endsWith(".json")
         ? parseIstanbulCoverage(text, normalize(root))
         : parseLcov(text, normalize(root));
-      if (coverage.size > 0) return { path: candidate, coverage };
+      if (coverage.size > 0) best = { path: candidate, coverage, mtimeMs };
     } catch {
       // Unreadable artifact = no artifact; the gate reports skip.
     }
   }
-  return null;
+  return best;
 }
 
 /**
@@ -121,7 +137,7 @@ export function changedLineNumbers(before: string, after: string): number[] {
   const b = after.split("\n");
   const CAP = 4000;
   if (a.length > CAP || b.length > CAP) {
-    return b.map((_, index) => index + 1);
+    return b.map((_, index) => index + 1).filter((line) => isExecutableish(b[line - 1] ?? ""));
   }
   // LCS lengths, one row at a time from the end.
   const lengths: number[][] = Array.from({ length: a.length + 1 }, () =>
@@ -151,7 +167,17 @@ export function changedLineNumbers(before: string, after: string): number[] {
     changed.push(j + 1);
     j += 1;
   }
-  return changed;
+  // Blank/comment-only lines are not executable; counting them (a new
+  // file is mostly header comments and blanks) inflates the denominator
+  // and fails files whose real lines are covered.
+  return changed.filter((line) => isExecutableish(b[line - 1] ?? ""));
+}
+
+/** Blank or comment-only (//, /*, *, #) lines carry no coverage. */
+function isExecutableish(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  return !/^(?:\/\/|\/\*|\*\/|\*|#)/.test(trimmed);
 }
 
 const NON_TESTABLE = /\.(?:md|markdown|txt|json|json5|ya?ml|toml|css|scss|html|svg|lock)$/i;
@@ -186,7 +212,10 @@ export function evaluateCoverageGate(input: {
   threshold?: number;
   artifactPath?: string;
 }): CoverageGateResult {
-  const threshold = input.threshold ?? DEFAULT_CHANGED_LINE_COVERAGE_THRESHOLD;
+  const threshold =
+    input.threshold !== undefined && Number.isFinite(input.threshold)
+      ? Math.min(1, Math.max(0, input.threshold))
+      : DEFAULT_CHANGED_LINE_COVERAGE_THRESHOLD;
   if (!input.coverage || input.coverage.size === 0) {
     return {
       status: "skip",
@@ -205,15 +234,27 @@ export function evaluateCoverageGate(input: {
   for (const [rawPath, lines] of Object.entries(input.changedLines)) {
     const path = normalize(rawPath);
     if (NON_TESTABLE.test(path) || TEST_FILE.test(path)) continue;
-    const fileCoverage = input.coverage.get(path);
+    // Artifact paths may be absolute under a symlinked root the prefix
+    // strip missed; fall back to a unique suffix match instead of
+    // reporting every line of a covered file as uncovered.
+    let fileCoverage = input.coverage.get(path);
+    if (!fileCoverage) {
+      const suffixMatches = [...input.coverage.entries()].filter(([key]) =>
+        normalize(key).endsWith(`/${path}`),
+      );
+      if (suffixMatches.length === 1) fileCoverage = suffixMatches[0]![1];
+    }
+    const maxTrackedLine = fileCoverage ? Math.max(0, ...fileCoverage.lines.keys()) : 0;
     const uncoveredLines: number[] = [];
     let covered = 0;
     let total = 0;
     for (const line of new Set(lines)) {
       // Lines the artifact does not track (blank, comment, type-only) are
       // not executable; only count lines it knows — unless the whole file
-      // is missing from the artifact, which means untested new code.
-      if (fileCoverage && !fileCoverage.lines.has(line)) continue;
+      // is missing from the artifact (untested new code), or the line is
+      // past everything the artifact tracked: appended code a stale
+      // artifact never saw must count as uncovered, not vanish.
+      if (fileCoverage && !fileCoverage.lines.has(line) && line <= maxTrackedLine) continue;
       total += 1;
       if ((fileCoverage?.lines.get(line) ?? 0) > 0) covered += 1;
       else uncoveredLines.push(line);

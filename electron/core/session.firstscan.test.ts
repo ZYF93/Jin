@@ -11,8 +11,11 @@ import type { ArchitectureDesignInput, ArchitectureDesignResult } from "./scan/a
 
 process.env.JIN_QUIET = "1";
 
-// The restart flow constructs two ProjectSessions (SQLite index + WAL +
-// chat load each); under full-suite parallel load the 5s default flakes.
+// Every test here constructs ProjectSessions (SQLite index + WAL + chat
+// load) and/or runs a structural scan; under full-suite parallel load
+// the 5s default flakes, so each test carries an explicit per-test
+// timeout tiered by session count instead of raising the global default.
+const SESSION_TEST_TIMEOUT_MS = 15_000;
 const MULTI_SESSION_TEST_TIMEOUT_MS = 30_000;
 
 function mockSettings(): unknown {
@@ -126,36 +129,44 @@ function makeSession(
 }
 
 describe("first scan via architecture design agent", () => {
-  it("establishes the architecture without a reject step when fully designed", async () => {
-    const session = makeSession(makeDesigner(true));
-    await session.scan();
-    const state = session.getState() as {
-      scan: { firstScanComplete: boolean; semanticRetryPending: boolean };
-    };
-    expect(state.scan.firstScanComplete).toBe(true);
-    expect(state.scan.semanticRetryPending).toBe(false);
-    // No proposal left in review (a complete first scan is committed directly).
-    expect((session as unknown as { proposal: unknown }).proposal ?? null).toBe(null);
-    // Node responsibilities carry the LLM text, not an empty/local template.
-    const nodes = (
-      session as unknown as {
-        snapshot: { nodes: Record<string, { level: string; responsibility: string }> };
-      }
-    ).snapshot.nodes;
-    const l1 = Object.values(nodes).find((node) => node.level === "L1");
-    expect(l1?.responsibility).toBeTruthy();
-  });
+  it(
+    "establishes the architecture without a reject step when fully designed",
+    async () => {
+      const session = makeSession(makeDesigner(true));
+      await session.scan();
+      const state = session.getState() as {
+        scan: { firstScanComplete: boolean; semanticRetryPending: boolean };
+      };
+      expect(state.scan.firstScanComplete).toBe(true);
+      expect(state.scan.semanticRetryPending).toBe(false);
+      // No proposal left in review (a complete first scan is committed directly).
+      expect((session as unknown as { proposal: unknown }).proposal ?? null).toBe(null);
+      // Node responsibilities carry the LLM text, not an empty/local template.
+      const nodes = (
+        session as unknown as {
+          snapshot: { nodes: Record<string, { level: string; responsibility: string }> };
+        }
+      ).snapshot.nodes;
+      const l1 = Object.values(nodes).find((node) => node.level === "L1");
+      expect(l1?.responsibility).toBeTruthy();
+    },
+    SESSION_TEST_TIMEOUT_MS,
+  );
 
-  it("blocks chat and flags a retry when the design left nodes undescribed", async () => {
-    const session = makeSession(makeDesigner(false));
-    await session.scan();
-    const state = session.getState() as {
-      scan: { firstScanComplete: boolean; semanticRetryPending: boolean };
-    };
-    expect(state.scan.firstScanComplete).toBe(false);
-    expect(state.scan.semanticRetryPending).toBe(true);
-    await expect(session.sendMessage("hello")).rejects.toThrow(/first scan/i);
-  });
+  it(
+    "blocks chat and flags a retry when the design left nodes undescribed",
+    async () => {
+      const session = makeSession(makeDesigner(false));
+      await session.scan();
+      const state = session.getState() as {
+        scan: { firstScanComplete: boolean; semanticRetryPending: boolean };
+      };
+      expect(state.scan.firstScanComplete).toBe(false);
+      expect(state.scan.semanticRetryPending).toBe(true);
+      await expect(session.sendMessage("hello")).rejects.toThrow(/first scan/i);
+    },
+    SESSION_TEST_TIMEOUT_MS,
+  );
 
   it(
     "lets a retry complete the first scan and unlock chat",
@@ -207,22 +218,26 @@ describe("first scan via architecture design agent", () => {
     MULTI_SESSION_TEST_TIMEOUT_MS,
   );
 
-  it("explicit partial acceptance unlocks chat but stays marked incomplete", async () => {
-    const session = makeSession(makeDesigner(false));
-    await session.scan();
-    await session.acceptPartialScan();
-    const state = session.getState() as {
-      scan: {
-        firstScanComplete: boolean;
-        semanticRetryPending: boolean;
-        architectureIncomplete?: boolean;
+  it(
+    "explicit partial acceptance unlocks chat but stays marked incomplete",
+    async () => {
+      const session = makeSession(makeDesigner(false));
+      await session.scan();
+      await session.acceptPartialScan();
+      const state = session.getState() as {
+        scan: {
+          firstScanComplete: boolean;
+          semanticRetryPending: boolean;
+          architectureIncomplete?: boolean;
+        };
       };
-    };
-    // Unlocked for use, but never presented as a complete scan.
-    expect(state.scan.firstScanComplete).toBe(true);
-    expect(state.scan.architectureIncomplete).toBe(true);
-    expect(state.scan.semanticRetryPending).toBe(true);
-  });
+      // Unlocked for use, but never presented as a complete scan.
+      expect(state.scan.firstScanComplete).toBe(true);
+      expect(state.scan.architectureIncomplete).toBe(true);
+      expect(state.scan.semanticRetryPending).toBe(true);
+    },
+    SESSION_TEST_TIMEOUT_MS,
+  );
 
   it(
     "retry entry survives restart via checkpoint pending (accepted partial)",
@@ -258,46 +273,126 @@ describe("first scan via architecture design agent", () => {
   );
 });
 
-describe("empty project (new-project flow)", () => {
-  it("initialize on an empty directory scans nothing, calls no model, and unlocks chat", async () => {
-    rmSync(join(tmpDir, "src"), { recursive: true, force: true });
-    let designerCalls = 0;
-    const counting = makeDesigner(true);
-    const session = makeSession(async (input) => {
-      designerCalls += 1;
-      return counting(input);
-    });
-    await session.initialize();
-    expect(designerCalls).toBe(0);
-    const state = session.getState() as {
-      scan: { firstScanComplete: boolean; phase: string };
-      messages: Array<{ content: string }>;
-    };
-    expect(state.scan.firstScanComplete).toBe(true);
-    expect(state.scan.phase).toBe("ready");
-    const text = state.messages.map((m) => m.content).join("\n");
-    expect(text).toMatch(/empty project/i);
-    expect(text).toMatch(/no model tokens|nothing was scanned/i);
-    expect(text).toMatch(/describe what you want to build/i);
-  });
+describe("partial acceptance recovery", () => {
+  it(
+    "acceptPartialScan after restart revives from checkpoint instead of no-oping",
+    async () => {
+      const session = makeSession(makeDesigner(false));
+      await session.scan();
+      expect(
+        (session.getState() as { scan: { firstScanComplete: boolean } }).scan.firstScanComplete,
+      ).toBe(false);
 
-  it("manual scan with zero files makes zero model calls and states the exits", async () => {
-    rmSync(join(tmpDir, "src"), { recursive: true, force: true });
-    let designerCalls = 0;
-    const counting = makeDesigner(true);
-    const session = makeSession(async (input) => {
-      designerCalls += 1;
-      return counting(input);
-    });
-    await session.scan();
-    expect(designerCalls).toBe(0);
-    const state = session.getState() as {
-      scan: { firstScanComplete: boolean };
-      messages: Array<{ content: string }>;
-    };
-    expect(state.scan.firstScanComplete).toBe(true);
-    const text = state.messages.map((m) => m.content).join("\n");
-    expect(text).toMatch(/zero model calls/i);
-    expect(text).toMatch(/scan again/i);
-  });
+      // Restart: no in-memory pending set / scan result, checkpoint only.
+      let designerCalls = 0;
+      const counting = makeDesigner(true);
+      const session2 = makeSession(async (input) => {
+        designerCalls += 1;
+        return counting(input);
+      });
+      const state = (await session2.acceptPartialScan()) as {
+        scan: {
+          firstScanComplete: boolean;
+          semanticRetryPending: boolean;
+          architectureIncomplete?: boolean;
+        };
+      };
+      expect(designerCalls).toBe(0);
+      expect(state.scan.firstScanComplete).toBe(true);
+      expect(state.scan.architectureIncomplete).toBe(true);
+      expect(state.scan.semanticRetryPending).toBe(true);
+    },
+    MULTI_SESSION_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "acceptPartialScan with nothing pending throws instead of silently no-oping",
+    async () => {
+      const session = makeSession(makeDesigner(true));
+      await expect(session.acceptPartialScan()).rejects.toThrow(/no incomplete first scan/i);
+      await session.scan();
+      await expect(session.acceptPartialScan()).rejects.toThrow(/no incomplete first scan/i);
+    },
+    SESSION_TEST_TIMEOUT_MS,
+  );
+});
+
+describe("empty project (new-project flow)", () => {
+  it(
+    "initialize on an empty directory scans nothing, calls no model, and unlocks chat",
+    async () => {
+      rmSync(join(tmpDir, "src"), { recursive: true, force: true });
+      let designerCalls = 0;
+      const counting = makeDesigner(true);
+      const session = makeSession(async (input) => {
+        designerCalls += 1;
+        return counting(input);
+      });
+      await session.initialize();
+      expect(designerCalls).toBe(0);
+      const state = session.getState() as {
+        scan: { firstScanComplete: boolean; phase: string };
+        messages: Array<{ content: string }>;
+      };
+      expect(state.scan.firstScanComplete).toBe(true);
+      expect(state.scan.phase).toBe("ready");
+      const text = state.messages.map((m) => m.content).join("\n");
+      expect(text).toMatch(/empty project/i);
+      expect(text).toMatch(/no model tokens|nothing was scanned/i);
+      expect(text).toMatch(/describe what you want to build/i);
+    },
+    SESSION_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "manual scan with zero files makes zero model calls and states the exits",
+    async () => {
+      rmSync(join(tmpDir, "src"), { recursive: true, force: true });
+      let designerCalls = 0;
+      const counting = makeDesigner(true);
+      const session = makeSession(async (input) => {
+        designerCalls += 1;
+        return counting(input);
+      });
+      await session.scan();
+      expect(designerCalls).toBe(0);
+      const state = session.getState() as {
+        scan: { firstScanComplete: boolean };
+        messages: Array<{ content: string }>;
+      };
+      expect(state.scan.firstScanComplete).toBe(true);
+      const text = state.messages.map((m) => m.content).join("\n");
+      expect(text).toMatch(/zero model calls/i);
+      expect(text).toMatch(/scan again/i);
+    },
+    SESSION_TEST_TIMEOUT_MS,
+  );
+  it(
+    "empty-project unlock persists across restart even after files are added",
+    async () => {
+      rmSync(join(tmpDir, "src"), { recursive: true, force: true });
+      const session = makeSession(makeDesigner(true));
+      await session.initialize();
+      expect(
+        (session.getState() as { scan: { firstScanComplete: boolean } }).scan.firstScanComplete,
+      ).toBe(true);
+
+      // User adds a file, then restarts before any WAL version exists:
+      // chat must stay unlocked with zero model calls.
+      mkdirSync(join(tmpDir, "src"), { recursive: true });
+      writeFileSync(join(tmpDir, "src", "index.ts"), "export const x = 1;\n", "utf8");
+      let designerCalls = 0;
+      const counting = makeDesigner(true);
+      const session2 = makeSession(async (input) => {
+        designerCalls += 1;
+        return counting(input);
+      });
+      await session2.initialize();
+      expect(designerCalls).toBe(0);
+      expect(
+        (session2.getState() as { scan: { firstScanComplete: boolean } }).scan.firstScanComplete,
+      ).toBe(true);
+    },
+    MULTI_SESSION_TEST_TIMEOUT_MS,
+  );
 });

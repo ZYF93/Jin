@@ -183,6 +183,9 @@ describe("deterministic assertions vs model acceptance", () => {
       snapshot: { nodes: {} } as never,
       edits: [],
       signal: new AbortController().signal,
+      runtimeChecks: [
+        { name: "assertion: file exists: src/a.ts", status: "pass", detail: "src/a.ts exists" },
+      ],
     });
     expect(check.status).toBe("pass");
     expect(check.detail).toContain("deterministic assertion");
@@ -322,17 +325,20 @@ describe("check evidence artifacts", () => {
       signal: new AbortController().signal,
       runtimeChecks: [
         {
+          name: "assertion: file exists: src/a.ts",
+          status: "pass",
+          detail: "src/a.ts exists",
+        },
+        {
           name: "browser: runtime /",
           status: "pass",
           detail: "clean",
           artifacts: [{ kind: "screenshot", path: "/tmp/evidence/shot.png", hash }],
         },
-        { name: "browser: runtime /admin", status: "skip", detail: "NOT run" },
       ],
     });
     expect(check.status).toBe("pass");
     expect(check.detail).toContain("browser: runtime / pass");
-    expect(check.detail).toContain("browser: runtime /admin skip");
     expect(check.artifacts).toEqual([{ kind: "screenshot", path: "/tmp/evidence/shot.png", hash }]);
   });
 });
@@ -372,6 +378,28 @@ describe("browser assertions as acceptance", () => {
     });
     expect(check.status).toBe("pass");
     expect(check.detail).toContain("1 browser assertion(s)");
+  });
+
+  it("assertions-only does not pass when the assertion was skipped or never ran", async () => {
+    const { reviewProposalAcceptance } = await import("./acceptance");
+    for (const runtimeChecks of [
+      [{ name: "browser: browser /panel @1440x900", status: "skip" as const, detail: "NOT run" }],
+      [],
+      // Config-route passes must not stand in for the plan assertion.
+      [{ name: "browser: /other @desktop", status: "pass" as const, detail: "ok" }],
+    ]) {
+      const check = await reviewProposalAcceptance({
+        provider: undefined as never,
+        intent: browserOnlyIntent,
+        ops: [],
+        snapshot: { nodes: {} } as never,
+        edits: [],
+        signal: new AbortController().signal,
+        runtimeChecks,
+      });
+      expect(check.status).toBe("fail");
+      expect(check.detail).toContain("cannot pass");
+    }
   });
 
   it("runtimeEvidence names screenshots as unseen references, not a vision verdict", async () => {

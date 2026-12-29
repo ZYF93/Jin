@@ -143,20 +143,34 @@ export function extractUsage(value: unknown): ProviderTokenUsage | null {
       : typeof usage.input_tokens_details === "object" && usage.input_tokens_details !== null
         ? (usage.input_tokens_details as Record<string, unknown>)
         : null;
-  const anthropicCacheRead = count(usage.cache_read_input_tokens);
-  const anthropicCacheWrite = count(usage.cache_creation_input_tokens);
-  const isAnthropicCacheShape =
-    "cache_read_input_tokens" in usage || "cache_creation_input_tokens" in usage;
-  const cachedPromptTokens = isAnthropicCacheShape
+  const anthropicCacheRead = count(usage.cache_read_input_tokens ?? usage.cacheReadInputTokens);
+  const anthropicCacheWrite = count(
+    usage.cache_creation_input_tokens ?? usage.cacheWriteInputTokens,
+  );
+  const hasAnthropicCacheFields =
+    "cache_read_input_tokens" in usage ||
+    "cache_creation_input_tokens" in usage ||
+    "cacheReadInputTokens" in usage ||
+    "cacheWriteInputTokens" in usage;
+  // Anthropic-native shape reports cache tokens OUTSIDE input_tokens.
+  // OpenAI-compatible gateways that surface the same field names next to
+  // prompt_tokens already include them in that total; adding them again
+  // double-counted the prompt (and the bill).
+  const cacheOutsidePromptTotal =
+    hasAnthropicCacheFields && !("prompt_tokens" in usage) && !("promptTokens" in usage);
+  const cachedPromptTokens = hasAnthropicCacheFields
     ? anthropicCacheRead
     : count(
         promptDetails?.cached_tokens ??
           usage.cachedContentTokenCount ??
           usage.cached_tokens ??
-          usage.cachedPromptTokens,
+          usage.cachedPromptTokens ??
+          // DeepSeek: prompt_cache_hit_tokens is the cache-read subset of
+          // prompt_tokens (prompt_cache_miss_tokens is the remainder).
+          usage.prompt_cache_hit_tokens,
       );
   const cacheWriteTokens = anthropicCacheWrite;
-  const totalPromptTokens = isAnthropicCacheShape
+  const totalPromptTokens = cacheOutsidePromptTotal
     ? promptTokens + anthropicCacheRead + anthropicCacheWrite
     : promptTokens;
   if (totalPromptTokens === 0 && completionTokens === 0) return null;
@@ -1479,13 +1493,31 @@ function mergeUsage(
 ): ProviderTokenUsage | null {
   if (!next) return previous;
   if (!previous) return next;
-  const cachedPromptTokens = next.cachedPromptTokens ?? previous.cachedPromptTokens;
-  const cacheWriteTokens = next.cacheWriteTokens ?? previous.cacheWriteTokens;
+  // Cache subsets belong to the prompt total they were reported with.
+  // When a later event restates the prompt total without cache fields,
+  // carrying the old subsets forward bills cache reads against a total
+  // they may not belong to; only inherit them when the prompt total is
+  // unchanged (Anthropic message_delta restating output only).
+  const samePromptTotal = !next.promptTokens || next.promptTokens === previous.promptTokens;
+  const cachedPromptTokens =
+    next.cachedPromptTokens ?? (samePromptTotal ? previous.cachedPromptTokens : undefined);
+  const cacheWriteTokens =
+    next.cacheWriteTokens ?? (samePromptTotal ? previous.cacheWriteTokens : undefined);
+  const promptTokens = next.promptTokens || previous.promptTokens;
   return {
-    promptTokens: next.promptTokens || previous.promptTokens,
+    promptTokens,
     completionTokens: next.completionTokens || previous.completionTokens,
-    ...(cachedPromptTokens !== undefined ? { cachedPromptTokens } : {}),
-    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(cachedPromptTokens !== undefined
+      ? { cachedPromptTokens: Math.min(cachedPromptTokens, promptTokens) }
+      : {}),
+    ...(cacheWriteTokens !== undefined
+      ? {
+          cacheWriteTokens: Math.min(
+            cacheWriteTokens,
+            Math.max(0, promptTokens - (cachedPromptTokens ?? 0)),
+          ),
+        }
+      : {}),
   };
 }
 

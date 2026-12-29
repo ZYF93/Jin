@@ -31,7 +31,7 @@ interface BertTokenizerOptions {
   maxSeqLen?: number;
 }
 
-class BertTokenizer {
+export class BertTokenizer {
   private readonly vocab: Map<string, number>;
   private readonly doLowerCase: boolean;
   private readonly maxSeqLen: number;
@@ -51,7 +51,10 @@ class BertTokenizer {
       let found: string | null = null;
       while (start < end) {
         let sub = text.substring(start, end);
-        if (end > start) sub = `##${sub}`;
+        // Only continuation pieces carry the ## prefix. The old
+        // `end > start` test was always true, so even the first piece
+        // was looked up as ##word and nearly every word became [UNK].
+        if (start > 0) sub = `##${sub}`;
         if (this.vocab.has(sub)) {
           found = sub;
           break;
@@ -88,7 +91,9 @@ class BertTokenizer {
     const mask: number[] = [1];
     const typeIds: number[] = [0];
     for (const sub of subTokens) {
-      if (ids.length >= this.maxSeqLen) break;
+      // Reserve the final slot for [SEP]: filling to maxSeqLen and then
+      // appending [SEP] produced 513 ids for a 512-position model.
+      if (ids.length >= this.maxSeqLen - 1) break;
       ids.push(this.vocab.get(sub) ?? this.vocab.get("[UNK]") ?? 100);
       mask.push(1);
       typeIds.push(0);
@@ -176,7 +181,13 @@ function loadVocab(): Map<string, number> {
  */
 export function bgePipeline(): Promise<BgePipeline> {
   if (!cached) {
-    cached = loadBgeModel();
+    cached = loadBgeModel().catch((error: unknown) => {
+      // Do not cache a rejected load forever: a transient failure (or a
+      // model asset restored after packaging) must be retryable without
+      // restarting the app.
+      cached = null;
+      throw error;
+    });
   }
   return cached;
 }
@@ -191,11 +202,11 @@ async function loadBgeModel(): Promise<BgePipeline> {
         : `BGE model asset ${status} at ${modelPath}; reinstall Jin.`,
     );
   }
-  // `onnxruntime-node` is a transitive dependency of `@huggingface/transformers`
-  // (which ships it in its `dependencies` field), so it is always present in
-  // the installed tree even though Jin does not list it directly. Using
-  // `import()` keeps module resolution compatible with both the Vitest ESM
-  // test runner and the packaged Electron app.
+  // `onnxruntime-node` is a direct runtime dependency (package.json
+  // `dependencies`, asar-unpacked with its own deps) because this dynamic
+  // import must resolve in the packaged app, not just in dev installs.
+  // Using `import()` keeps module resolution compatible with both the
+  // Vitest ESM test runner and the packaged Electron app.
   const ort = await import("onnxruntime-node");
   // Type-only import; the runtime binding is loaded by the `import()` above.
   const InferenceSession: typeof ort.InferenceSession = ort.InferenceSession;

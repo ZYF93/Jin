@@ -26,6 +26,7 @@ import { useT } from "../lib/i18n";
 import {
   formatTime,
   isAgentWorkingPhase,
+  isChatActionCurrent,
   isRetryDisabled,
   isReviewing,
   ordinalLabel,
@@ -149,6 +150,19 @@ const ChatBubble = memo(function ChatBubble({
   const reacceptImplementation = useJin((state) => state.reacceptImplementation);
   const scanPhase = useJin((state) => state.app?.scan.phase);
   const firstScanComplete = useJin((state) => state.app?.scan.firstScanComplete);
+  // Historical action rows expire once superseded/settled (see
+  // isChatActionCurrent): a stale retry must not act on old state.
+  const actionCurrent = useJin((state) =>
+    isChatActionCurrent({
+      message,
+      messages: state.app?.messages ?? [],
+      versionStatus: message.proposalId
+        ? state.app?.snapshot?.versions[message.proposalId]?.status
+        : undefined,
+      firstScanComplete: state.app?.scan.firstScanComplete,
+      semanticRetryPending: state.app?.scan.semanticRetryPending,
+    }),
+  );
   // Every retry affordance shares one gate: nothing retries while another
   // operation is busy, the agent is generating, or a scan is running.
   const retryDisabled = isRetryDisabled({ busy, phase: agentPhase, scanPhase });
@@ -353,7 +367,10 @@ const ChatBubble = memo(function ChatBubble({
               ) : null}
             </div>
           ) : null}
-          {message.kind === "error" && !message.action && (retryText || retryImages?.length) ? (
+          {message.kind === "error" &&
+          !message.action &&
+          actionCurrent &&
+          (retryText || retryImages?.length) ? (
             <button
               className="btn btn-primary mt-2.5 h-8 w-full text-[11.5px]"
               disabled={retryDisabled || (reviewing && retryMode !== "readonly")}
@@ -363,7 +380,7 @@ const ChatBubble = memo(function ChatBubble({
               {busy ? t("chat.retryingTurn") : t("chat.retryTurn")}
             </button>
           ) : null}
-          {message.action === "retry-scan" ? (
+          {message.action === "retry-scan" && actionCurrent ? (
             <button
               className="btn btn-primary mt-2.5 h-8 w-full text-[11.5px]"
               disabled={retryDisabled}
@@ -373,7 +390,7 @@ const ChatBubble = memo(function ChatBubble({
               {retryDisabled ? t("chat.firstScanRetrying") : t("chat.firstScanRetry")}
             </button>
           ) : null}
-          {message.action === "retry-scan" && !firstScanComplete ? (
+          {message.action === "retry-scan" && actionCurrent && !firstScanComplete ? (
             <button
               className="btn mt-2 h-8 w-full text-[11.5px]"
               disabled={retryDisabled}
@@ -382,7 +399,7 @@ const ChatBubble = memo(function ChatBubble({
               {t("chat.usePartialScan")}
             </button>
           ) : null}
-          {message.action === "retry-implementation" && message.proposalId ? (
+          {message.action === "retry-implementation" && actionCurrent && message.proposalId ? (
             <div className="mt-2.5">
               <button
                 className="btn btn-primary h-8 w-full text-[11.5px]"
@@ -397,7 +414,7 @@ const ChatBubble = memo(function ChatBubble({
               </div>
             </div>
           ) : null}
-          {message.action === "reaccept-implementation" && message.proposalId ? (
+          {message.action === "reaccept-implementation" && actionCurrent && message.proposalId ? (
             <div className="mt-2.5">
               <button
                 className="btn btn-primary h-8 w-full text-[11.5px]"
@@ -420,7 +437,7 @@ const ChatBubble = memo(function ChatBubble({
               </div>
             </div>
           ) : null}
-          {message.action === "continue-implementation" && message.proposalId ? (
+          {message.action === "continue-implementation" && actionCurrent && message.proposalId ? (
             <div className="mt-2.5">
               <button
                 className="btn btn-primary h-8 w-full text-[11.5px]"

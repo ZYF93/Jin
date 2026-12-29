@@ -34,15 +34,24 @@ describe("runSmokeCheck", () => {
     expect(Date.now() - started).toBeLessThan(5_000);
   });
 
-  it("passes early on ready output", async () => {
+  it("ready output alone does not pass early; the full window must elapse alive", async () => {
     const root = fixture({
       start: "node -e \"console.log('listening on port'); setTimeout(() => {}, 30000)\"",
     });
-    const started = Date.now();
-    const check = await runSmokeCheck(root, { probeMs: 10_000 });
+    const check = await runSmokeCheck(root, { probeMs: 900 });
     expect(check.status).toBe("pass");
     expect(check.detail).toContain("ready/listening");
-    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(check.detail).toContain("No HTTP answer");
+  });
+
+  it("fails when ready output is followed by a crash inside the window", async () => {
+    const root = fixture({
+      start:
+        "node -e \"console.log('ready'); setTimeout(() => { console.error('boom'); process.exit(2); }, 300)\"",
+    });
+    const check = await runSmokeCheck(root, { probeMs: 5_000 });
+    expect(check.status).toBe("fail");
+    expect(check.detail).toContain("exited");
   });
 
   it("fails when the script exits early, with the output tail", async () => {
@@ -74,7 +83,7 @@ describe("runSmokeCheck", () => {
         "node -e \"console.log('ready PORT=' + process.env.PORT); setTimeout(() => {}, 30000)\"",
       dev: 'node -e "process.exit(9)"',
     });
-    const check = await runSmokeCheck(root, { probeMs: 5_000 });
+    const check = await runSmokeCheck(root, { probeMs: 900 });
     expect(check.status).toBe("pass");
     expect(check.detail).toMatch(/PORT=\d+/);
   });
@@ -129,19 +138,22 @@ describe("runSmokeCheck HTTP probe", () => {
 
   it("fails without HTTP when http is required", async () => {
     const root = fixture({ start: 'node -e "setTimeout(() => {}, 30000)"' });
-    const check = await runSmokeCheck(root, { probeMs: 900, http: "require" });
+    const check = await runSmokeCheck(root, { probeMs: 2_500, http: "require" });
     expect(check.status).toBe("fail");
     expect(check.detail).toContain("requires an HTTP response");
   });
 
-  it("probes a port discovered from ready output", async () => {
+  it("does not probe or credit a port discovered from output (unattributed)", async () => {
     const root = fixture({
       start:
         "node -e \"const s=require('http').createServer((req,res)=>{res.writeHead(204);res.end()});s.listen(0,'127.0.0.1',()=>console.log('ready at http://localhost:'+s.address().port))\"",
     });
-    const check = await runSmokeCheck(root, { probeMs: 10_000 });
-    expect(check.status).toBe("pass");
-    expect(check.detail).toContain("answered 204");
+    const check = await runSmokeCheck(root, { probeMs: 2_500, http: "require" });
+    // The printed port may belong to another server; only the injected
+    // PORT earns HTTP credit, so require-mode fails here.
+    expect(check.status).toBe("fail");
+    expect(check.detail).toContain("not probed or credited");
+    expect(check.detail).not.toContain("answered 204");
   });
 
   it("skips the HTTP probe under sandbox network isolation and says so", async () => {

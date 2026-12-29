@@ -616,8 +616,8 @@ function SafetySection({ settings, lang, save }: SectionProps) {
           title={L(lang, "沙箱（受限执行）", "Sandbox (restricted execution)")}
           desc={L(
             lang,
-            "开：命令只带白名单环境变量（密钥类剥离）、HOME/TMP 指进隔离区、Linux（unshare mount/bwrap）/macOS（sandbox-exec）尽力禁网、阻止 workspace 外写入并遮蔽 ~/.ssh 等凭证目录读取、跑完检测区内越界写入。关：继承完整环境。注意：不是完整 OS 沙箱（读不限制、node_modules 链接可写），Windows 无 helper 时无禁网与写入阻止、只能检测。默认开；需要私有源/令牌或联网装依赖的项目可关掉。",
-            "On: env whitelist (secrets stripped), HOME/TMP redirected, best-effort network isolation, outside-workspace write prevention and credential-store read masking (~/.ssh etc.) on Linux (unshare mount/bwrap) and macOS (sandbox-exec), in-workspace write-scope detection. Not a full OS sandbox (reads unrestricted, symlinked node_modules writable); Windows without a native helper has neither network isolation nor write prevention, detection only. Default on; turn it off for projects needing private registries/tokens or network installs.",
+            "开：命令只带白名单环境变量（密钥类剥离）、HOME/TMP 指进隔离区、Linux（unshare mount/bwrap）/macOS（sandbox-exec）尽力禁网、阻止 workspace 外写入并遮蔽 ~/.ssh 等凭证目录读取、跑完检测区内越界写入。关：继承完整环境。注意：不是完整 OS 沙箱（凭证目录遮蔽、node_modules 链接只读），Windows 无 helper 时无禁网与写入阻止、只能检测。默认开；需要私有源/令牌或联网装依赖的项目可关掉。",
+            "On: env whitelist (secrets stripped), HOME/TMP redirected, best-effort network isolation, outside-workspace write prevention and credential-store read masking (~/.ssh etc.) on Linux (unshare mount/bwrap) and macOS (sandbox-exec), in-workspace write-scope detection. Not a full OS sandbox (credential stores masked, symlinked node_modules read-only); Windows without a native helper has neither network isolation nor write prevention, detection only. Default on; turn it off for projects needing private registries/tokens or network installs.",
           )}
         >
           <ToggleSwitch

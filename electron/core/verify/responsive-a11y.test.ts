@@ -142,6 +142,39 @@ describe("aria subset", () => {
     expect(findings.filter((f) => f.severity === "error")).toHaveLength(5);
   });
 
+  it("resolves aria-labelledby and label text instead of crediting references", () => {
+    const findings = checkAriaRules(
+      snapshot([
+        { tag: "button", selector: "button.a", attrs: { "aria-labelledby": "missing-id" } },
+        { tag: "span", selector: "span#lbl", id: "lbl", text: "Save changes" },
+        { tag: "button", selector: "button.b", attrs: { "aria-labelledby": "lbl" } },
+        { tag: "label", selector: "label", attrs: { for: "email" }, text: "" },
+        { tag: "input", selector: "input#email", id: "email", attrs: { type: "email" } },
+        {
+          tag: "input",
+          selector: "label.wrap > input",
+          attrs: { type: "text" },
+        },
+      ]),
+    );
+    const labelErrors = findings.filter(
+      (f) => f.rule === "aria/accessible-name" || f.rule === "aria/input-label",
+    );
+    expect(labelErrors.map((f) => f.selector)).toEqual(["button.a", "input#email"]);
+  });
+
+  it("warns when the DOM snapshot hit the collector cap", () => {
+    const nodes = Array.from({ length: 3000 }, (_, i) => ({
+      tag: "div",
+      selector: `div.n${i}`,
+      text: "x",
+    }));
+    const result = evaluateDomSnapshot(snapshot(nodes));
+    expect(result.status).toBe("pass");
+    expect(result.warnCount).toBe(1);
+    expect(result.findings[0]?.rule).toBe("dom-snapshot/capped");
+  });
+
   it("clean snapshot passes and maps to an ImplementationCheck", () => {
     const snap = snapshot([
       { tag: "h1", selector: "h1", text: "Hello", rect: { x: 0, y: 0, width: 300, height: 40 } },

@@ -49,8 +49,38 @@ describe("secret scan", () => {
     expect(scanStagedContentForSecrets("src/a.ts", worsened, original)).toHaveLength(1);
   });
 
-  it("jin-allow-secret exempts a fixture line visibly", () => {
+  it("jin-allow-secret is not a self-signed exemption for real formats", () => {
     const content = `const fixture = "${FAKE_GH}"; // jin-allow-secret\n`;
-    expect(scanStagedContentForSecrets("src/a.test.ts", content, null)).toEqual([]);
+    // Recognised token format: flagged even in a test path with the marker.
+    expect(scanStagedContentForSecrets("src/a.test.ts", content, null)).toHaveLength(1);
+    expect(scanStagedContentForSecrets("src/a.ts", content, null)).toHaveLength(1);
+    // Generic assignment: marker honoured only in test/fixture paths.
+    const generic = 'const api_key = "live-0123456789abcdef0123456789"; // jin-allow-secret\n';
+    expect(scanStagedContentForSecrets("src/a.test.ts", generic, null)).toEqual([]);
+    expect(scanStagedContentForSecrets("src/a.ts", generic, null)).toHaveLength(1);
+  });
+
+  it("flags url credentials, bearer tokens, unquoted env assignments", () => {
+    const content = [
+      'const db = "postgres://app:s3cr3t-pw@db.internal:5432/app";',
+      'const h = "Bearer abcdefgh12345678ijklmnop";',
+      "OPENAI_API_KEY=sk-live0123456789abcdef0123456789",
+      'const ok = "postgres://app@db.internal/app";',
+    ].join("\n");
+    const kinds = scanStagedContentForSecrets("src/a.ts", content, null).map((f) => f.kind);
+    expect(kinds).toContain("url-credentials");
+    expect(kinds).toContain("bearer-token");
+    expect(kinds.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("placeholder words inside a real-looking value do not exempt it", () => {
+    const content = 'const api_key = "live-example-9f8e7d6c5b4a3210fedc";\n';
+    expect(scanStagedContentForSecrets("src/a.ts", content, null)).toHaveLength(1);
+  });
+
+  it("flags staging credential files by path", () => {
+    expect(scanStagedContentForSecrets(".env", "A=1\n", null)[0]?.kind).toBe("sensitive-path");
+    expect(scanStagedContentForSecrets("certs/prod.pem", "x\n", null)).toHaveLength(1);
+    expect(scanStagedContentForSecrets(".env.example", "A=\n", null)).toEqual([]);
   });
 });

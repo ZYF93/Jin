@@ -1,5 +1,6 @@
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -724,6 +725,24 @@ export class StagedWorkspace {
             `Content exceeds the ${Math.round(this.maxBytes / 1024)} KB edit limit: ${relative}`,
           );
         }
+        // Retained edits re-enter through seed(), not stageWrite(); scan
+        // them too or a secret staged once rides every retry unscanned.
+        let original: string | null = null;
+        try {
+          const absolute = join(this.root, relative);
+          if (existsSync(absolute) && statSync(absolute).isFile()) {
+            original = readFileSync(absolute, "utf8");
+          }
+        } catch {
+          original = null;
+        }
+        const findings = scanStagedContentForSecrets(relative, edit.content, original);
+        if (findings.length > 0) {
+          throw new Error(
+            `Refusing to seed retained edit ${relative}: it looks like it contains ` +
+              `secrets (${formatSecretFindings(findings)}).`,
+          );
+        }
         this.staged.set(relative, { content: edit.content });
       }
       this.diskWrites.add(relative);
@@ -739,8 +758,31 @@ export class StagedWorkspace {
    */
   async withMaterialized<T>(run: () => Promise<T>): Promise<T> {
     const snapshot = new Map<string, Buffer | null>();
+    const rootReal = realpathSync(this.root);
     for (const [relative, value] of this.staged) {
       const absolute = join(this.root, relative);
+      // A symlinked parent (or the file itself) pointing outside the
+      // workspace would materialize the staged edit onto a real file
+      // outside it, and the restore pass would then overwrite that file
+      // again. Refuse before touching anything.
+      let cursor = this.root;
+      for (const segment of relative.split("/")) {
+        cursor = join(cursor, segment);
+        let stat;
+        try {
+          stat = lstatSync(cursor);
+        } catch {
+          break; // Missing tail: mkdir/write below creates real dirs.
+        }
+        if (stat.isSymbolicLink()) {
+          const real = realpathSync(cursor);
+          if (real !== rootReal && !real.startsWith(`${rootReal}${sep}`)) {
+            throw new Error(
+              `Refusing to materialize ${relative}: ${segment} is a symlink escaping the workspace.`,
+            );
+          }
+        }
+      }
       if (!snapshot.has(absolute)) {
         snapshot.set(absolute, existsSync(absolute) ? readFileSync(absolute) : null);
       }
@@ -831,7 +873,7 @@ export class StagedWorkspace {
         `Refusing to stage ${relative}: added lines look like secrets ` +
           `(${formatSecretFindings(findings)}). Read the value from an environment ` +
           `variable or secret store instead of writing it into the project. ` +
-          `For a fake test fixture, add a jin-allow-secret comment on that line.`,
+          `For a fake test fixture use an obviously fake value that does not match a real credential format.`,
       );
     }
     this.staged.set(relative, { content });

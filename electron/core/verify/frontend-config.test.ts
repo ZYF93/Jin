@@ -81,16 +81,36 @@ describe("parseFrontendVerifyConfig", () => {
     }
   });
 
-  it("warns on non-loopback baseUrl and duplicate routes", () => {
+  it("warns on non-loopback baseUrl; duplicate routes are an error", () => {
     const result = parseFrontendVerifyConfig({
       baseUrl: "https://example.com",
-      routes: ["/", "/"],
+      routes: ["/"],
     });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.warnings.join("\n")).toContain("not loopback");
-    expect(result.warnings.join("\n")).toContain("duplicate route");
-    expect(result.config.routes).toHaveLength(1);
+    const duplicate = parseFrontendVerifyConfig({
+      routes: ["/", { path: "/", expectText: ["Hi"] }],
+    });
+    expect(duplicate.ok).toBe(false);
+    if (!duplicate.ok) expect(duplicate.errors.join("\n")).toContain("duplicate route");
+  });
+
+  it("rejects unknown fields instead of silently ignoring typos", () => {
+    for (const raw of [
+      { routes: ["/"], startcommand: "pnpm dev" },
+      { routes: ["/"], bundleBudget: { jsBytes: 1 } },
+      { routes: [{ path: "/", expecttext: ["Hi"] }] },
+      { routes: ["/"], pixelDiff: { mode: "warn", threshhold: 0.1 } },
+      { routes: ["/"], bundleBudgets: { jsByte: 1 } },
+      { routes: ["/"], bundleBudgets: {} },
+      { routes: [{ path: "/", viewports: ["watch"] }] },
+      { routes: [{ path: "/", expectText: [42] }] },
+      { routes: ["/"], bundleDir: 42 },
+      { routes: ["/"], auth: { mode: "none", cookie: "x" } },
+    ]) {
+      expect(parseFrontendVerifyConfig(raw).ok).toBe(false);
+    }
   });
 });
 

@@ -26,13 +26,47 @@ export interface DiagnosticsInput {
   homeDir?: string;
 }
 
-const SECRET_KEY = /(api[-_]?key|secret|token|password|authorization|credential|private)/i;
-const SECRET_VALUE =
-  /\b(sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]{8,}|ghp_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9-]{8,})/g;
+const SECRET_KEY =
+  /(api[-_]?key|apikey|secret|token|password|passwd|passphrase|authorization|auth|credential|private|cookie|session|bearer|dsn|connection[-_]?string|access[-_]?key|client[-_]?secret)/i;
+// Known credential formats + credential-bearing URL/query/header shapes.
+// Diagnostics are meant to be attached to bug reports, so scrub broadly:
+// a false redaction costs a little debuggability, a miss costs a key.
+const SECRET_VALUE_PATTERNS: RegExp[] = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+  /\b(?:sk-(?:ant-|proj-)?|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|npm_|pypi-|hf_|gsk_|xox[baprs]-)[A-Za-z0-9_-]{8,}/g,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+  /\bAIza[0-9A-Za-z_-]{20,}/g,
+  /\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}/g,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+  /\bBasic\s+[A-Za-z0-9+/=]{12,}/g,
+  // scheme://user:password@host
+  /([a-z][a-z0-9+.-]*:\/\/[^\s/@:]+:)[^\s/@]+@/gi,
+  // ?api_key=… &token=… etc. in URLs and query strings
+  /([?&](?:api[-_]?key|access[-_]?token|token|secret|password|auth|key)=)[^&\s"']+/gi,
+  // key=value / key: value credential assignments in free text
+  /\b((?:api[-_]?key|secret|token|password|passwd|passphrase|authorization|cookie|session|credential)[A-Za-z0-9_-]*\s*[:=]\s*)[^\s"',;]+/gi,
+];
 
 export function scrubText(text: string, homeDir?: string): string {
-  let scrubbed = text.replace(SECRET_VALUE, "[redacted]");
-  if (homeDir) scrubbed = scrubbed.split(homeDir).join("~");
+  let scrubbed = text;
+  for (const pattern of SECRET_VALUE_PATTERNS) {
+    scrubbed = scrubbed.replace(pattern, (match, prefix: unknown) =>
+      typeof prefix === "string" && match.startsWith(prefix)
+        ? `${prefix}[redacted]${prefix.includes("://") ? "@" : ""}`
+        : "[redacted]",
+    );
+  }
+  if (homeDir) {
+    scrubbed = scrubbed.split(homeDir).join("~");
+    // Windows spelling of the same home (backslashes) in log text.
+    scrubbed = scrubbed.split(homeDir.replace(/\//g, "\\")).join("~");
+  }
+  // Other users' home directories too — a log line naming a colleague's
+  // path is still personal data in a bug-report attachment.
+  scrubbed = scrubbed
+    .replace(/\/(?:Users|home)\/[^/\s"']+/g, "~")
+    .replace(/[A-Za-z]:\\Users\\[^\\\s"']+/g, "~");
   return scrubbed;
 }
 
@@ -45,7 +79,13 @@ export function redactValue(value: unknown, homeDir?: string, depth = 0): unknow
     const out: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
       // hasApiKey-style booleans are diagnostic gold and safe; values are not.
-      if (SECRET_KEY.test(key) && typeof entry !== "boolean") {
+      // customHeaders: every value is redacted whatever the header name —
+      // an innocuous-looking X-Custom header routinely carries the token.
+      if (/^custom[-_]?headers?$/i.test(key) && typeof entry === "object" && entry !== null) {
+        out[key] = Object.fromEntries(
+          Object.keys(entry as Record<string, unknown>).map((name) => [name, "[redacted]"]),
+        );
+      } else if (SECRET_KEY.test(key) && typeof entry !== "boolean") {
         out[key] = "[redacted]";
       } else {
         out[key] = redactValue(entry, homeDir, depth + 1);
@@ -74,9 +114,12 @@ export function buildDiagnosticsBundle(input: DiagnosticsInput): Record<string, 
     projectRoot: input.projectRoot ? scrubText(input.projectRoot, input.homeDir) : null,
     settings: redactValue(input.settings, input.homeDir),
     rag: redactValue(input.rag ?? null, input.homeDir),
-    crashDumps: input.crashDumps ?? [],
+    crashDumps: (input.crashDumps ?? []).map((dump) => ({
+      ...dump,
+      name: scrubText(dump.name, input.homeDir),
+    })),
     logTails: (input.logTails ?? []).map((tail) => ({
-      name: tail.name,
+      name: scrubText(tail.name, input.homeDir),
       text: scrubText(tail.text.slice(-MAX_LOG_TAIL_CHARS), input.homeDir),
     })),
   };

@@ -9,9 +9,12 @@
  * model is ~130 MB) and mirrors `bgeModelStatus` in
  * electron/core/rag/bge.ts — keep the prefix and size floor in sync.
  *
- * Usage: node scripts/check-bge-asset.mjs [path-to-bge-small.onnx]
+ * The vocabulary is checked too: a missing/truncated vocab packages just
+ * as happily and only fails when the tokenizer first loads.
+ *
+ * Usage: node scripts/check-bge-asset.mjs [path-to-bge-small.onnx] [path-to-vocab.txt]
  */
-import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -51,3 +54,43 @@ try {
 } finally {
   closeSync(fd);
 }
+
+const vocabPath = process.argv[3]
+  ? resolve(process.argv[3])
+  : join(dirname(path), "bge-small-vocab.txt");
+let vocab;
+try {
+  vocab = readFileSync(vocabPath, "utf8");
+} catch {
+  console.error(`BGE vocabulary missing at ${vocabPath}; packaging would ship a broken tokenizer.`);
+  process.exit(1);
+}
+if (vocab.startsWith(LFS_POINTER_PREFIX)) {
+  console.error(
+    `BGE vocabulary at ${vocabPath} is an unpulled Git LFS pointer. Run \`git lfs pull\`.`,
+  );
+  process.exit(1);
+}
+const lines = vocab.split("\n").map((line) => line.replace(/\r$/, ""));
+// BERT special tokens sit at fixed ids in the BGE vocab; a truncated or
+// wrong vocab shifts every embedding the model produces.
+const expected = new Map([
+  [0, "[PAD]"],
+  [100, "[UNK]"],
+  [101, "[CLS]"],
+  [102, "[SEP]"],
+]);
+for (const [index, token] of expected) {
+  if (lines[index] !== token) {
+    console.error(
+      `BGE vocabulary at ${vocabPath} has ${JSON.stringify(lines[index])} at id ${index}, expected ${token}; ` +
+        "it is truncated or not the BGE-small vocab.",
+    );
+    process.exit(1);
+  }
+}
+if (lines.filter(Boolean).length < 10_000) {
+  console.error(`BGE vocabulary at ${vocabPath} has only ${lines.filter(Boolean).length} tokens.`);
+  process.exit(1);
+}
+console.log(`BGE vocabulary OK: ${vocabPath} (${lines.filter(Boolean).length} tokens)`);

@@ -1,6 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import { blobToVector, ftsQuery, tokenize, vectorToBlob } from "./tokens";
 
+export type RagVectorizerKind = "bge" | "feature-hash" | "unknown";
+
 export interface PersistedRagDoc {
   path: string;
   title: string;
@@ -9,6 +11,13 @@ export interface PersistedRagDoc {
   text: string;
   nodeId: string | null;
   vector: Float32Array;
+  /**
+   * Which embedding space `vector` lives in. BGE and feature-hash are
+   * both 384-d, so without this tag a restart could cosine-compare
+   * vectors from different spaces. Rows written before the tag existed
+   * load as "unknown" and are re-embedded on the next update.
+   */
+  vectorizer?: RagVectorizerKind;
   updatedAt: string;
   sourceMtimeMs: number;
   sourceSize: number;
@@ -23,6 +32,7 @@ interface RagDocRow {
   text: string;
   node_id: string | null;
   vector: Uint8Array;
+  vectorizer: string | null;
   source_mtime_ms: number;
   source_size: number;
   architecture_text: string;
@@ -38,6 +48,11 @@ export class RagStore {
 
   constructor(db: DatabaseSync) {
     this.db = db;
+    try {
+      this.db.exec("ALTER TABLE rag_docs ADD COLUMN vectorizer TEXT NOT NULL DEFAULT ''");
+    } catch {
+      // Column already exists (or the table is created by schema init).
+    }
   }
 
   count(): number {
@@ -50,8 +65,8 @@ export class RagStore {
   syncChanged(docs: readonly PersistedRagDoc[], deletedPaths: readonly string[]): void {
     if (docs.length === 0 && deletedPaths.length === 0) return;
     const upsertDoc = this.db.prepare(`
-      INSERT INTO rag_docs(path, title, symbols, responsibility, text, node_id, vector, updated_at, source_mtime_ms, source_size, architecture_text)
-      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO rag_docs(path, title, symbols, responsibility, text, node_id, vector, vectorizer, updated_at, source_mtime_ms, source_size, architecture_text)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(path) DO UPDATE SET
         title=excluded.title,
         symbols=excluded.symbols,
@@ -59,6 +74,7 @@ export class RagStore {
         text=excluded.text,
         node_id=excluded.node_id,
         vector=excluded.vector,
+        vectorizer=excluded.vectorizer,
         updated_at=excluded.updated_at,
         source_mtime_ms=excluded.source_mtime_ms,
         source_size=excluded.source_size,
@@ -83,6 +99,7 @@ export class RagStore {
           doc.text,
           doc.nodeId,
           vectorToBlob(doc.vector),
+          doc.vectorizer ?? "unknown",
           doc.updatedAt,
           doc.sourceMtimeMs,
           doc.sourceSize,
@@ -105,7 +122,7 @@ export class RagStore {
   loadAll(): PersistedRagDoc[] {
     const rows = this.db
       .prepare(
-        "SELECT path, title, symbols, responsibility, text, node_id, vector, source_mtime_ms, source_size, architecture_text FROM rag_docs ORDER BY path",
+        "SELECT path, title, symbols, responsibility, text, node_id, vector, vectorizer, source_mtime_ms, source_size, architecture_text FROM rag_docs ORDER BY path",
       )
       .all() as unknown as RagDocRow[];
     return rows.map((row) => ({
@@ -116,6 +133,8 @@ export class RagStore {
       text: row.text,
       nodeId: row.node_id,
       vector: blobToVector(row.vector),
+      vectorizer:
+        row.vectorizer === "bge" || row.vectorizer === "feature-hash" ? row.vectorizer : "unknown",
       updatedAt: new Date().toISOString(),
       sourceMtimeMs: Number(row.source_mtime_ms ?? 0),
       sourceSize: Number(row.source_size ?? 0),

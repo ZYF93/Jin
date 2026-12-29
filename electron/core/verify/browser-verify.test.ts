@@ -382,6 +382,80 @@ describe("runBrowserVerify core (fake driver)", () => {
   });
 });
 
+describe("runBrowserVerify hung driver / Stop", () => {
+  const hang = (): Promise<never> => new Promise<never>(() => undefined);
+
+  it("Stop interrupts a hung navigation and still closes the driver", async () => {
+    const page = new FakePage();
+    page.navigate = hang;
+    const controller = new AbortController();
+    const pending = runBrowserVerify({
+      baseUrl: BASE,
+      settleMs: 0,
+      timeoutMs: 60_000,
+      signal: controller.signal,
+      driverFactory: factoryFor(page),
+    });
+    setTimeout(() => controller.abort(), 20);
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(page.closed).toBe(true);
+  });
+
+  it("a hung step call fails at the step deadline instead of hanging", async () => {
+    const page = new FakePage();
+    page.elements.set("#go", { text: "Go" });
+    page.click = hang;
+    const started = Date.now();
+    const [check] = await runBrowserVerify({
+      baseUrl: BASE,
+      settleMs: 0,
+      timeoutMs: 1_000,
+      driverFactory: factoryFor(page),
+      assertions: [{ kind: "browser", route: "/", steps: [{ action: "click", selector: "#go" }] }],
+    });
+    expect(check?.status).toBe("fail");
+    expect(check?.detail).toContain("timed out");
+    expect(Date.now() - started).toBeLessThan(4_000);
+    expect(page.closed).toBe(true);
+  });
+
+  it("Stop interrupts a hung driver start; the late driver is closed", async () => {
+    const page = new FakePage();
+    let resolveCreate: ((driver: BrowserDriver) => void) | undefined;
+    const factory: BrowserDriverFactory = {
+      create: () =>
+        new Promise<BrowserDriver>((resolve) => {
+          resolveCreate = resolve;
+        }),
+    };
+    const controller = new AbortController();
+    const pending = runBrowserVerify({
+      baseUrl: BASE,
+      settleMs: 0,
+      signal: controller.signal,
+      driverFactory: factory,
+    });
+    setTimeout(() => controller.abort(), 20);
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    resolveCreate?.(page);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(page.closed).toBe(true);
+  });
+
+  it("a hung close is bounded and does not mask the result", async () => {
+    const page = new FakePage();
+    page.close = hang as () => void;
+    const started = Date.now();
+    const [check] = await runBrowserVerify({
+      baseUrl: BASE,
+      settleMs: 0,
+      driverFactory: factoryFor(page),
+    });
+    expect(check?.status).toBe("pass");
+    expect(Date.now() - started).toBeLessThan(4_000);
+  }, 10_000);
+});
+
 describe("adapter script builders encode assertion data", () => {
   it("JSON-encodes selectors and fill values instead of interpolating raw", () => {
     const selector = 'a[href="x"]; evil();//';

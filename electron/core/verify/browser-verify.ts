@@ -219,6 +219,46 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/**
+ * Race one driver call against its deadline and the caller's signal.
+ * A hung driver (dead renderer, wedged executeJavaScript) must never
+ * hang the whole verification — and Stop must interrupt a driver call
+ * already in flight, not only the sleeps between polls. The losing
+ * driver promise may still settle later; its result is discarded and
+ * the caller closes the driver, which destroys the hidden window.
+ */
+async function withDriverDeadline<T>(
+  label: string,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  run: () => Promise<T> | T,
+): Promise<T> {
+  if (signal?.aborted) throw abortError();
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(run),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(
+              new Error(`${label} timed out after ${timeoutMs}ms (browser driver unresponsive)`),
+            ),
+          Math.max(1, timeoutMs),
+        );
+        if (signal) {
+          onAbort = () => reject(abortError());
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 /** Parse + validate the target origin; null with reason when refused. */
 function parseBaseUrl(baseUrl: string): { origin: string } | { error: string } {
   let url: URL;
@@ -300,7 +340,12 @@ async function pollAction(
   for (;;) {
     if (signal?.aborted) throw abortError();
     try {
-      last = await attempt();
+      last = await withDriverDeadline(
+        "browser step",
+        Math.max(1, deadline - Date.now()),
+        signal,
+        attempt,
+      );
     } catch (error) {
       if (signal?.aborted) throw abortError();
       // Driver-level throw (execution context destroyed by a navigation,
@@ -350,7 +395,12 @@ async function runStep(
       for (;;) {
         if (signal?.aborted) throw abortError();
         try {
-          actual = await driver.pageText(step.selector);
+          actual = await withDriverDeadline(
+            "browser pageText",
+            Math.max(1, deadline - Date.now()),
+            signal,
+            () => driver.pageText(step.selector),
+          );
         } catch (error) {
           if (signal?.aborted) throw abortError();
           return {
@@ -377,10 +427,17 @@ async function runStep(
     }
     case "expect-url": {
       const deadline = Date.now() + timeoutMs;
-      let current = driver.currentUrl();
+      const readUrl = (): string => {
+        try {
+          return driver.currentUrl();
+        } catch {
+          return "";
+        }
+      };
+      let current = readUrl();
       for (;;) {
         if (signal?.aborted) throw abortError();
-        current = driver.currentUrl();
+        current = readUrl();
         let matches = false;
         try {
           const parsed = new URL(current);
@@ -488,13 +545,35 @@ export async function runBrowserVerify(
     }
     let driver: BrowserDriver;
     try {
-      driver = await factory.create({
+      let createSettled = false;
+      const creating = factory.create({
         viewport: run.assertion.viewport ?? options.viewport,
         allowedOrigin: base.origin,
         navigationTimeoutMs: timeoutMs,
         ...(options.auth ? { auth: options.auth } : {}),
       });
+      // If create loses the deadline/abort race but later resolves, close
+      // the late driver instead of leaking a hidden window.
+      void creating.then(
+        (late) => {
+          if (!createSettled) void Promise.resolve(late.close()).catch(() => undefined);
+        },
+        () => undefined,
+      );
+      try {
+        driver = await withDriverDeadline(
+          "browser driver start",
+          Math.max(timeoutMs, 5_000),
+          options.signal,
+          () => creating,
+        );
+        createSettled = true;
+      } catch (error) {
+        if (options.signal?.aborted) throw abortError();
+        throw error;
+      }
     } catch (error) {
+      if (options.signal?.aborted) throw abortError();
       if (error instanceof BrowserUnavailableError) {
         unavailable =
           `Browser verification NOT run: ${error.message} ` +
@@ -521,9 +600,18 @@ export async function runBrowserVerify(
           viewport: run.assertion.viewport ?? options.viewport,
         }),
       );
+    } catch (error) {
+      if (options.signal?.aborted) throw abortError();
+      checks.push({
+        name: run.name,
+        status: "fail",
+        detail: `Browser verification crashed: ${error instanceof Error ? error.message : String(error)}`,
+      });
     } finally {
       try {
-        await driver.close();
+        // Bounded close: a wedged driver must not hang the run in
+        // teardown, and close runs even after Stop.
+        await withDriverDeadline("browser driver close", 2_000, undefined, () => driver.close());
       } catch {
         // Closing a hidden window must not mask the check result.
       }
@@ -659,8 +747,14 @@ async function verifyOne(
   let screenshot: Uint8Array | null = null;
 
   try {
-    if (assertion.viewport) await driver.setViewport(assertion.viewport);
-    await driver.navigate(`${config.origin}${assertion.route}`);
+    if (assertion.viewport) {
+      await withDriverDeadline("browser setViewport", config.timeoutMs, config.signal, () =>
+        driver.setViewport(assertion.viewport!),
+      );
+    }
+    await withDriverDeadline("browser navigation", config.timeoutMs, config.signal, () =>
+      driver.navigate(`${config.origin}${assertion.route}`),
+    );
   } catch (error) {
     if (config.signal?.aborted) throw abortError();
     hardFailures.push(
@@ -681,7 +775,12 @@ async function verifyOne(
     }
     if (config.settleMs > 0) await sleep(config.settleMs, config.signal);
     try {
-      snapshot = await driver.snapshot();
+      snapshot = await withDriverDeadline(
+        "browser DOM snapshot",
+        config.timeoutMs,
+        config.signal,
+        () => driver.snapshot(),
+      );
     } catch (error) {
       if (config.signal?.aborted) throw abortError();
       hardFailures.push(
@@ -695,7 +794,12 @@ async function verifyOne(
     if (snapshot && driver.domSnapshot) {
       try {
         const collected = sanitizeDomSnapshot(
-          await driver.domSnapshot(viewportNameFor(config.viewport)),
+          await withDriverDeadline(
+            "browser responsive/a11y snapshot",
+            config.timeoutMs,
+            config.signal,
+            () => driver.domSnapshot!(viewportNameFor(config.viewport)),
+          ),
         );
         if (!collected) {
           hardFailures.push("responsive/a11y DOM snapshot was malformed; subset not evaluated");
@@ -754,7 +858,12 @@ async function verifyOne(
       `${evidence.overflow} further console/error/network entries were dropped at the ${MAX_EVIDENCE_ENTRIES}-entry cap`,
     );
   }
-  const finalUrl = driver.currentUrl();
+  let finalUrl = "";
+  try {
+    finalUrl = driver.currentUrl();
+  } catch {
+    finalUrl = "";
+  }
   if (snapshot) {
     if (!isSameOrigin(finalUrl, config.origin)) {
       hardFailures.push(`page ended on an external origin: ${finalUrl}`);
@@ -769,8 +878,14 @@ async function verifyOne(
   const artifacts: CheckArtifact[] = [];
   if (config.artifactDir) {
     try {
-      screenshot = await driver.screenshot();
+      screenshot = await withDriverDeadline(
+        "browser screenshot",
+        config.timeoutMs,
+        config.signal,
+        () => driver.screenshot(),
+      );
     } catch (error) {
+      if (config.signal?.aborted) throw abortError();
       warnings.push(
         `screenshot capture failed: ${error instanceof Error ? error.message : String(error)}`,
       );

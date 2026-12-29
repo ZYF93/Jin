@@ -161,9 +161,12 @@ export class UsageLedger {
     const promptTokens = counter(usage.promptTokens);
     const completionTokens = counter(usage.completionTokens);
     if (promptTokens === 0 && completionTokens === 0) return;
+    // Priced only when every billed category has a rate: one known side
+    // used to mark the entry priced while the other side billed at 0.
     const priced =
-      (promptTokens > 0 && rate(rates.inputPerMillion) > 0) ||
-      (completionTokens > 0 && rate(rates.outputPerMillion) > 0);
+      (promptTokens === 0 || rate(rates.inputPerMillion) > 0) &&
+      (completionTokens === 0 || rate(rates.outputPerMillion) > 0) &&
+      (promptTokens > 0 || completionTokens > 0);
     const cachedPromptTokens = Math.min(promptTokens, counter(usage.cachedPromptTokens));
     const cacheWriteTokens = Math.min(
       promptTokens - cachedPromptTokens,

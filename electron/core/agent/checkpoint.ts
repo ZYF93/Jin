@@ -1,5 +1,5 @@
-import { execFile } from "node:child_process";
-import { lstatSync, mkdtempSync, rmSync, rmdirSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { lstatSync, mkdtempSync, realpathSync, rmSync, rmdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -53,10 +53,35 @@ interface GitOptions {
   env?: NodeJS.ProcessEnv;
   /** Return stdout even on non-zero exit (for probes). */
   allowFailure?: boolean;
+  input?: string;
 }
 
 async function git(root: string, args: string[], options: GitOptions = {}): Promise<string> {
   try {
+    if (options.input !== undefined) {
+      // execFile does not feed stdin; batch modes need spawn + end().
+      return await new Promise<string>((resolvePromise, rejectPromise) => {
+        const child = spawn("git", ["-C", root, ...args], {
+          ...(options.env ? { env: options.env } : {}),
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        let stdout = "";
+        const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+        child.stdout.on("data", (chunk: Buffer) => {
+          stdout += chunk.toString("utf8");
+        });
+        child.on("error", (error) => {
+          clearTimeout(timer);
+          rejectPromise(error);
+        });
+        child.on("close", (code) => {
+          clearTimeout(timer);
+          if (code === 0 || options.allowFailure) resolvePromise(stdout);
+          else rejectPromise(new Error(`git ${args[0]} exited with code ${code}`));
+        });
+        child.stdin.end(options.input);
+      });
+    }
     const { stdout } = await execFileAsync("git", ["-C", root, ...args], {
       timeout: 60_000,
       maxBuffer: 16 * 1024 * 1024,
@@ -90,7 +115,7 @@ export function checkpointRef(hash: string): string {
   return `${CHECKPOINT_REF_PREFIX}${hash.toLowerCase()}`;
 }
 
-async function pruneCheckpointRefs(toplevel: string): Promise<void> {
+async function pruneCheckpointRefs(toplevel: string, keepHash?: string): Promise<void> {
   const out = await git(
     toplevel,
     [
@@ -101,11 +126,21 @@ async function pruneCheckpointRefs(toplevel: string): Promise<void> {
     ],
     { allowFailure: true },
   );
+  // Only refs Jin itself created (prefix + full hash) are prunable; a
+  // user ref that merely lives under the prefix is never deleted. The
+  // just-created checkpoint is always kept, even if clock skew or a
+  // burst of same-second checkpoints sorts it past the cap.
+  const keepRef = keepHash ? checkpointRef(keepHash) : null;
   const refs = out
     .split("\n")
     .map((line) => line.trim())
-    .filter(Boolean);
-  for (const ref of refs.slice(MAX_PINNED_CHECKPOINTS)) {
+    .filter((ref) => new RegExp(`^${CHECKPOINT_REF_PREFIX}[0-9a-f]{40,64}$`).test(ref));
+  let kept = 0;
+  for (const ref of refs) {
+    if (ref === keepRef || kept < MAX_PINNED_CHECKPOINTS) {
+      kept += 1;
+      continue;
+    }
     await git(toplevel, ["update-ref", "-d", ref], { allowFailure: true });
   }
 }
@@ -176,7 +211,18 @@ export async function createCheckpoint(
     const fullMessage =
       `${subject}\n\n${CHECKPOINT_TRAILER}\n${PREFIX_TRAILER} ${layout.prefix}\n` +
       (indexCommit ? `${INDEX_TRAILER} ${indexCommit}\n` : "");
-    const commitArgs = ["commit-tree", tree, ...(head ? ["-p", head] : []), "-m", fullMessage];
+    // The index snapshot is a second parent, not just a trailer mention:
+    // a trailer-only commit is unreachable and `git gc` collects it while
+    // the checkpoint ref still pins the main commit, silently losing the
+    // staged-state snapshot. As a parent it is pinned transitively.
+    const parents = [head, indexCommit].filter(Boolean);
+    const commitArgs = [
+      "commit-tree",
+      tree,
+      ...parents.flatMap((parent) => ["-p", parent]),
+      "-m",
+      fullMessage,
+    ];
     const hash = (await git(layout.toplevel, commitArgs, { env })).trim();
     if (!/^[0-9a-f]{40,64}$/i.test(hash)) return null;
     // Pin it. A pin failure still returns the hash (the object exists and
@@ -184,7 +230,7 @@ export async function createCheckpoint(
     // the log rather than pretending.
     try {
       await git(layout.toplevel, ["update-ref", checkpointRef(hash), hash]);
-      await pruneCheckpointRefs(layout.toplevel);
+      await pruneCheckpointRefs(layout.toplevel, hash);
     } catch (error) {
       console.warn(
         `[jin] checkpoint ${hash.slice(0, 12)} could not be pinned under ` +
@@ -238,7 +284,49 @@ const GIT_CHUNK = 200;
 function isSafeRepoPath(path: string): boolean {
   if (!path || path.startsWith("/") || path.includes("\0")) return false;
   const segments = path.split("/");
-  return !segments.includes("..") && segments[0] !== ".git";
+  // Any .git segment (nested repo hooks included), not just the first.
+  return !segments.includes("..") && !segments.includes(".git");
+}
+
+/** Credential files restore must never delete as "created after" extras:
+ * an implementation that edits .gitignore to un-ignore .env would
+ * otherwise make restore delete the user's real .env. */
+function isProtectedFromDeletion(path: string): boolean {
+  const base = (path.split("/").pop() ?? "").toLowerCase();
+  if (/^\.env\.(?:example|sample|template|dist)$/.test(base)) return false;
+  return (
+    base === ".env" ||
+    base.startsWith(".env.") ||
+    [".npmrc", ".netrc", ".git-credentials", ".pypirc", "credentials.json"].includes(base) ||
+    /\.(?:pem|key|p12|pfx|keystore)$/.test(base) ||
+    /^id_(?:rsa|ed25519|ecdsa|dsa)$/.test(base)
+  );
+}
+
+/** True when an existing parent component of `path` is a symlink escaping
+ * the repo: deleting/restoring through it would touch files outside. */
+function parentSymlinkEscapes(toplevel: string, path: string): boolean {
+  const segments = path.split("/").slice(0, -1);
+  let cursor = toplevel;
+  for (const segment of segments) {
+    cursor = join(cursor, segment);
+    let stat;
+    try {
+      stat = lstatSync(cursor);
+    } catch {
+      return false; // missing tail will be created as real dirs
+    }
+    if (stat.isSymbolicLink()) {
+      try {
+        const real = realpathSync(cursor);
+        const topReal = realpathSync(toplevel);
+        if (real !== topReal && !real.startsWith(`${topReal}${sep}`)) return true;
+      } catch {
+        return true; // broken symlink parent: do not write through it
+      }
+    }
+  }
+  return false;
 }
 
 async function gitChunked(toplevel: string, baseArgs: string[], paths: string[]): Promise<void> {
@@ -273,12 +361,66 @@ export async function restoreCheckpoint(root: string, hash: string): Promise<Res
   const warnings: string[] = [];
 
   const message = await git(toplevel, ["log", "-1", "--format=%B", full]);
-  const isV2 = message.split("\n").some((line) => line.trim() === CHECKPOINT_TRAILER);
+  const claimsV2 = message.split("\n").some((line) => line.trim() === CHECKPOINT_TRAILER);
   const prefixLine = message.split("\n").find((line) => line.startsWith(PREFIX_TRAILER));
-  const prefix = isV2 ? (prefixLine?.slice(PREFIX_TRAILER.length).trim() ?? "") : layout.prefix;
+  const claimedPrefix = prefixLine?.slice(PREFIX_TRAILER.length).trim() ?? "";
   const indexLine = message.split("\n").find((line) => line.startsWith(INDEX_TRAILER));
-  const indexCommit = indexLine?.slice(INDEX_TRAILER.length).trim() ?? "";
-  if (!isV2) {
+  const claimedIndex = indexLine?.slice(INDEX_TRAILER.length).trim() ?? "";
+  // A trailer is just commit-message text anyone (or any model with shell
+  // access) can forge; v2 restore DELETES files, so it requires more:
+  // the pinning ref Jin wrote must point at this commit, the author must
+  // be the checkpoint identity, and the claimed prefix must be this
+  // project's prefix. Anything else is treated as legacy (no deletion).
+  let isV2 = false;
+  if (claimsV2) {
+    const pinned = (
+      await git(toplevel, ["rev-parse", "--verify", "-q", checkpointRef(full)], {
+        allowFailure: true,
+      })
+    ).trim();
+    const author = (
+      await git(toplevel, ["log", "-1", "--format=%an <%ae>", full], { allowFailure: true })
+    ).trim();
+    isV2 =
+      pinned === full &&
+      author === "Jin Checkpoint <jin-checkpoint@localhost>" &&
+      claimedPrefix === layout.prefix;
+    if (!isV2) {
+      warnings.push(
+        "Checkpoint claims the v2 trailer but is not pinned/attributed as a Jin " +
+          "checkpoint for this project (forged trailer, pruned pin, or different " +
+          "prefix): restored captured files only, nothing was deleted.",
+      );
+    }
+  }
+  const prefix = layout.prefix;
+  // The index snapshot must be a parent of the checkpoint (pinned
+  // transitively) carrying its own trailer; a trailer-only hash could
+  // point at any commit in the repo.
+  let indexCommit = "";
+  if (isV2 && /^[0-9a-f]{40,64}$/i.test(claimedIndex)) {
+    const parents = (
+      await git(toplevel, ["log", "-1", "--format=%P", full], { allowFailure: true })
+    )
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (parents.includes(claimedIndex)) {
+      const indexMessage = await git(toplevel, ["log", "-1", "--format=%B", claimedIndex], {
+        allowFailure: true,
+      });
+      if (indexMessage.split("\n").some((line) => line.trim() === "Jin-Checkpoint-Index: v2")) {
+        indexCommit = claimedIndex;
+      }
+    }
+    if (!indexCommit) {
+      warnings.push(
+        "Checkpoint index snapshot is not a pinned parent of the checkpoint; " +
+          "the worktree was restored but staged state may differ.",
+      );
+    }
+  }
+  if (!claimsV2) {
     warnings.push(
       "Legacy checkpoint (created before untracked-file capture): files created " +
         "after it were kept, not deleted. Only captured files were restored.",
@@ -289,6 +431,7 @@ export async function restoreCheckpoint(root: string, hash: string): Promise<Res
   // restoring them would need a submodule checkout, not a file restore.
   const treeOut = await git(toplevel, ["ls-tree", "-r", "-z", full]);
   const checkpointFiles: string[] = [];
+  const checkpointBlobs: string[] = [];
   for (const entry of treeOut.split("\0").filter(Boolean)) {
     const tab = entry.indexOf("\t");
     if (tab < 0) continue;
@@ -305,9 +448,31 @@ export async function restoreCheckpoint(root: string, hash: string): Promise<Res
     // `.jin/` is never part of a v2 snapshot; a legacy stash may contain
     // tracked .jin edits — restoring them would rewind the WAL. Skip.
     if (path === `${prefix}.jin` || path.startsWith(`${prefix}.jin/`)) continue;
+    if (parentSymlinkEscapes(toplevel, path)) {
+      warnings.push(`Skipped checkpoint path through an escaping symlink: ${path}`);
+      continue;
+    }
     checkpointFiles.push(path);
+    if (meta[2]) checkpointBlobs.push(meta[2]);
   }
   const checkpointSet = new Set(checkpointFiles);
+  // Corruption preflight BEFORE deleting anything: every blob restore is
+  // about to write must exist. Discovering a missing object mid-restore,
+  // after extras were already deleted, would compound the damage.
+  for (let i = 0; i < checkpointBlobs.length; i += GIT_CHUNK) {
+    const chunk = checkpointBlobs.slice(i, i + GIT_CHUNK);
+    const checked = await git(toplevel, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], {
+      allowFailure: true,
+      input: `${chunk.join("\n")}\n`,
+    });
+    const lines = checked.split("\n").filter(Boolean);
+    if (lines.length !== chunk.length || lines.some((line) => line.includes("missing"))) {
+      throw new Error(
+        "Checkpoint is corrupt (missing objects in the repository); " +
+          "nothing was deleted or restored. Run git fsck for details.",
+      );
+    }
+  }
 
   let deletedPaths: string[] = [];
   let deletablePaths: string[] = [];
@@ -347,6 +512,14 @@ export async function restoreCheckpoint(root: string, hash: string): Promise<Res
         warnings.push(
           `Kept directory ${path} (submodule or nested repo) created after the checkpoint.`,
         );
+        continue;
+      }
+      if (isProtectedFromDeletion(path)) {
+        warnings.push(`Kept credential file ${path} (restore never deletes credential files).`);
+        continue;
+      }
+      if (parentSymlinkEscapes(toplevel, path)) {
+        warnings.push(`Kept ${path}: its parent is a symlink escaping the repository.`);
         continue;
       }
       deletable.push(path);
@@ -398,7 +571,7 @@ export async function restoreCheckpoint(root: string, hash: string): Promise<Res
       const absolute = join(toplevel, ...path.split("/"));
       try {
         const stat = lstatSync(absolute);
-        if (stat.isDirectory()) {
+        if (stat.isDirectory() && !stat.isSymbolicLink()) {
           rmSync(absolute, { recursive: true, force: true });
           warnings.push(
             `Replaced directory ${path} with the checkpoint file (ignored files inside it were removed).`,

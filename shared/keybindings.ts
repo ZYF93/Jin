@@ -101,11 +101,47 @@ function canonicalModifier(part: string): string | null {
   }
 }
 
+/**
+ * Shifted punctuation (US layout) -> the unshifted key that produces it.
+ * A keydown for Cmd+Shift+1 reports key "!", and a stored "Shift+!" must
+ * mean the same binding as "Shift+1" — otherwise recording a shifted
+ * symbol produces an accelerator that can never match its own keypress.
+ * `event.code` (when present) is layout-independent and wins over this map.
+ */
+const SHIFTED_SYMBOLS: Record<string, string> = {
+  "!": "1",
+  "@": "2",
+  "#": "3",
+  $: "4",
+  "%": "5",
+  "^": "6",
+  "&": "7",
+  "*": "8",
+  "(": "9",
+  ")": "0",
+  _: "Minus",
+  "{": "[",
+  "}": "]",
+  "|": "\\",
+  ":": ";",
+  '"': "'",
+  "<": ",",
+  ">": ".",
+  "?": "/",
+  "~": "`",
+};
+
 function canonicalKey(part: string): string | null {
   if (/^[a-z0-9]$/i.test(part)) return part.toUpperCase();
   if (/^f([1-9]|1[0-9]|2[0-4])$/i.test(part)) return part.toUpperCase();
+  if (part === "+") return "Plus";
+  if (part === "-") return "Minus";
+  const shifted = SHIFTED_SYMBOLS[part];
+  if (shifted) return shifted;
   const lower = part.toLowerCase();
   if (!NAMED_KEYS.has(lower)) return null;
+  if (lower === "esc") return "Escape";
+  if (lower === "return") return "Enter";
   if (lower.length === 1) return lower;
   return lower[0].toUpperCase() + lower.slice(1);
 }
@@ -117,12 +153,16 @@ function canonicalKey(part: string): string | null {
  */
 export function normalizeAccelerator(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
-  const parts = raw
+  // The "+" key itself: "CmdOrCtrl++" / "CmdOrCtrl+Shift++" would split
+  // into empty parts and lose the key; spell it Plus before splitting.
+  const spelled = raw.trim().replace(/\+\+$/, "+Plus");
+  const parts = spelled
     .split("+")
     .map((part) => part.trim())
     .filter(Boolean);
   if (parts.length === 0) return null;
-  const key = canonicalKey(parts[parts.length - 1]);
+  const rawKey = parts[parts.length - 1];
+  const key = canonicalKey(rawKey);
   if (!key) return null;
   const modifiers: string[] = [];
   for (const part of parts.slice(0, -1)) {
@@ -130,6 +170,9 @@ export function normalizeAccelerator(raw: unknown): string | null {
     if (!modifier) return null;
     if (!modifiers.includes(modifier)) modifiers.push(modifier);
   }
+  // A shifted symbol ("!") can only be produced with Shift held; a stored
+  // binding that omits it would never match, so make the Shift explicit.
+  if (SHIFTED_SYMBOLS[rawKey] && !modifiers.includes("Shift")) modifiers.push("Shift");
   const order = ["CmdOrCtrl", "Command", "Control", "Alt", "Shift"];
   modifiers.sort((a, b) => order.indexOf(a) - order.indexOf(b));
   if (modifiers.length === 0 && !/^F\d+$/.test(key)) return null;
@@ -183,24 +226,38 @@ export function normalizeKeybindingOverrides(raw: unknown): KeybindingOverrides 
 export function resolveKeybindings(rawOverrides: unknown): Keybindings {
   const overrides = normalizeKeybindingOverrides(rawOverrides);
   const resolved: Keybindings = { ...DEFAULT_KEYBINDINGS };
+  // Reserve the defaults of commands the user did not touch FIRST. The old
+  // registry-order sweep let an early command's override steal a later
+  // command's default (palette -> CmdOrCtrl+O silently unbound Open
+  // Project); now that override is the one that drops, whichever side of
+  // the registry it sits on. An explicit unbind/move frees the default.
+  const claimed = new Map<string, KeybindingCommand>();
   for (const command of KEYBINDING_COMMANDS) {
-    if (command in overrides) resolved[command] = overrides[command] ?? null;
+    if (command in overrides) continue;
+    const fallback = DEFAULT_KEYBINDINGS[command];
+    if (fallback && !claimed.has(fallback)) claimed.set(fallback, command);
   }
-  const seen = new Map<string, KeybindingCommand>();
   for (const command of KEYBINDING_COMMANDS) {
-    const accelerator = resolved[command];
-    if (!accelerator) continue;
-    const holder = seen.get(accelerator);
-    if (holder) {
-      // The later command loses; if it was an override it reverts to its
-      // default unless that also collides, in which case it unbinds.
-      const fallback = DEFAULT_KEYBINDINGS[command];
-      resolved[command] =
-        fallback && fallback !== accelerator && !seen.has(fallback) ? fallback : null;
-      if (resolved[command]) seen.set(resolved[command], command);
+    if (!(command in overrides)) continue;
+    const wanted = overrides[command] ?? null;
+    if (wanted === null) {
+      resolved[command] = null;
       continue;
     }
-    seen.set(accelerator, command);
+    if (!claimed.has(wanted)) {
+      resolved[command] = wanted;
+      claimed.set(wanted, command);
+      continue;
+    }
+    // Collides with a reserved default or an earlier override: revert to
+    // this command's own default when that is still free, else unbind.
+    const fallback = DEFAULT_KEYBINDINGS[command];
+    if (fallback && fallback !== wanted && !claimed.has(fallback)) {
+      resolved[command] = fallback;
+      claimed.set(fallback, command);
+    } else {
+      resolved[command] = null;
+    }
   }
   return resolved;
 }
@@ -225,10 +282,62 @@ export function keybindingConflicts(bindings: Keybindings): Array<{
 
 export interface KeyEventLike {
   key: string;
+  /**
+   * Physical key (`KeyboardEvent.code`, e.g. "KeyK", "Digit1", "Comma").
+   * Layout-independent: on macOS Option+K reports key "˚" and Shift+1
+   * reports "!", but the code still names the key the user pressed.
+   */
+  code?: string;
   metaKey?: boolean;
   ctrlKey?: boolean;
   altKey?: boolean;
   shiftKey?: boolean;
+}
+
+const CODE_KEYS: Record<string, string> = {
+  Comma: ",",
+  Period: ".",
+  Slash: "/",
+  Backslash: "\\",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Semicolon: ";",
+  Quote: "'",
+  Backquote: "`",
+  Minus: "Minus",
+  Equal: "=",
+  Space: "Space",
+  Enter: "Enter",
+  NumpadEnter: "Enter",
+  Escape: "Escape",
+  Tab: "Tab",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  Insert: "Insert",
+  Home: "Home",
+  End: "End",
+  PageUp: "PageUp",
+  PageDown: "PageDown",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  NumpadAdd: "Plus",
+  NumpadSubtract: "Minus",
+};
+
+/** Canonical key name for a DOM event, preferring the physical code. */
+function eventKeyName(event: KeyEventLike): string | null {
+  const code = event.code ?? "";
+  const letter = /^Key([A-Z])$/.exec(code);
+  if (letter) return letter[1];
+  const digit = /^(?:Digit|Numpad)([0-9])$/.exec(code);
+  if (digit) return digit[1];
+  if (event.key === "+") return "Plus"; // Shift+= on the main keyboard
+  if (CODE_KEYS[code]) return CODE_KEYS[code];
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) return code;
+  if (event.key === " ") return "Space";
+  return canonicalKey(event.key);
 }
 
 /** Does a DOM keyboard event match an accelerator on this platform? */
@@ -243,20 +352,26 @@ export function matchesAccelerator(
   const parts = normalized.split("+");
   const key = parts[parts.length - 1];
   const modifiers = new Set(parts.slice(0, -1));
-  const wantsCmdOrCtrl = modifiers.has("CmdOrCtrl");
-  const cmdOrCtrlDown = platform === "darwin" ? Boolean(event.metaKey) : Boolean(event.ctrlKey);
-  if (wantsCmdOrCtrl !== cmdOrCtrlDown) {
-    // On macOS CmdOrCtrl is Command; a stray Control press must not match.
-    if (wantsCmdOrCtrl) return false;
-    if (cmdOrCtrlDown && !modifiers.has("Command") && !modifiers.has("Control")) return false;
-  }
-  if (modifiers.has("Command") !== Boolean(event.metaKey) && !wantsCmdOrCtrl) return false;
-  if (modifiers.has("Control") !== Boolean(event.ctrlKey) && !wantsCmdOrCtrl) return false;
+  // Exact modifier state: CmdOrCtrl resolves to Command on macOS and
+  // Control elsewhere, and any *extra* modifier (Cmd+Ctrl+K for a
+  // CmdOrCtrl+K binding) must not match — that chord may belong to
+  // another command or the OS.
+  const wantsMeta =
+    modifiers.has("Command") || (modifiers.has("CmdOrCtrl") && platform === "darwin");
+  const wantsCtrl =
+    modifiers.has("Control") || (modifiers.has("CmdOrCtrl") && platform !== "darwin");
+  if (wantsMeta !== Boolean(event.metaKey)) return false;
+  if (wantsCtrl !== Boolean(event.ctrlKey)) return false;
   if (modifiers.has("Alt") !== Boolean(event.altKey)) return false;
-  if (modifiers.has("Shift") !== Boolean(event.shiftKey)) return false;
-  const eventKey = event.key.length === 1 ? event.key.toUpperCase() : event.key;
-  const wanted = key.length === 1 ? key.toUpperCase() : key;
-  return eventKey.toLowerCase() === wanted.toLowerCase();
+  // Plus is Shift+= on the main keyboard but unshifted on the numpad;
+  // either physical press is the same intent.
+  const shiftOk =
+    key === "Plus"
+      ? modifiers.has("Shift") === Boolean(event.shiftKey) || event.code === "NumpadAdd"
+      : modifiers.has("Shift") === Boolean(event.shiftKey);
+  if (!shiftOk) return false;
+  const pressed = eventKeyName(event);
+  return pressed !== null && pressed.toLowerCase() === key.toLowerCase();
 }
 
 /** Human label, e.g. "⌘⇧S" on macOS, "Ctrl+Shift+S" elsewhere. */
@@ -265,7 +380,8 @@ export function formatAccelerator(
   platform: "darwin" | "other" = "other",
 ): string {
   if (!accelerator) return "";
-  const parts = accelerator.split("+");
+  const normalized = normalizeAccelerator(accelerator) ?? accelerator;
+  const parts = normalized.split("+");
   const key = parts[parts.length - 1];
   const labels = parts.slice(0, -1).map((modifier) => {
     if (platform === "darwin") {
@@ -278,7 +394,16 @@ export function formatAccelerator(
     if (modifier === "Command") return "Cmd";
     return modifier;
   });
-  const keyLabel = key === "Enter" ? "⏎" : key;
+  const keyLabel =
+    key === "Enter"
+      ? "⏎"
+      : key === "Plus"
+        ? "+"
+        : key === "Minus"
+          ? "-"
+          : key === "Escape"
+            ? "Esc"
+            : key;
   return platform === "darwin" ? `${labels.join("")}${keyLabel}` : [...labels, keyLabel].join("+");
 }
 
@@ -291,13 +416,24 @@ export function acceleratorFromKeyEvent(
   platform: "darwin" | "other" = "other",
 ): string | null {
   if (["Meta", "Control", "Alt", "Shift"].includes(event.key)) return null;
+  const key = eventKeyName(event);
+  if (!key) return null;
   const modifiers: string[] = [];
-  const primary = platform === "darwin" ? event.metaKey : event.ctrlKey;
-  if (primary) modifiers.push("CmdOrCtrl");
-  else if (event.metaKey) modifiers.push("Command");
-  else if (event.ctrlKey) modifiers.push("Control");
+  // Record the chord the user actually pressed. On macOS Cmd is the
+  // portable primary (CmdOrCtrl); a chord with BOTH Cmd and Ctrl keeps
+  // both, instead of the old else-if silently dropping one.
+  if (event.metaKey && event.ctrlKey) {
+    // Both primaries held: record both (CmdOrCtrl+Control is rejected as
+    // ambiguous, Command+Control is the exact chord on every platform).
+    modifiers.push("Command", "Control");
+  } else if (platform === "darwin" ? event.metaKey : event.ctrlKey) {
+    modifiers.push("CmdOrCtrl");
+  } else if (event.metaKey) {
+    modifiers.push("Command");
+  } else if (event.ctrlKey) {
+    modifiers.push("Control");
+  }
   if (event.altKey) modifiers.push("Alt");
   if (event.shiftKey) modifiers.push("Shift");
-  const key = event.key === " " ? "Space" : event.key;
   return normalizeAccelerator([...modifiers, key].join("+"));
 }

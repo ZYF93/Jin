@@ -31,6 +31,9 @@ const COPY_EXCLUDES = new Set([
   "out",
 ]);
 
+/** Output-dir names that can also be genuine source directories. */
+const AMBIGUOUS_OUTPUT_DIRS = new Set(["build", "out", "release", "target"]);
+
 /**
  * Create a private source snapshot for one implementation run.
  *
@@ -64,13 +67,26 @@ export async function createImplementationWorkspace(
         }
         const relative = path.slice(source.length).replace(/^[\\/]+/, "");
         const segments = relative.split(/[\\/]/).filter(Boolean);
-        const first = segments[0] ?? "";
-        if (COPY_EXCLUDES.has(first)) return false;
-        // Monorepo: a nested package's node_modules must not be copied
-        // either — it is huge, and pnpm's internal relative symlinks are
-        // dropped by the symlink filter above, leaving a broken tree.
-        // Every package's node_modules is symlinked back below instead.
-        if (segments.includes("node_modules")) return false;
+        // Build/VCS/ledger output is excluded at ANY depth, not just the
+        // root: a nested package's stale dist/coverage copied into the
+        // workspace would be served/scanned as if the new code had just
+        // produced it (frontend verify, bundle budgets and the coverage
+        // gate all read build output from the workspace). Unambiguous
+        // output names (dist, coverage, .next, …) are excluded wherever
+        // they appear; ambiguous ones (build/out/release/target, which
+        // can be real source directories) only at a package root — the
+        // project root or a directory holding a package.json.
+        // node_modules likewise: a nested package's copy is huge and
+        // pnpm's internal relative symlinks are dropped by the symlink
+        // filter above, leaving a broken tree; every package's
+        // node_modules is symlinked back below instead.
+        for (let index = 0; index < segments.length; index += 1) {
+          const segment = segments[index]!;
+          if (!COPY_EXCLUDES.has(segment)) continue;
+          if (!AMBIGUOUS_OUTPUT_DIRS.has(segment) || index === 0) return false;
+          const parent = join(source, ...segments.slice(0, index));
+          if (existsSync(join(parent, "package.json"))) return false;
+        }
         return true;
       },
     });

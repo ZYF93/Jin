@@ -29,7 +29,11 @@ export interface TestImpactInput {
    * weakens confidence but does not fabricate edges.
    */
   imports?: Readonly<Record<string, readonly string[]>>;
-  /** Max transitive hops from a test to a changed file. Default 4. */
+  /**
+   * Max transitive hops from a test to a changed file. Default: no cap
+   * (the visited set bounds the BFS); a hop cap silently dropped tests
+   * that reach the change through a longer import chain.
+   */
   maxDepth?: number;
   /** Selection share at/above which running everything is simpler. Default 0.8. */
   fullSuiteThreshold?: number;
@@ -52,7 +56,11 @@ export interface TestImpactSelection {
 }
 
 const TEST_PATTERN =
-  /(?:\.(?:test|spec)\.[a-z]+$)|(?:(?:^|\/)(?:__tests__|tests?)\/[^/]+\.[a-z]+$)|(?:(?:^|\/)test_[^/]+\.py$)|(?:_test\.(?:go|py)$)/i;
+  /(?:\.(?:test|spec)\.[a-z]+$)|(?:(?:^|\/)(?:__tests__|tests?)\/.+\.[a-z]+$)|(?:(?:^|\/)test_[^/]+\.py$)|(?:_test\.(?:go|py)$)/i;
+
+/** Changed files that can break tests even when no test links to them. */
+const CODE_PATTERN =
+  /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|py|go|rs|java|kt|rb|php|c|h|cpp|hpp|cs|swift)$/i;
 
 export function isTestFile(path: string): boolean {
   return TEST_PATTERN.test(path.replace(/\\/g, "/"));
@@ -64,6 +72,7 @@ const FULL_SUITE_PATTERNS: readonly RegExp[] = [
   /(?:^|\/)(?:tsconfig[^/]*\.json|vite\.config\.[a-z]+|vitest\.config\.[a-z]+|jest\.config\.[a-z]+|babel\.config\.[a-z]+|\.babelrc[^/]*)$/,
   /(?:^|\/)(?:conftest\.py|pytest\.ini|pyproject\.toml|go\.mod|go\.sum|Cargo\.toml|Cargo\.lock)$/,
   /(?:^|\/)(?:test-setup|setup-tests?|global-setup)\.[a-z]+$/i,
+  /(?:^|\/)(?:pnpm-workspace\.yaml|\.npmrc|vitest\.workspace\.[a-z]+|webpack\.config\.[a-z]+|rollup\.config\.[a-z]+|esbuild\.config\.[a-z]+|tailwind\.config\.[a-z]+|postcss\.config\.[a-z]+|\.env(?:\.[a-z]+)?)$/,
 ];
 
 function normalize(path: string): string {
@@ -94,7 +103,7 @@ function testStem(testPath: string): string {
 export function selectImpactedTests(input: TestImpactInput): TestImpactSelection {
   const changed = [...new Set(input.changedFiles.map(normalize))];
   const tests = [...new Set(input.testFiles.map(normalize).filter(isTestFile))];
-  const maxDepth = input.maxDepth ?? 4;
+  const maxDepth = input.maxDepth ?? Number.POSITIVE_INFINITY;
   const threshold = input.fullSuiteThreshold ?? 0.8;
 
   const full = (reason: string): TestImpactSelection => ({
@@ -119,11 +128,17 @@ export function selectImpactedTests(input: TestImpactInput): TestImpactSelection
 
   // 1. Changed tests run themselves; convention pairs.
   const stemsToTests = new Map<string, string[]>();
+  const baseStemsToTests = new Map<string, string[]>();
   for (const test of tests) {
     const stem = testStem(test);
     const list = stemsToTests.get(stem) ?? [];
     list.push(test);
     stemsToTests.set(stem, list);
+    // tests/foo.test.ts for src/foo.ts: same basename stem in a test tree.
+    const base = stem.slice(stem.lastIndexOf("/") + 1);
+    const baseList = baseStemsToTests.get(base) ?? [];
+    baseList.push(test);
+    baseStemsToTests.set(base, baseList);
   }
   for (const path of changed) {
     if (isTestFile(path)) {
@@ -135,6 +150,15 @@ export function selectImpactedTests(input: TestImpactInput): TestImpactSelection
     }
     for (const stem of conventionStems(path)) {
       for (const test of stemsToTests.get(stem) ?? []) {
+        if (!selected.has(test)) {
+          selected.set(test, { path: test, reason: "convention", via: path });
+        }
+        coveredChanged.add(path);
+      }
+    }
+    if (!coveredChanged.has(path)) {
+      const base = stripExtension(path).slice(stripExtension(path).lastIndexOf("/") + 1);
+      for (const test of baseStemsToTests.get(base) ?? []) {
         if (!selected.has(test)) {
           selected.set(test, { path: test, reason: "convention", via: path });
         }
@@ -187,6 +211,20 @@ export function selectImpactedTests(input: TestImpactInput): TestImpactSelection
         "running the full suite rather than guessing.",
     );
   }
+  // A changed code file no selected test covers may still break tests
+  // through edges the graph does not know (dynamic import, DI, globals).
+  // Reporting it as merely "uncovered" while running a subset is how
+  // failing tests get skipped; docs/assets stay selective.
+  const uncoveredCode = uncoveredChangedFiles.filter((path) => CODE_PATTERN.test(path));
+  if (uncoveredCode.length > 0) {
+    return {
+      ...full(
+        `Changed code file(s) ${uncoveredCode.join(", ")} are not covered by any ` +
+          "selected test; running the full suite rather than skipping unknown impact.",
+      ),
+      uncoveredChangedFiles,
+    };
+  }
   if (selected.size / tests.length >= threshold && tests.length > 4) {
     return full(`Selection covers ${selected.size}/${tests.length} tests; running the full suite.`);
   }
@@ -210,13 +248,22 @@ export function importGraphFromManifest(
   knownFiles: ReadonlySet<string>,
 ): Record<string, string[]> {
   const extensions = ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".py", ".go"];
+  const known = new Set([...knownFiles].map(normalize));
   const graph: Record<string, string[]> = {};
-  for (const [file, entry] of Object.entries(manifest)) {
+  for (const [rawFile, entry] of Object.entries(manifest)) {
+    const file = normalize(rawFile);
     const resolved: string[] = [];
     const dir = file.includes("/") ? file.slice(0, file.lastIndexOf("/")) : "";
     for (const specifier of entry.imports) {
-      if (!specifier.startsWith(".")) continue;
-      const parts = (dir ? `${dir}/${specifier}` : specifier).split("/");
+      // Path aliases (@/..., ~/...) conventionally root at src/; dropping
+      // them severed the graph for every aliased import in the project.
+      const aliased = specifier.startsWith("@/")
+        ? `src/${specifier.slice(2)}`
+        : specifier.startsWith("~/")
+          ? `src/${specifier.slice(2)}`
+          : null;
+      if (!specifier.startsWith(".") && !aliased) continue;
+      const parts = (aliased ?? (dir ? `${dir}/${specifier}` : specifier)).split("/");
       const stack: string[] = [];
       for (const part of parts) {
         if (part === "." || part === "") continue;
@@ -224,18 +271,29 @@ export function importGraphFromManifest(
         else stack.push(part);
       }
       const base = stack.join("/");
-      for (const extension of extensions) {
-        const candidate = `${base}${extension}`;
-        if (knownFiles.has(candidate)) {
-          resolved.push(candidate);
-          break;
-        }
-        const indexCandidate = `${base}/index${extension}`;
-        if (extension && knownFiles.has(indexCandidate)) {
-          resolved.push(indexCandidate);
-          break;
-        }
+      // NodeNext style: "./foo.js" names the compiled output of foo.ts.
+      const bases = [base];
+      if (/\.(?:js|jsx|mjs|cjs)$/.test(base)) {
+        bases.push(base.replace(/\.(?:js|jsx)$/, ".ts"), base.replace(/\.(?:js|jsx)$/, ".tsx"));
+        bases.push(base.replace(/\.mjs$/, ".mts"), base.replace(/\.cjs$/, ".cts"));
       }
+      let found: string | null = null;
+      for (const candidateBase of bases) {
+        for (const extension of extensions) {
+          const candidate = `${candidateBase}${extension}`;
+          if (known.has(candidate)) {
+            found = candidate;
+            break;
+          }
+          const indexCandidate = `${candidateBase}/index${extension}`;
+          if (extension && known.has(indexCandidate)) {
+            found = indexCandidate;
+            break;
+          }
+        }
+        if (found) break;
+      }
+      if (found) resolved.push(found);
     }
     if (resolved.length > 0) graph[file] = resolved;
   }

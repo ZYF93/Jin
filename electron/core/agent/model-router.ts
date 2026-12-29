@@ -83,6 +83,14 @@ export interface RouteDecision {
   model: string;
   tier: ModelTier;
   estimatedCostUsd: number;
+  /**
+   * False when the chosen model's price is not actually known (no rates
+   * and no preset, or only one side priced): estimatedCostUsd is then a
+   * partial figure, never evidence the call is free.
+   */
+  priceKnown: boolean;
+  /** False when the context window is unknown rather than verified to fit. */
+  contextKnown: boolean;
   /** Estimated prompt-cache savings included in the estimate. */
   estimatedCacheSavingsUsd: number;
   /** False when no candidate met the floor/context and the best available was picked. */
@@ -93,18 +101,54 @@ export interface RouteDecision {
   reason: string;
 }
 
-function resolvedRates(candidate: ModelCandidate): PriceRates {
-  if (candidate.rates) return candidate.rates;
+function validRate(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/**
+ * Rates plus whether they are KNOWN. Explicit rates are known even at
+ * 0 (a local/free model the caller priced deliberately); preset rates
+ * are known only when both sides are present — a half-priced preset
+ * used to read the missing side as free and win cost comparisons.
+ */
+function resolvedRates(candidate: ModelCandidate): { rates: PriceRates; known: boolean } {
+  if (candidate.rates) {
+    const { inputPerMillion, outputPerMillion, cacheReadPerMillion, cacheWritePerMillion } =
+      candidate.rates;
+    const known =
+      validRate(inputPerMillion) &&
+      validRate(outputPerMillion) &&
+      (cacheReadPerMillion === undefined || validRate(cacheReadPerMillion)) &&
+      (cacheWritePerMillion === undefined || validRate(cacheWritePerMillion));
+    return { rates: candidate.rates, known };
+  }
   const preset = presetFor(candidate.model);
+  const known =
+    validRate(preset?.inputPricePerMillion) &&
+    validRate(preset?.outputPricePerMillion) &&
+    (preset.inputPricePerMillion > 0 || preset.outputPricePerMillion > 0);
   return {
-    inputPerMillion: preset?.inputPricePerMillion ?? 0,
-    outputPerMillion: preset?.outputPricePerMillion ?? 0,
+    rates: {
+      inputPerMillion: preset?.inputPricePerMillion ?? 0,
+      outputPerMillion: preset?.outputPricePerMillion ?? 0,
+    },
+    known,
   };
 }
 
-function resolvedContext(candidate: ModelCandidate): number {
-  if (candidate.contextWindow) return candidate.contextWindow;
-  return presetFor(candidate.model)?.contextWindow ?? Number.POSITIVE_INFINITY;
+function resolvedContext(candidate: ModelCandidate): { window: number; known: boolean } {
+  if (
+    typeof candidate.contextWindow === "number" &&
+    Number.isFinite(candidate.contextWindow) &&
+    candidate.contextWindow > 0
+  ) {
+    return { window: candidate.contextWindow, known: true };
+  }
+  const preset = presetFor(candidate.model);
+  if (preset && preset.contextWindow > 0) return { window: preset.contextWindow, known: true };
+  // Unknown is not infinite: an unlisted model must not "fit" every
+  // context by default and beat candidates with verified windows.
+  return { window: 0, known: false };
 }
 
 /** Estimated USD cost of one call on a candidate, prompt-cache aware. */
@@ -114,8 +158,8 @@ export function estimateCallCostUsd(
     RouteRequest,
     "estimatedPromptTokens" | "estimatedCompletionTokens" | "expectedCacheHitRatio"
   >,
-): { costUsd: number; cacheSavingsUsd: number } {
-  const rates = resolvedRates(candidate);
+): { costUsd: number; cacheSavingsUsd: number; priceKnown: boolean } {
+  const { rates, known } = resolvedRates(candidate);
   const promptTokens = Math.max(0, Math.round(request.estimatedPromptTokens));
   const hitRatio = Math.min(1, Math.max(0, request.expectedCacheHitRatio ?? 0));
   const usage = {
@@ -126,6 +170,7 @@ export function estimateCallCostUsd(
   return {
     costUsd: costOf(usage, rates),
     cacheSavingsUsd: cacheSavingsOf(usage, rates),
+    priceKnown: known,
   };
 }
 
@@ -147,16 +192,16 @@ export function routeModel(
     Math.max(0, request.estimatedPromptTokens) + Math.max(0, request.estimatedCompletionTokens);
 
   const scored = candidates.map((candidate) => {
-    const rates = resolvedRates(candidate);
-    const priced = rates.inputPerMillion > 0 || rates.outputPerMillion > 0;
-    const { costUsd, cacheSavingsUsd } = estimateCallCostUsd(candidate, request);
+    const { costUsd, cacheSavingsUsd, priceKnown } = estimateCallCostUsd(candidate, request);
+    const context = resolvedContext(candidate);
     return {
       candidate,
-      priced,
+      priced: priceKnown,
       costUsd,
       cacheSavingsUsd,
+      contextKnown: context.known,
       meetsTier: TIER_RANK[candidate.tier] >= TIER_RANK[floor],
-      fitsContext: resolvedContext(candidate) >= neededContext,
+      fitsContext: context.known && context.window >= neededContext,
     };
   });
 
@@ -194,13 +239,18 @@ export function routeModel(
     : overBudget
       ? `Cheapest ${floor}-tier model for ${request.kind} is ${chosen.candidate.model} ` +
         `at ~$${chosen.costUsd.toFixed(4)}, above the remaining budget.`
-      : `Cheapest ${floor}-tier model for ${request.kind}: ${chosen.candidate.model} ` +
-        `at ~$${chosen.costUsd.toFixed(4)} estimated.`;
+      : chosen.priced
+        ? `Cheapest ${floor}-tier model for ${request.kind}: ${chosen.candidate.model} ` +
+          `at ~$${chosen.costUsd.toFixed(4)} estimated.`
+        : `${floor}-tier model for ${request.kind}: ${chosen.candidate.model} ` +
+          `(price unknown; cost estimate is partial, not free).`;
 
   return {
     model: chosen.candidate.model,
     tier: chosen.candidate.tier,
     estimatedCostUsd: chosen.costUsd,
+    priceKnown: chosen.priced,
+    contextKnown: chosen.contextKnown,
     estimatedCacheSavingsUsd: chosen.cacheSavingsUsd,
     meetsFloor,
     overBudget,

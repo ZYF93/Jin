@@ -167,6 +167,8 @@ export interface VerifyPackageJson {
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
   peerDependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
+  version?: string;
   /**
    * Explicit verify configuration, e.g.
    * `"jin": { "verify": { "build": "build:web" } }` to pick a build variant,
@@ -208,20 +210,61 @@ export interface SelectedVerifyScripts {
 
 /** Does this script body already type-check (so a separate typecheck is a duplicate)? */
 function scriptCoversTypecheck(body: string): boolean {
-  return (
-    /(?:^|[\s;&|])(?:tsc|vue-tsc|svelte-check)(?:\s|$)/.test(body) ||
-    /(?:pnpm|npm|yarn|bun)(?:\s+run)?\s+typecheck(?:\s|$)/.test(body)
-  );
+  // Command position only: `echo tsc`, `tsc --version` or a quoted
+  // mention must not retire the real typecheck gate.
+  for (const segment of body.split(/&&|\|\||[;|]/)) {
+    const command = segment.trim().replace(/^(?:npx|bunx|pnpm\s+exec|yarn\s+exec)\s+/, "");
+    if (
+      /^(?:\.\/node_modules\/\.bin\/|node_modules\/\.bin\/)?(?:tsc|vue-tsc|svelte-check)(?:\s|$)/.test(
+        command,
+      )
+    ) {
+      if (!/\s--(?:version|help|init)\b/.test(command)) return true;
+    }
+    if (
+      /^(?:pnpm|npm|yarn|bun)(?:\s+run)?\s+(?:typecheck|type-check|check-types)(?:\s|$)/.test(
+        command,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function selectVerifyScripts(pkg: VerifyPackageJson): SelectedVerifyScripts {
   const scripts = pkg.scripts ?? {};
-  const has = (name: string): boolean => typeof scripts[name] === "string";
+  const has = (name: string): boolean =>
+    typeof scripts[name] === "string" && scripts[name]!.trim() !== "";
   const config = pkg.jin?.verify;
   const skipped: ImplementationCheck[] = [];
+  let configError: string | undefined;
+  const failConfig = (message: string): void => {
+    configError = configError ? `${configError} ${message}` : message;
+  };
+  if (config !== undefined) {
+    if (typeof config !== "object" || config === null || Array.isArray(config)) {
+      failConfig("jin.verify must be an object.");
+    } else {
+      for (const key of Object.keys(config)) {
+        if (key !== "build" && key !== "scripts") {
+          failConfig(`jin.verify.${key} is not a known field (known: build, scripts).`);
+        }
+      }
+      if (
+        config.build !== undefined &&
+        config.build !== false &&
+        typeof config.build !== "string"
+      ) {
+        failConfig("jin.verify.build must be a script name or false.");
+      }
+      if (config.scripts !== undefined && !Array.isArray(config.scripts)) {
+        failConfig("jin.verify.scripts must be an array of script names.");
+      }
+    }
+  }
 
   let build: string | null = null;
-  let configError: string | undefined;
   if (config?.build === false) {
     skipped.push({
       name: "build",
@@ -233,29 +276,61 @@ export function selectVerifyScripts(pkg: VerifyPackageJson): SelectedVerifyScrip
   } else if (typeof config?.build === "string" && config.build.trim()) {
     if (has(config.build)) build = config.build;
     else
-      configError =
+      failConfig(
         `jin.verify.build names script "${config.build}" but package.json has no such script. ` +
-        `Fix the config or add the script; the build gate cannot run.`;
+          `Fix the config or add the script; the build gate cannot run.`,
+      );
+  } else if (typeof config?.build === "string") {
+    failConfig("jin.verify.build must be a non-empty script name or false.");
   } else {
     build = BUILD_SCRIPT_VARIANTS.find(has) ?? null;
   }
 
   let selected: string[];
-  if (Array.isArray(config?.scripts) && config.scripts.length > 0) {
-    selected = config.scripts.filter((name) => typeof name === "string" && has(name));
+  if (Array.isArray(config?.scripts)) {
+    if (config.scripts.length === 0) {
+      failConfig("jin.verify.scripts is empty; name the scripts to run or remove the field.");
+    }
+    selected = [];
+    for (const name of config.scripts) {
+      if (typeof name !== "string" || !name.trim()) {
+        failConfig("jin.verify.scripts entries must be non-empty script names.");
+      } else if (!has(name)) {
+        // A typo'd explicit script was silently dropped and the run
+        // passed without it; that is a config error, not a skip.
+        failConfig(
+          `jin.verify.scripts names script "${name}" but package.json has no such script.`,
+        );
+      } else if (selected.includes(name)) {
+        failConfig(`jin.verify.scripts lists script "${name}" twice.`);
+      } else {
+        selected.push(name);
+      }
+    }
     // An explicit list does not silently drop the build gate.
     if (build && !selected.includes(build)) selected.push(build);
   } else {
-    selected = ["typecheck", "lint", "test"].filter(has);
+    // Canonical names first; common variants only when the canonical
+    // script is absent, so a project whose only gate is `type-check`
+    // or `test:unit` is not reported as having no checks at all.
+    const pick = (names: readonly string[]): string | null => names.find(has) ?? null;
+    selected = [
+      pick(["typecheck", "type-check", "check-types"]),
+      pick(["lint", "lint:check", "check:lint"]),
+      pick(["test", "test:unit", "test:ci"]),
+    ].filter((name): name is string => name !== null);
     if (build) selected.push(build);
   }
 
   // Build must run; a standalone typecheck the build already performs is a
   // duplicate, so it becomes an explicit skip naming the covering script.
-  if (build && selected.includes("typecheck") && scriptCoversTypecheck(scripts[build] ?? "")) {
-    selected = selected.filter((name) => name !== "typecheck");
+  const typecheckScript = selected.find((name) =>
+    ["typecheck", "type-check", "check-types"].includes(name),
+  );
+  if (build && typecheckScript && scriptCoversTypecheck(scripts[build] ?? "")) {
+    selected = selected.filter((name) => name !== typecheckScript);
     skipped.push({
-      name: "typecheck",
+      name: typecheckScript,
       status: "skip",
       detail: `Covered by the "${build}" script, which already type-checks; not run twice.`,
     });
@@ -283,6 +358,14 @@ function workspacePatterns(root: string, rootPkg: PackageJson | null): string[] 
   if (existsSync(pnpmWorkspace)) {
     let inPackages = false;
     for (const line of readFileSync(pnpmWorkspace, "utf8").split("\n")) {
+      const inline = line.match(/^packages\s*:\s*\[(.*)\]\s*$/);
+      if (inline?.[1]) {
+        for (const item of inline[1].split(",")) {
+          const value = item.trim().replace(/^['"]|['"]$/g, "");
+          if (value) patterns.push(value);
+        }
+        continue;
+      }
       if (/^packages\s*:/.test(line)) {
         inPackages = true;
         continue;
@@ -294,48 +377,52 @@ function workspacePatterns(root: string, rootPkg: PackageJson | null): string[] 
       }
     }
   }
-  return [...new Set(patterns.filter((pattern) => pattern && !pattern.startsWith("!")))];
+  return [...new Set(patterns.filter(Boolean))];
 }
 
 /** Expand one workspace pattern (`packages/*`, `apps/web`, `libs/**`) to dirs. */
 function expandWorkspacePattern(root: string, pattern: string): string[] {
   const segments = pattern.replace(/\\/g, "/").split("/").filter(Boolean);
   let dirs = [""];
+  const childDirs = (dir: string): string[] => {
+    try {
+      return readdirSync(join(root, dir), { withFileTypes: true })
+        .filter(
+          (entry) =>
+            entry.isDirectory() && entry.name !== "node_modules" && !entry.name.startsWith("."),
+        )
+        .map((entry) => (dir ? `${dir}/${entry.name}` : entry.name));
+    } catch {
+      return [];
+    }
+  };
   for (const segment of segments) {
     const next: string[] = [];
     for (const dir of dirs) {
-      if (segment === "*" || segment === "**") {
-        let entries: string[] = [];
-        try {
-          entries = readdirSync(join(root, dir), { withFileTypes: true })
-            .filter(
-              (entry) =>
-                entry.isDirectory() && entry.name !== "node_modules" && !entry.name.startsWith("."),
-            )
-            .map((entry) => entry.name);
-        } catch {
-          entries = [];
+      if (segment === "*") {
+        next.push(...childDirs(dir));
+      } else if (segment === "**") {
+        // Zero or more levels: the dir itself plus every descendant
+        // (depth-capped), not just one level down.
+        next.push(dir);
+        let frontier = childDirs(dir);
+        for (let depth = 0; depth < 6 && frontier.length > 0; depth += 1) {
+          next.push(...frontier);
+          frontier = frontier.flatMap(childDirs);
         }
-        for (const entry of entries) next.push(dir ? `${dir}/${entry}` : entry);
-        if (segment === "**") next.push(dir);
       } else if (segment.includes("*")) {
         const regex = new RegExp(
           `^${segment.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`,
         );
-        try {
-          for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
-            if (entry.isDirectory() && regex.test(entry.name)) {
-              next.push(dir ? `${dir}/${entry.name}` : entry.name);
-            }
-          }
-        } catch {
-          // Missing directory: pattern simply matches nothing.
+        for (const child of childDirs(dir)) {
+          const name = child.split("/").pop() ?? child;
+          if (regex.test(name)) next.push(child);
         }
       } else {
         next.push(dir ? `${dir}/${segment}` : segment);
       }
     }
-    dirs = next;
+    dirs = [...new Set(next)];
   }
   return dirs.filter((dir) => dir && existsSync(join(root, dir, "package.json")));
 }
@@ -350,13 +437,20 @@ export interface AffectedPackage {
 export function discoverWorkspacePackages(root: string): AffectedPackage[] {
   const rootPkg = readPackageJson(root);
   const dirs = new Set<string>();
+  const excluded = new Set<string>();
   for (const pattern of workspacePatterns(root, rootPkg)) {
-    for (const dir of expandWorkspacePattern(root, pattern)) dirs.add(dir);
+    if (pattern.startsWith("!")) {
+      for (const dir of expandWorkspacePattern(root, pattern.slice(1))) excluded.add(dir);
+    } else {
+      for (const dir of expandWorkspacePattern(root, pattern)) dirs.add(dir);
+    }
   }
+  for (const dir of excluded) dirs.delete(dir);
   const packages: AffectedPackage[] = [];
   for (const dir of [...dirs].sort()) {
-    const pkg = readPackageJson(join(root, dir));
-    if (pkg) packages.push({ dir, pkg });
+    // Keep unparseable package.json entries (pkg {}) so the check stage
+    // can fail them by name instead of silently verifying the parent.
+    packages.push({ dir, pkg: readPackageJson(join(root, dir)) ?? {} });
   }
   return packages;
 }
@@ -419,12 +513,16 @@ export function affectedPackages(
     const affectedNames = new Set(
       [...affected].map((dir) => byDir.get(dir)?.pkg.name).filter(Boolean),
     );
-    for (const entry of workspace) {
+    // The root package can depend on a workspace package too (root app
+    // consuming packages/ui); excluding it skipped the root checks.
+    const dependents = rootPkg ? [{ dir: "", pkg: rootPkg }, ...workspace] : workspace;
+    for (const entry of dependents) {
       if (affected.has(entry.dir)) continue;
       const deps = {
         ...entry.pkg.dependencies,
         ...entry.pkg.devDependencies,
         ...entry.pkg.peerDependencies,
+        ...entry.pkg.optionalDependencies,
       };
       if (Object.keys(deps).some((name) => affectedNames.has(name))) {
         affected.add(entry.dir);
@@ -578,6 +676,15 @@ export async function runProjectChecks(
   let done = 0;
   for (const { entry, selected, skipped, configError } of plan) {
     const prefix = entry.dir ? `${entry.dir}: ` : "";
+    const entryPackageJson = join(root, entry.dir, "package.json");
+    if (existsSync(entryPackageJson) && readPackageJson(join(root, entry.dir)) === null) {
+      checks.push({
+        name: `${prefix}project checks`,
+        status: "fail",
+        detail: `${entry.dir ? `${entry.dir}/` : ""}package.json is not valid JSON; its scripts cannot run.`,
+      });
+      continue;
+    }
     if (configError) {
       checks.push({ name: `${prefix}build`, status: "fail", detail: configError });
     }

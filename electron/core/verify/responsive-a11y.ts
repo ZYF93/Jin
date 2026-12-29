@@ -295,14 +295,25 @@ export function checkKeyboardFocus(snapshot: DomSnapshot): DomFinding[] {
   return findings;
 }
 
-function accessibleName(node: DomNodeSnapshot): string {
-  return (
-    node.attrs?.["aria-label"]?.trim() ||
-    node.attrs?.["aria-labelledby"]?.trim() ||
-    node.text?.trim() ||
-    node.attrs?.title?.trim() ||
-    ""
-  );
+function accessibleName(
+  node: DomNodeSnapshot,
+  byId?: ReadonlyMap<string, DomNodeSnapshot>,
+): string {
+  const ariaLabel = node.attrs?.["aria-label"]?.trim();
+  if (ariaLabel) return ariaLabel;
+  // aria-labelledby is a list of ID references, not a name: it only
+  // labels when every referenced element exists and has text. Crediting
+  // the raw id string passed controls labelled by nothing.
+  const labelledBy = node.attrs?.["aria-labelledby"]?.trim();
+  if (labelledBy) {
+    const parts = labelledBy
+      .split(/\s+/)
+      .map((id) => byId?.get(id))
+      .map((target) => target?.attrs?.["aria-label"]?.trim() || target?.text?.trim() || "");
+    if (parts.length > 0 && parts.every((part) => part !== "")) return parts.join(" ");
+    // Broken reference: fall through to text/title, which may still label.
+  }
+  return node.text?.trim() || node.attrs?.title?.trim() || "";
 }
 
 const KNOWN_ROLES = new Set([
@@ -349,9 +360,15 @@ const CHECKED_ROLES = new Set(["checkbox", "radio", "switch", "menuitemcheckbox"
  */
 export function checkAriaRules(snapshot: DomSnapshot): DomFinding[] {
   const findings: DomFinding[] = [];
+  // A <label for> with no text labels nothing; only text-bearing labels
+  // count. byId resolves aria-labelledby references.
   const labelTargets = new Set(
-    snapshot.nodes.filter((n) => n.tag === "label" && n.attrs?.for).map((n) => n.attrs!.for),
+    snapshot.nodes
+      .filter((n) => n.tag === "label" && n.attrs?.for && (n.text ?? "").trim() !== "")
+      .map((n) => n.attrs!.for),
   );
+  const byId = new Map<string, DomNodeSnapshot>();
+  for (const n of snapshot.nodes) if (n.id && !byId.has(n.id)) byId.set(n.id, n);
   const seenIds = new Map<string, string>();
   let lastHeadingLevel = 0;
 
@@ -414,7 +431,7 @@ export function checkAriaRules(snapshot: DomSnapshot): DomFinding[] {
       (node.tag === "a" && node.attrs?.href !== undefined) ||
       node.role === "button" ||
       node.role === "link";
-    if (needsName && accessibleName(node) === "") {
+    if (needsName && accessibleName(node, byId) === "") {
       findings.push({
         rule: "aria/accessible-name",
         severity: "error",
@@ -429,7 +446,11 @@ export function checkAriaRules(snapshot: DomSnapshot): DomFinding[] {
       node.tag === "textarea";
     if (isFormField) {
       const labelled =
-        accessibleName(node) !== "" || (node.id !== undefined && labelTargets.has(node.id));
+        accessibleName(node, byId) !== "" ||
+        (node.id !== undefined && labelTargets.has(node.id)) ||
+        // Implicit label: <label> wrapping the field shows up in the
+        // selector path as a label ancestor.
+        /(?:^|>)\s*label(?:[.#[:\s>]|$)/.test(node.selector);
       if (!labelled) {
         findings.push({
           rule: "aria/input-label",
@@ -457,13 +478,29 @@ export function checkAriaRules(snapshot: DomSnapshot): DomFinding[] {
 }
 
 /** Run the full subset over one snapshot. Errors fail; warnings report. */
+/** Collector cap in browser-verify; a snapshot at the cap may be partial. */
+export const DOM_SNAPSHOT_NODE_CAP = 3_000;
+
 export function evaluateDomSnapshot(snapshot: DomSnapshot): DomCheckResult {
-  const findings = [
+  const findings: DomFinding[] =
+    snapshot.nodes.length >= DOM_SNAPSHOT_NODE_CAP
+      ? [
+          {
+            rule: "dom-snapshot/capped",
+            severity: "warn" as const,
+            selector: "html",
+            message:
+              `DOM snapshot hit the ${DOM_SNAPSHOT_NODE_CAP}-node collector cap; ` +
+              "nodes past the cap were not checked, so this subset pass covers only part of the page",
+          },
+        ]
+      : [];
+  findings.push(
     ...checkHorizontalOverflow(snapshot),
     ...checkTextTruncation(snapshot),
     ...checkKeyboardFocus(snapshot),
     ...checkAriaRules(snapshot),
-  ];
+  );
   const errorCount = findings.filter((f) => f.severity === "error").length;
   return {
     status: errorCount > 0 ? "fail" : "pass",

@@ -42,6 +42,22 @@ describe("planScreenshots", () => {
     expect(plan.warnings.join("\n")).toContain('unknown viewport "watch"');
   });
 
+  it("disambiguates slug collisions between distinct routes", () => {
+    const plan = planScreenshots({
+      routes: [
+        { path: "/a-b" },
+        { path: "/a/b" },
+        { path: "/a_b" },
+        { path: "/设置" },
+        { path: "/用户" },
+      ],
+      viewports: undefined,
+    });
+    const ids = plan.items.map((i) => i.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).not.toContain("root@desktop");
+  });
+
   it("caps the plan size", () => {
     const routes = Array.from({ length: 10 }, (_, i) => ({ path: `/r${i}` }));
     const plan = planScreenshots({ routes, maxItems: 3 });

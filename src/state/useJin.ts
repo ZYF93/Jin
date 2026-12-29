@@ -976,7 +976,7 @@ export const useJin = create<JinStore>((set, get) => {
     replanStaleProposal: async (note) => {
       const proposal = get().app?.proposal;
       if (!proposal || proposal.status !== "stale") {
-        notify("info", t("toast.noProposalReject"));
+        notify("info", t("toast.noStaleProposal"));
         return false;
       }
       const app = await execute(t("busy.replanning"), () =>
@@ -992,7 +992,7 @@ export const useJin = create<JinStore>((set, get) => {
       const proposal = get().app?.proposal;
       const requested = feedback.trim();
       if (!proposal || !isReviewing(proposal) || !requested) {
-        notify("info", t("toast.noProposalReject"));
+        notify("info", t("toast.noProposalRevise"));
         return false;
       }
       const result = await executeDetailed(t("busy.revising"), () =>
@@ -1084,8 +1084,16 @@ export const useJin = create<JinStore>((set, get) => {
       // checkpoint (success) or "nothing to restore" (checkpoint already gone).
       const added = app.messages.slice(before);
       if (added.length === 0) return;
-      const nothingToRestore = t("chat.nothingToRestore");
-      if (added.some((message) => message.content === nothingToRestore)) return;
+      // Success only when the backend actually restored: the missing /
+      // nothing-to-restore rows (and a skipped-rescan note) must not
+      // read as a successful rollback in the toast.
+      const restoredPrefix = t("session.checkpointRestored").split("{")[0] ?? "";
+      const restored =
+        restoredPrefix.length > 0 &&
+        added.some(
+          (message) => message.role === "system" && message.content.startsWith(restoredPrefix),
+        );
+      if (!restored) return;
       notify("success", t("toast.checkpointRestored"));
       // Undo rewrote the working tree; an open Git page must not go stale.
       if (get().page === "git") await get().loadGit();
