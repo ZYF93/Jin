@@ -2,6 +2,17 @@ name: Package smoke
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "electron-builder.json5"
+      - "electron/**"
+      - "scripts/smoke-packaged.mjs"
+      - ".github/workflows/package-smoke.yml"
+      - ".github/workflows/release.yml"
   pull_request:
     paths:
       - "package.json"
@@ -53,6 +64,15 @@ jobs:
 
       - name: Test
         run: pnpm test --run
+
+      - name: Format, lint, type check (vp check, warnings denied)
+        run: pnpm exec vp check --deny-warnings
+
+      - name: README numbers guard
+        run: pnpm check:readme-numbers
+
+      - name: BGE asset guard (ONNX header + pinned sha256)
+        run: pnpm check:bge
 
       - name: Install xvfb
         if: runner.os == 'Linux'
