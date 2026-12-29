@@ -70,7 +70,16 @@ export interface FrontendVerifyConfig {
   bundleBudgets?: BundleBudgets;
   /** Directory (relative to project root) scanned for bundle budgets. */
   bundleDir?: string;
-  pixelDiff?: { mode: "off" | "warn" | "hard"; threshold?: number };
+  pixelDiff?: {
+    mode: "off" | "warn" | "hard";
+    threshold?: number;
+    /**
+     * Baseline directory relative to the project root (committed with the
+     * project). Default ".jin/frontend-verify-baselines". Baselines are
+     * only written on explicit update (JIN_UPDATE_PIXEL_BASELINES=1).
+     */
+    baselineDir?: string;
+  };
 }
 
 export type ParseFrontendConfigResult =
@@ -290,10 +299,25 @@ export function parseFrontendVerifyConfig(raw: unknown): ParseFrontendConfigResu
           "pixelDiff hard mode requires an explicit threshold (see visual-verify flakiness notes)",
         );
       } else {
-        pixelDiff = {
-          mode: raw.pixelDiff.mode as "off" | "warn" | "hard",
-          threshold: typeof threshold === "number" ? threshold : undefined,
-        };
+        const baselineDir = raw.pixelDiff.baselineDir;
+        if (
+          baselineDir !== undefined &&
+          (typeof baselineDir !== "string" ||
+            baselineDir.trim() === "" ||
+            baselineDir.startsWith("/") ||
+            /^[a-zA-Z]:[\\/]/.test(baselineDir) ||
+            baselineDir.split(/[\\/]/).includes(".."))
+        ) {
+          errors.push(
+            'pixelDiff.baselineDir must be a project-relative directory without ".." segments',
+          );
+        } else {
+          pixelDiff = {
+            mode: raw.pixelDiff.mode as "off" | "warn" | "hard",
+            threshold: typeof threshold === "number" ? threshold : undefined,
+            ...(typeof baselineDir === "string" ? { baselineDir } : {}),
+          };
+        }
       }
     }
   }

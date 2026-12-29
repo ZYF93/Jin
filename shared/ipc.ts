@@ -16,6 +16,9 @@ import type { WaitProgress, WorkerStreamSection } from "./wait-progress";
 import type { ProposalRevisionDiff } from "./plan-revision-diff";
 import type { ConstraintState } from "./constraints";
 import type { AcceptanceReport } from "./acceptance-report";
+import type { KeybindingOverrides } from "./keybindings";
+
+export type { KeybindingCommand, KeybindingOverrides, Keybindings } from "./keybindings";
 
 export type { ConstraintProposal, ConstraintRule, ConstraintState } from "./constraints";
 export type {
@@ -166,10 +169,11 @@ export interface AppSettings {
      * Restricted execution for agent shell commands and project checks:
      * environment whitelist (secret-looking variables stripped), HOME/TMPDIR
      * redirected into the workspace, best-effort network isolation where the
-     * platform supports it (Linux unshare / macOS sandbox-exec; none on
-     * Windows), and post-run write-scope detection. Default off because
-     * stripping the environment can break projects that legitimately need
-     * variables (private registries, codegen tokens).
+     * platform supports it (Linux unshare / macOS sandbox-exec; Windows
+     * only via a detected native helper), credential-store read masking,
+     * and post-run write-scope detection. Default ON (docs/sandbox.md);
+     * projects needing private registries/tokens or network installs can
+     * turn it off, and a stored explicit false is preserved.
      */
     sandbox: boolean;
     /** Max tool steps for one implementation worker (default 32). */
@@ -198,6 +202,8 @@ export interface AppSettings {
     reduceMotion: boolean;
     /** Interface font scale, 0.85–1.3 (default 1). */
     fontScale: number;
+    /** Shortcut overrides by command id; absent = default, null = unbound. */
+    keybindings: KeybindingOverrides;
   };
   updates: {
     /** Check the configured feed shortly after launch. */
@@ -270,6 +276,8 @@ export interface SettingsPatch {
   userName?: string;
   userEmail?: string;
   reduceMotion?: boolean;
+  /** Replace shortcut overrides wholesale (validated + de-conflicted). */
+  keybindings?: KeybindingOverrides;
   updateAutoCheck?: boolean;
   updateFeedUrl?: string;
 }
@@ -612,6 +620,10 @@ export interface UsageMetrics {
   costUsd: number;
   /** Number of calls recorded while prompt/completion prices were configured. */
   pricedCalls: number;
+  /** Prompt tokens served from provider prompt cache (subset of promptTokens). */
+  cachedPromptTokens?: number;
+  /** Prompt tokens written to provider prompt cache (subset of promptTokens). */
+  cacheWriteTokens?: number;
 }
 
 /**
@@ -1019,6 +1031,8 @@ export const IPC_CHANNELS = {
   openProject: "jin:open-project",
   createProject: "jin:create-project",
   closeProject: "jin:close-project",
+  openNewWindow: "jin:open-new-window",
+  exportDiagnostics: "jin:export-diagnostics",
   chooseProjectDirectory: "jin:choose-project-directory",
   refresh: "jin:refresh",
   scan: "jin:scan",
@@ -1134,6 +1148,10 @@ export interface JinBridge {
   openProject(path?: string): Promise<AppState>;
   createProject(): Promise<AppState>;
   closeProject(): Promise<AppState>;
+  /** Open another window with its own parallel project session (batch 18). */
+  openNewWindow(): Promise<void>;
+  /** Export a redacted diagnostics bundle; returns the saved path or null. */
+  exportDiagnostics(): Promise<string | null>;
   chooseProjectDirectory(): Promise<string | null>;
   refresh(): Promise<AppState>;
   scan(): Promise<AppState>;

@@ -10,11 +10,17 @@ import {
   wrapSandboxedCommand,
   type FilesystemIsolation,
   type NetworkIsolation,
+  type ReadIsolation,
   type SandboxOptions,
   type WorkspaceWriteSnapshot,
 } from "./sandbox";
 
-export type { FilesystemIsolation, NetworkIsolation, SandboxOptions } from "./sandbox";
+export type {
+  FilesystemIsolation,
+  NetworkIsolation,
+  ReadIsolation,
+  SandboxOptions,
+} from "./sandbox";
 
 export const DEFAULT_SHELL_TIMEOUT_MS = 15_000;
 export const MAX_SHELL_TIMEOUT_MS = 600_000;
@@ -51,6 +57,8 @@ export interface ShellSandboxReport {
   networkIsolation: NetworkIsolation;
   /** Write-prevention level actually achieved ("none" = detection only). */
   filesystemIsolation: FilesystemIsolation;
+  /** Credential-read masking level actually achieved. */
+  readIsolation: ReadIsolation;
   /** Paths the command created/modified/deleted (bounded, sorted). */
   changedPaths: string[];
   /**
@@ -93,6 +101,8 @@ export interface ShellAuditEntry {
   networkIsolation?: NetworkIsolation;
   /** Write-prevention level actually achieved under sandbox mode. */
   filesystemIsolation?: FilesystemIsolation;
+  /** Credential-read masking level actually achieved under sandbox mode. */
+  readIsolation?: ReadIsolation;
   /** Write-scope violations detected after the command (sandbox mode). */
   writeViolations?: string[];
 }
@@ -308,6 +318,7 @@ export async function runShell(input: ShellRunInput): Promise<ShellRunResult> {
         args: baseArgs,
         networkIsolation: "none" as NetworkIsolation,
         filesystemIsolation: "none" as FilesystemIsolation,
+        readIsolation: "none" as ReadIsolation,
       };
   // Snapshot before spawn so the post-run diff sees exactly this command's
   // writes (build-output dirs and .jin are excluded inside the snapshot).
@@ -344,6 +355,7 @@ export async function runShell(input: ShellRunInput): Promise<ShellRunResult> {
         sandboxReport = {
           networkIsolation: wrapped.networkIsolation,
           filesystemIsolation: wrapped.filesystemIsolation,
+          readIsolation: wrapped.readIsolation,
           changedPaths: diff.changedPaths,
           writeViolations: diff.violations,
           writeScanTruncated: diff.truncated,
@@ -362,6 +374,7 @@ export async function runShell(input: ShellRunInput): Promise<ShellRunResult> {
               sandbox: true,
               networkIsolation: sandboxReport.networkIsolation,
               filesystemIsolation: sandboxReport.filesystemIsolation,
+              readIsolation: sandboxReport.readIsolation,
               ...(sandboxReport.writeViolations.length > 0
                 ? { writeViolations: sandboxReport.writeViolations }
                 : {}),
@@ -418,7 +431,8 @@ export function shellResultText(result: ShellRunResult): string {
   if (result.sandbox) {
     sandboxLines.push(
       `sandbox: network isolation ${result.sandbox.networkIsolation} · ` +
-        `filesystem isolation ${result.sandbox.filesystemIsolation}` +
+        `filesystem isolation ${result.sandbox.filesystemIsolation} · ` +
+        `read isolation ${result.sandbox.readIsolation}` +
         (result.sandbox.filesystemIsolation === "none"
           ? " (writes outside the workspace are detected, not prevented on this platform)"
           : " (writes outside the workspace are blocked read-only)") +

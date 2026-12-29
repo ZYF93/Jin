@@ -1,0 +1,115 @@
+import { describe, expect, it } from "vite-plus/test";
+import {
+  parseWorktreeList,
+  WorktreeError,
+  WorktreeService,
+  worktreeBranch,
+  worktreeSlug,
+  type GitRunner,
+} from "./worktree";
+
+const ROOT = "/home/dev/repo";
+
+function fakeGit(handlers: Record<string, string>): { run: GitRunner; calls: string[][] } {
+  const calls: string[][] = [];
+  const run: GitRunner = async (_root, args) => {
+    calls.push(args);
+    const key = args.slice(0, 2).join(" ");
+    const stdout = handlers[key] ?? handlers[args[0]] ?? "";
+    return { stdout, stderr: "", code: 0 };
+  };
+  return { run, calls };
+}
+
+const LIST = [
+  `worktree ${ROOT}`,
+  "HEAD abcdef1234567890",
+  "branch refs/heads/main",
+  "",
+  "worktree /home/dev/repo-jin-worktrees/fix-login",
+  "HEAD 1234567890abcdef",
+  "branch refs/heads/jin/fix-login",
+  "",
+  "worktree /home/dev/detached",
+  "HEAD 9999999999999999",
+  "detached",
+  "",
+].join("\n");
+
+describe("worktreeSlug / branch", () => {
+  it("slugifies task text and falls back for empty input", () => {
+    expect(worktreeSlug("Fix Login Redirect!")).toBe("fix-login-redirect");
+    expect(worktreeSlug("修复登录")).toBe("task");
+    expect(worktreeBranch("fix-login")).toBe("jin/fix-login");
+  });
+
+  it("rejects traversal slugs", () => {
+    expect(() => worktreeBranch("../evil")).toThrow(WorktreeError);
+  });
+});
+
+describe("parseWorktreeList", () => {
+  it("parses main, branch and detached entries", () => {
+    const entries = parseWorktreeList(LIST, ROOT);
+    expect(entries).toHaveLength(3);
+    expect(entries[0]).toMatchObject({ branch: "main", isMain: true });
+    expect(entries[1]).toMatchObject({ branch: "jin/fix-login", isMain: false });
+    expect(entries[2]).toMatchObject({ branch: null, detached: true });
+  });
+});
+
+describe("WorktreeService", () => {
+  it("creates a worktree on a new jin/ branch outside the repo", async () => {
+    const { run, calls } = fakeGit({ "worktree list": LIST });
+    const service = new WorktreeService(ROOT, run);
+    const created = await service.create({ slug: "add-cache" });
+    expect(created.path).toBe("/home/dev/repo-jin-worktrees/add-cache");
+    expect(calls).toContainEqual([
+      "worktree",
+      "add",
+      "-b",
+      "jin/add-cache",
+      "/home/dev/repo-jin-worktrees/add-cache",
+      "HEAD",
+    ]);
+  });
+
+  it("refuses a base directory inside the repository", async () => {
+    const { run } = fakeGit({});
+    const service = new WorktreeService(ROOT, run);
+    await expect(
+      service.create({ slug: "x", baseDir: `${ROOT}/.jin/worktrees` }),
+    ).rejects.toMatchObject({ code: "inside-repo" });
+  });
+
+  it("refuses a branch already checked out elsewhere", async () => {
+    const { run } = fakeGit({ "worktree list": LIST });
+    const service = new WorktreeService(ROOT, run);
+    await expect(service.create({ slug: "fix-login" })).rejects.toMatchObject({
+      code: "already-exists",
+    });
+  });
+
+  it("refuses to remove the main worktree or a dirty one without force", async () => {
+    const dirty: GitRunner = async (_root, args) => {
+      if (args[0] === "worktree") return { stdout: LIST, stderr: "", code: 0 };
+      return { stdout: " M src/a.ts\n", stderr: "", code: 0 };
+    };
+    const service = new WorktreeService(ROOT, dirty);
+    await expect(service.remove(ROOT)).rejects.toMatchObject({ code: "is-main" });
+    await expect(service.remove("fix-login")).rejects.toMatchObject({ code: "dirty" });
+  });
+
+  it("force-removes a dirty worktree and keeps the branch", async () => {
+    const { run, calls } = fakeGit({ "worktree list": LIST });
+    const service = new WorktreeService(ROOT, run);
+    await service.remove("fix-login", { force: true });
+    expect(calls).toContainEqual([
+      "worktree",
+      "remove",
+      "--force",
+      "/home/dev/repo-jin-worktrees/fix-login",
+    ]);
+    expect(calls.flat()).not.toContain("branch");
+  });
+});

@@ -41,6 +41,9 @@ const bridge: JinBridge = {
     ipcRenderer.invoke(IPC_CHANNELS.openProject, path) as Promise<AppState>,
   createProject: () => ipcRenderer.invoke(IPC_CHANNELS.createProject) as Promise<AppState>,
   closeProject: () => ipcRenderer.invoke(IPC_CHANNELS.closeProject) as Promise<AppState>,
+  openNewWindow: () => ipcRenderer.invoke(IPC_CHANNELS.openNewWindow) as Promise<void>,
+  exportDiagnostics: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.exportDiagnostics) as Promise<string | null>,
   chooseProjectDirectory: () =>
     ipcRenderer.invoke(IPC_CHANNELS.chooseProjectDirectory) as Promise<string | null>,
   refresh: () => ipcRenderer.invoke(IPC_CHANNELS.refresh) as Promise<AppState>,

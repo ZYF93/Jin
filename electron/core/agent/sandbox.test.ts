@@ -224,10 +224,11 @@ describe("wrapSandboxedCommand filesystem isolation", () => {
       args: ["-c", "ls"],
       networkIsolation: "none",
       filesystemIsolation: "none",
+      readIsolation: "none",
     });
   });
 
-  it("reports none/none on Windows without probing (detection only)", async () => {
+  it("reports none on Windows when no helper exists (detection only)", async () => {
     const { wrapSandboxedCommand } = await import("./sandbox");
     const root = fixture();
     let probed = false;
@@ -240,7 +241,64 @@ describe("wrapSandboxedCommand filesystem isolation", () => {
     });
     expect(wrapped.networkIsolation).toBe("none");
     expect(wrapped.filesystemIsolation).toBe("none");
+    expect(wrapped.readIsolation).toBe("none");
     expect(probed).toBe(false);
+  });
+
+  it("uses a Windows helper only when it exists and its self-test passes", async () => {
+    const { wrapSandboxedCommand } = await import("./sandbox");
+    const root = fixture();
+    const helper = "C:\\jin\\jin-sandbox-helper.exe";
+    const wrapped = wrapSandboxedCommand("cmd.exe", ["/c", "dir"], root, {
+      platform: "win32",
+      helperPath: helper,
+      fileExists: (path) => path === helper,
+      runProbe: (command, args) => command === helper && args[0] === "--self-test",
+    });
+    expect(wrapped.executable).toBe(helper);
+    expect(wrapped.args).toContain("--deny-network");
+    expect(wrapped.args).toContain("--mask-sensitive-reads");
+    expect(wrapped.networkIsolation).toBe("windows-helper");
+    expect(wrapped.filesystemIsolation).toBe("windows-helper");
+    expect(wrapped.readIsolation).toBe("windows-helper");
+    // Exists but self-test fails: never used, honest none.
+    const rejected = wrapSandboxedCommand("cmd.exe", ["/c", "dir"], root, {
+      platform: "win32",
+      helperPath: helper,
+      fileExists: () => true,
+      runProbe: () => false,
+    });
+    expect(rejected.executable).toBe("cmd.exe");
+    expect(rejected.networkIsolation).toBe("none");
+  });
+
+  it("masks credential stores in Linux/macOS wraps and classifies read tiers", async () => {
+    const { classifyReadTier, macosSandboxProfile, sensitiveReadPaths, wrapSandboxedCommand } =
+      await import("./sandbox");
+    const root = fixture();
+    const home = fixture();
+    mkdirSync(join(home, ".ssh"), { recursive: true });
+    writeFileSync(join(home, ".npmrc"), "//registry/:_authToken=x\n", "utf8");
+    const sensitive = sensitiveReadPaths(root, home).map(({ path }) => path);
+    expect(sensitive).toContain(join(home, ".ssh"));
+    expect(sensitive).toContain(join(home, ".npmrc"));
+    expect(classifyReadTier(root, join(root, "src", "a.ts"), home)).toBe("workspace");
+    expect(classifyReadTier(root, join(home, ".ssh", "id_rsa"), home)).toBe("sensitive");
+    expect(classifyReadTier(root, "/usr/bin/node", home)).toBe("toolchain");
+    expect(classifyReadTier(root, join(home, "notes.txt"), home)).toBe("outside");
+    // Linux unshare wrap passes existing sensitive paths to the mount script.
+    const linux = wrapSandboxedCommand("/bin/sh", ["-c", "ls"], root, {
+      platform: "linux",
+      homeDir: home,
+      runProbe: () => true,
+    });
+    expect(linux.readIsolation).toBe("sensitive-masked");
+    expect(linux.args).toContain(join(home, ".ssh"));
+    expect(linux.args).toContain(join(home, ".npmrc"));
+    // macOS profile denies reading them.
+    const profile = macosSandboxProfile(root, home);
+    expect(profile).toContain("(deny file-read*");
+    expect(profile).toContain(join(home, ".ssh"));
   });
 
   it("builds a macOS write-whitelist profile scoped to the root", async () => {

@@ -177,6 +177,8 @@ interface JinStore {
   openProject: (path?: string) => Promise<void>;
   createProject: () => Promise<void>;
   closeProject: () => Promise<void>;
+  openNewWindow: () => Promise<void>;
+  exportDiagnostics: () => Promise<void>;
   refresh: () => Promise<void>;
   scan: () => Promise<void>;
   /** Retry the LLM description over units the last semantic pass left structural. */
@@ -708,6 +710,23 @@ export const useJin = create<JinStore>((set, get) => {
         switchSeq,
       });
       if (app) set({ reviewOpen: false, demoGraph: false });
+    },
+
+    openNewWindow: async () => {
+      try {
+        await window.jin.openNewWindow();
+      } catch (error) {
+        get().notify("error", error instanceof Error ? error.message : String(error));
+      }
+    },
+
+    exportDiagnostics: async () => {
+      try {
+        const path = await window.jin.exportDiagnostics();
+        if (path) get().notify("info", path);
+      } catch (error) {
+        get().notify("error", error instanceof Error ? error.message : String(error));
+      }
     },
 
     createProject: async () => {

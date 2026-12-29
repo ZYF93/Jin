@@ -1,0 +1,301 @@
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { basename, dirname, join, resolve, sep } from "node:path";
+import { isValidBranchName } from "../../../shared/git";
+
+/**
+ * Parallel worktree core service (item 8).
+ *
+ * Jin's implementation runs are serialized behind one operation slot and one
+ * isolated snapshot workspace. Worktrees are the missing primitive for
+ * parallel work: each task gets a real git worktree on its own branch, so
+ * several implementations (or a human + Jin) can proceed without sharing a
+ * dirty tree, and results merge through ordinary git.
+ *
+ * This is the core service only — no UI/IPC yet. Every git invocation goes
+ * through an injectable runner so tests never touch a real repository, and
+ * every path is validated before it reaches git:
+ *
+ * - worktrees live under a base directory (default: a sibling
+ *   `<repo>-jin-worktrees/`), never inside the main working tree, where the
+ *   scanner and `git status` would trip over a nested checkout;
+ * - slugs and branch names are validated, so a task title can never become
+ *   a path traversal or a git flag;
+ * - removal refuses the main worktree and, unless forced, a dirty one.
+ */
+
+export interface GitRunResult {
+  stdout: string;
+  stderr: string;
+  code: number;
+}
+
+export type GitRunner = (root: string, args: string[]) => Promise<GitRunResult>;
+
+export const defaultGitRunner: GitRunner = (root, args) =>
+  new Promise((resolvePromise) => {
+    execFile(
+      "git",
+      ["-c", "core.quotePath=false", "-C", root, ...args],
+      {
+        cwd: root,
+        encoding: "utf8",
+        timeout: 60_000,
+        maxBuffer: 4 * 1024 * 1024,
+        env: { ...process.env, GIT_PAGER: "cat", GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
+      },
+      (error, stdout, stderr) => {
+        const rawCode = error ? (error as { code?: number | string }).code : undefined;
+        resolvePromise({
+          stdout: String(stdout ?? ""),
+          stderr: String(stderr ?? ""),
+          code: error ? (typeof rawCode === "number" ? rawCode : 1) : 0,
+        });
+      },
+    );
+  });
+
+export interface WorktreeInfo {
+  path: string;
+  /** Short HEAD commit, or null for a bare/detached entry without one. */
+  head: string | null;
+  /** Branch name without `refs/heads/`, or null when detached/bare. */
+  branch: string | null;
+  bare: boolean;
+  detached: boolean;
+  locked: boolean;
+  /** True for the repository's main working tree (never removable here). */
+  isMain: boolean;
+}
+
+export class WorktreeError extends Error {
+  constructor(
+    message: string,
+    readonly code:
+      | "invalid-slug"
+      | "invalid-branch"
+      | "inside-repo"
+      | "already-exists"
+      | "not-found"
+      | "is-main"
+      | "dirty"
+      | "git-failed",
+  ) {
+    super(message);
+    this.name = "WorktreeError";
+  }
+}
+
+/** Filesystem- and branch-safe slug from arbitrary task text. */
+export function worktreeSlug(text: string): string {
+  const slug = text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48)
+    .replace(/-+$/g, "");
+  return slug || "task";
+}
+
+const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+
+export function assertWorktreeSlug(slug: string): void {
+  if (!SLUG_PATTERN.test(slug) || slug.includes("..")) {
+    throw new WorktreeError(`Invalid worktree slug: ${slug}`, "invalid-slug");
+  }
+}
+
+/** Default branch for a Jin worktree: `jin/<slug>`. */
+export function worktreeBranch(slug: string): string {
+  assertWorktreeSlug(slug);
+  return `jin/${slug}`;
+}
+
+/** Default base: sibling of the repo, `<repo>-jin-worktrees/`. */
+export function defaultWorktreeBase(root: string): string {
+  const absolute = resolve(root);
+  return join(dirname(absolute), `${basename(absolute)}-jin-worktrees`);
+}
+
+function isInside(parent: string, child: string): boolean {
+  const rel = resolve(child).slice(resolve(parent).length);
+  return rel === "" || rel.startsWith(sep);
+}
+
+/**
+ * Parse `git worktree list --porcelain`. Entries are blank-line separated
+ * blocks of `worktree <path>`, `HEAD <sha>`, `branch refs/heads/<name>`,
+ * plus flag lines (`bare`, `detached`, `locked`, `prunable`).
+ */
+export function parseWorktreeList(porcelain: string, mainRoot: string): WorktreeInfo[] {
+  const main = resolve(mainRoot);
+  const result: WorktreeInfo[] = [];
+  let current: WorktreeInfo | null = null;
+  const flush = (): void => {
+    if (current) result.push(current);
+    current = null;
+  };
+  for (const line of porcelain.split("\n")) {
+    if (!line.trim()) {
+      flush();
+      continue;
+    }
+    const space = line.indexOf(" ");
+    const key = space >= 0 ? line.slice(0, space) : line;
+    const value = space >= 0 ? line.slice(space + 1).trim() : "";
+    if (key === "worktree") {
+      flush();
+      current = {
+        path: value,
+        head: null,
+        branch: null,
+        bare: false,
+        detached: false,
+        locked: false,
+        isMain: resolve(value) === main,
+      };
+    } else if (!current) {
+      continue;
+    } else if (key === "HEAD") {
+      current.head = value ? value.slice(0, 12) : null;
+    } else if (key === "branch") {
+      current.branch = value.replace(/^refs\/heads\//, "") || null;
+    } else if (key === "bare") {
+      current.bare = true;
+    } else if (key === "detached") {
+      current.detached = true;
+    } else if (key === "locked") {
+      current.locked = true;
+    }
+  }
+  flush();
+  return result;
+}
+
+export interface CreateWorktreeInput {
+  /** Task slug (see worktreeSlug); also names the directory. */
+  slug: string;
+  /** Branch to create/check out. Defaults to `jin/<slug>` (created new). */
+  branch?: string;
+  /** Start point for a new branch. Defaults to HEAD. */
+  baseRef?: string;
+  /** Check out an existing branch instead of creating one. */
+  existingBranch?: boolean;
+  /** Override the worktree base directory. Must stay outside the repo. */
+  baseDir?: string;
+}
+
+export class WorktreeService {
+  private readonly root: string;
+  private readonly run: GitRunner;
+
+  constructor(root: string, run: GitRunner = defaultGitRunner) {
+    this.root = resolve(root);
+    this.run = run;
+  }
+
+  private async git(args: string[]): Promise<GitRunResult> {
+    const result = await this.run(this.root, args);
+    if (result.code !== 0) {
+      throw new WorktreeError(
+        result.stderr.trim() || result.stdout.trim() || `git ${args[0]} failed`,
+        "git-failed",
+      );
+    }
+    return result;
+  }
+
+  async list(): Promise<WorktreeInfo[]> {
+    const { stdout } = await this.git(["worktree", "list", "--porcelain"]);
+    return parseWorktreeList(stdout, this.root);
+  }
+
+  /** Path a slug would occupy, without creating anything. */
+  pathFor(slug: string, baseDir?: string): string {
+    assertWorktreeSlug(slug);
+    const base = resolve(baseDir ?? defaultWorktreeBase(this.root));
+    if (isInside(this.root, base)) {
+      throw new WorktreeError(
+        `Worktree base ${base} is inside the repository; nested checkouts break scanning and git status.`,
+        "inside-repo",
+      );
+    }
+    return join(base, slug);
+  }
+
+  async create(input: CreateWorktreeInput): Promise<WorktreeInfo> {
+    const path = this.pathFor(input.slug, input.baseDir);
+    const branch = input.branch ?? worktreeBranch(input.slug);
+    if (!isValidBranchName(branch)) {
+      throw new WorktreeError(`Invalid branch name: ${branch}`, "invalid-branch");
+    }
+    if (existsSync(path)) {
+      throw new WorktreeError(`Worktree path already exists: ${path}`, "already-exists");
+    }
+    const existing = await this.list();
+    if (existing.some((entry) => resolve(entry.path) === path)) {
+      throw new WorktreeError(`Worktree already registered: ${path}`, "already-exists");
+    }
+    if (existing.some((entry) => entry.branch === branch)) {
+      throw new WorktreeError(
+        `Branch ${branch} is already checked out in another worktree.`,
+        "already-exists",
+      );
+    }
+    const args = input.existingBranch
+      ? ["worktree", "add", path, branch]
+      : ["worktree", "add", "-b", branch, path, input.baseRef ?? "HEAD"];
+    await this.git(args);
+    const created = (await this.list()).find((entry) => resolve(entry.path) === path);
+    return (
+      created ?? {
+        path,
+        head: null,
+        branch,
+        bare: false,
+        detached: false,
+        locked: false,
+        isMain: false,
+      }
+    );
+  }
+
+  /**
+   * Remove a worktree by path or slug. Refuses the main tree always and a
+   * dirty tree unless `force` — parallel work must never vanish silently.
+   * The branch is kept (merging/deleting it is a separate decision).
+   */
+  async remove(
+    pathOrSlug: string,
+    options: { force?: boolean; baseDir?: string } = {},
+  ): Promise<void> {
+    const path = SLUG_PATTERN.test(pathOrSlug)
+      ? this.pathFor(pathOrSlug, options.baseDir)
+      : resolve(pathOrSlug);
+    if (path === this.root) {
+      throw new WorktreeError("Refusing to remove the main worktree.", "is-main");
+    }
+    const entry = (await this.list()).find((item) => resolve(item.path) === path);
+    if (!entry) {
+      throw new WorktreeError(`No worktree registered at ${path}.`, "not-found");
+    }
+    if (entry.isMain) {
+      throw new WorktreeError("Refusing to remove the main worktree.", "is-main");
+    }
+    if (!options.force) {
+      const status = await this.run(path, ["status", "--porcelain"]);
+      if (status.code === 0 && status.stdout.trim()) {
+        throw new WorktreeError(
+          `Worktree ${path} has uncommitted changes; commit, stash, or force-remove.`,
+          "dirty",
+        );
+      }
+    }
+    await this.git(["worktree", "remove", ...(options.force ? ["--force"] : []), path]);
+  }
+
+  /** Drop registrations whose directories were deleted by hand. */
+  async prune(): Promise<void> {
+    await this.git(["worktree", "prune"]);
+  }
+}

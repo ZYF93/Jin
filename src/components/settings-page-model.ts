@@ -1,4 +1,5 @@
 import type { AppSettings, L0InputStrategy, SettingsPatch } from "../../shared/ipc";
+import { normalizeKeybindingOverrides } from "../../shared/keybindings";
 import type { SettingsTab } from "../state/useJin";
 
 /**
@@ -808,6 +809,9 @@ export function patchFromImportedConfig(raw: unknown): SettingsPatch | null {
     ...(str(identity.email) !== undefined ? { userEmail: str(identity.email) } : {}),
     ...(bool(ui.reduceMotion) !== undefined ? { reduceMotion: bool(ui.reduceMotion) } : {}),
     ...(num(ui.fontScale) !== undefined ? { uiFontScale: num(ui.fontScale) } : {}),
+    ...(typeof ui.keybindings === "object" && ui.keybindings !== null
+      ? { keybindings: normalizeKeybindingOverrides(ui.keybindings) }
+      : {}),
     ...(bool(updates.autoCheck) !== undefined ? { updateAutoCheck: bool(updates.autoCheck) } : {}),
     ...(str(updates.feedUrl) !== undefined ? { updateFeedUrl: str(updates.feedUrl) } : {}),
   };

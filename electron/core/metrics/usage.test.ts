@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { cachePath } from "../project/config";
-import { costOf, UsageLedger } from "./usage";
+import { cacheSavingsOf, costOf, UsageLedger } from "./usage";
 
 const roots: string[] = [];
 
@@ -41,6 +41,8 @@ describe("UsageLedger", () => {
       totalTokens: 1_501_000,
       costUsd: 9,
       pricedCalls: 1,
+      cachedPromptTokens: 0,
+      cacheWriteTokens: 0,
     });
 
     const reloaded = new UsageLedger(root);
@@ -98,5 +100,38 @@ describe("costOf", () => {
         { inputPerMillion: 1.5, outputPerMillion: 6 },
       ),
     ).toBe(4.5);
+  });
+});
+
+describe("prompt-cache accounting", () => {
+  it("bills cache reads at the cache rate when configured", () => {
+    const usage = { promptTokens: 1_000_000, completionTokens: 0, cachedPromptTokens: 800_000 };
+    const rates = { inputPerMillion: 5, outputPerMillion: 25, cacheReadPerMillion: 0.5 };
+    expect(costOf(usage, rates)).toBeCloseTo(1 + 0.4, 8);
+    expect(cacheSavingsOf(usage, rates)).toBeCloseTo(3.6, 8);
+  });
+
+  it("never invents a discount without a cache rate, but still tracks tokens", () => {
+    const root = tempRoot();
+    const ledger = new UsageLedger(root);
+    ledger.record(
+      "implement",
+      "model-a",
+      { promptTokens: 1000, completionTokens: 10, cachedPromptTokens: 900 },
+      { inputPerMillion: 5, outputPerMillion: 25 },
+    );
+    const totals = ledger.totals();
+    expect(totals.cachedPromptTokens).toBe(900);
+    expect(totals.costUsd).toBeCloseTo(0.005 + 0.00025, 8);
+    expect(new UsageLedger(root).totals().cachedPromptTokens).toBe(900);
+  });
+
+  it("clamps cache subsets to the prompt total", () => {
+    expect(
+      costOf(
+        { promptTokens: 100, completionTokens: 0, cachedPromptTokens: 500 },
+        { inputPerMillion: 10, outputPerMillion: 0, cacheReadPerMillion: 1 },
+      ),
+    ).toBeCloseTo(0.0001, 8);
   });
 });

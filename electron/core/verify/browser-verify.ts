@@ -1433,7 +1433,7 @@ async function createElectronDriver(options: BrowserDriverCreateOptions): Promis
       }
     },
     async setViewport(viewport): Promise<void> {
-      window.setContentSize(viewport.width, viewport.height);
+      if (!window.isDestroyed()) window.setContentSize(viewport.width, viewport.height);
     },
     click: (selector) => evaluate<BrowserActionResult>(buildClickScript(selector)),
     fill: (selector, value) => evaluate<BrowserActionResult>(buildFillScript(selector, value)),
@@ -1444,7 +1444,9 @@ async function createElectronDriver(options: BrowserDriverCreateOptions): Promis
       const image = await wc.capturePage();
       return image.toPNG();
     },
-    currentUrl: () => wc.getURL(),
+    // A destroyed window (app quitting mid-check) must read as "no URL",
+    // not throw "Object has been destroyed" over the check result.
+    currentUrl: () => (window.isDestroyed() || wc.isDestroyed() ? "" : wc.getURL()),
     onConsole: (listener) => consoleListeners.push(listener),
     onPageError: (listener) => pageErrorListeners.push(listener),
     onNetworkFailure: (listener) => networkListeners.push(listener),

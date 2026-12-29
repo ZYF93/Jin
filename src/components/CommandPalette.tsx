@@ -3,21 +3,32 @@ import {
   ArrowLeftRight,
   ChevronRight,
   Command,
+  Download,
   FileCode2,
   FolderOpen,
   FolderPlus,
   GitBranch,
   GitPullRequest,
+  History,
   Layers3,
   ListTree,
+  MoonStar,
   PanelLeft,
   RefreshCw,
   ScanSearch,
   Settings,
   ShieldCheck,
+  Square,
+  Undo2,
   XCircle,
 } from "lucide-react";
 import type { MessageKey } from "../../shared/i18n";
+import {
+  formatAccelerator,
+  matchesAccelerator,
+  resolveKeybindings,
+  type KeybindingCommand,
+} from "../../shared/keybindings";
 import { useLanguage, useT } from "../lib/i18n";
 import { isImeComposing, isReviewing } from "../lib/utils";
 import { useJin } from "../state/useJin";
@@ -26,10 +37,31 @@ interface PaletteCommand {
   id: string;
   group: MessageKey;
   label: MessageKey;
+  labelParams?: Record<string, string>;
   icon: typeof Command;
+  /** Registry command whose resolved binding is shown, when rebindable. */
+  binding?: KeybindingCommand;
   shortcut?: string;
+  keywords?: string;
   enabled: boolean;
   run: () => void;
+}
+
+function platform(): "darwin" | "other" {
+  return typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform)
+    ? "darwin"
+    : "other";
+}
+
+/** Subsequence fuzzy match: "opnprj" matches "Open project". */
+export function fuzzyMatch(needle: string, haystack: string): boolean {
+  if (!needle) return true;
+  let index = 0;
+  for (const char of haystack.toLowerCase()) {
+    if (char === needle[index]) index += 1;
+    if (index >= needle.length) return true;
+  }
+  return index >= needle.length;
 }
 
 export function CommandPalette() {
@@ -53,12 +85,20 @@ export function CommandPalette() {
   const openSettings = useJin((state) => state.openSettings);
   const toggleIntents = useJin((state) => state.toggleIntents);
   const saveSettings = useJin((state) => state.saveSettings);
+  const openNewWindow = useJin((state) => state.openNewWindow);
+  const exportDiagnostics = useJin((state) => state.exportDiagnostics);
+  const cancelAgent = useJin((state) => state.cancelAgent);
+  const undoImplementation = useJin((state) => state.undoImplementation);
+  const retrySemantic = useJin((state) => state.retrySemantic);
+  const checkForUpdates = useJin((state) => state.checkForUpdates);
 
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const hasProject = Boolean(app?.project);
+  const bindings = resolveKeybindings(app?.settings.ui.keybindings);
+  const agentBusy = Boolean(app && app.agent.phase !== "idle" && app.agent.phase !== "error");
   const proposal = app?.proposal ?? null;
   const reviewing = isReviewing(proposal);
   const l0Ids = useMemo(
@@ -80,7 +120,7 @@ export function CommandPalette() {
         group: "command.group.project",
         label: "command.openProject",
         icon: FolderOpen,
-        shortcut: "Ctrl/Cmd O",
+        binding: "openProject",
         enabled: true,
         run: run(() => void openProject()),
       },
@@ -89,7 +129,7 @@ export function CommandPalette() {
         group: "command.group.project",
         label: "command.newProject",
         icon: FolderPlus,
-        shortcut: "Ctrl/Cmd Shift N",
+        binding: "newProject",
         enabled: true,
         run: run(() => void createProject()),
       },
@@ -97,6 +137,7 @@ export function CommandPalette() {
         id: "close-project",
         group: "command.group.project",
         label: "command.closeProject",
+        binding: "closeProject",
         icon: XCircle,
         enabled: hasProject,
         run: run(() => void closeProject()),
@@ -106,7 +147,7 @@ export function CommandPalette() {
         group: "command.group.project",
         label: "command.scan",
         icon: ScanSearch,
-        shortcut: "Ctrl/Cmd Shift S",
+        binding: "scan",
         enabled: hasProject && !reviewing,
         run: run(() => void scan()),
       },
@@ -169,7 +210,7 @@ export function CommandPalette() {
         group: "command.group.review",
         label: "command.approve",
         icon: ShieldCheck,
-        shortcut: "Ctrl/Cmd Shift Enter",
+        binding: "approve",
         enabled: proposal?.status === "in_review",
         run: run(() => void approveProposal()),
       },
@@ -177,6 +218,7 @@ export function CommandPalette() {
         id: "reject",
         group: "command.group.review",
         label: "command.reject",
+        binding: "reject",
         icon: XCircle,
         enabled: reviewing,
         run: run(() => void rejectProposal()),
@@ -202,7 +244,7 @@ export function CommandPalette() {
         group: "command.group.view",
         label: "command.toggleIntents",
         icon: PanelLeft,
-        shortcut: "Ctrl/Cmd Alt I",
+        binding: "toggleIntents",
         enabled: hasProject,
         run: run(() => toggleIntents()),
       },
@@ -211,9 +253,88 @@ export function CommandPalette() {
         group: "command.group.preferences",
         label: "command.settings",
         icon: Settings,
-        shortcut: "Ctrl/Cmd ,",
+        binding: "settings",
         enabled: true,
         run: run(() => openSettings("general")),
+      },
+      {
+        id: "new-window",
+        group: "command.group.project",
+        label: "command.newWindow",
+        icon: FolderPlus,
+        binding: "newWindow",
+        keywords: "window parallel project 窗口 并行",
+        enabled: true,
+        run: run(() => void openNewWindow()),
+      },
+      ...(app?.recentProjects ?? [])
+        .filter((project) => project.path !== app?.project?.root)
+        .slice(0, 5)
+        .map((project): PaletteCommand => ({
+          id: `recent-${project.path}`,
+          group: "command.group.recent",
+          label: "command.recentProject",
+          labelParams: { name: project.name },
+          icon: History,
+          keywords: project.path,
+          enabled: true,
+          run: run(() => void openProject(project.path)),
+        })),
+      {
+        id: "cancel-agent",
+        group: "command.group.review",
+        label: "command.cancelAgent",
+        icon: Square,
+        keywords: "stop cancel 停止 取消",
+        enabled: agentBusy,
+        run: run(() => void cancelAgent()),
+      },
+      {
+        id: "undo-implementation",
+        group: "command.group.review",
+        label: "command.undoImplementation",
+        icon: Undo2,
+        keywords: "undo rollback 撤销 回滚",
+        enabled: hasProject && !reviewing,
+        run: run(() => void undoImplementation()),
+      },
+      {
+        id: "retry-semantic",
+        group: "command.group.project",
+        label: "command.retrySemantic",
+        icon: RefreshCw,
+        keywords: "semantic retry 语义 重试",
+        enabled: hasProject && !reviewing,
+        run: run(() => void retrySemantic()),
+      },
+      {
+        id: "toggle-theme",
+        group: "command.group.preferences",
+        label: "command.toggleTheme",
+        icon: MoonStar,
+        keywords: "theme dark light 主题 深色 浅色",
+        enabled: true,
+        run: run(() => {
+          void saveSettings({ theme: app?.settings.theme === "dark" ? "light" : "dark" });
+        }),
+      },
+      {
+        id: "check-updates",
+        group: "command.group.preferences",
+        label: "command.checkUpdates",
+        icon: RefreshCw,
+        keywords: "update version 更新 版本",
+        enabled: true,
+        run: run(() => void checkForUpdates()),
+      },
+      {
+        id: "export-diagnostics",
+        group: "command.group.preferences",
+        label: "command.exportDiagnostics",
+        icon: Download,
+        keywords: "diagnostics crash log 诊断 崩溃 日志",
+        enabled: true,
+        run: run(() => void exportDiagnostics()),
       },
       {
         id: "language",
@@ -228,7 +349,17 @@ export function CommandPalette() {
       },
     ];
   }, [
+    agentBusy,
+    app?.project?.root,
+    app?.recentProjects,
+    app?.settings.theme,
     approveProposal,
+    cancelAgent,
+    checkForUpdates,
+    exportDiagnostics,
+    openNewWindow,
+    retrySemantic,
+    undoImplementation,
     closeProject,
     collapseAllL0,
     createProject,
@@ -256,7 +387,8 @@ export function CommandPalette() {
     return commands.filter((command) => {
       if (!command.enabled) return false;
       if (!needle) return true;
-      return t(command.label).toLowerCase().includes(needle);
+      const haystack = `${t(command.label, command.labelParams)} ${command.keywords ?? ""} ${command.id}`;
+      return haystack.toLowerCase().includes(needle) || fuzzyMatch(needle, haystack);
     });
   }, [commands, query, t]);
 
@@ -272,7 +404,13 @@ export function CommandPalette() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+      if (
+        matchesAccelerator(
+          event,
+          resolveKeybindings(useJin.getState().app?.settings.ui.keybindings).commandPalette,
+          platform(),
+        )
+      ) {
         event.preventDefault();
         setOpen(!useJin.getState().commandOpen);
         return;
@@ -336,10 +474,16 @@ export function CommandPalette() {
             onChange={(event) => setQuery(event.target.value)}
             placeholder={t("command.placeholder")}
             aria-label={t("command.title")}
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="command-palette-list"
+            aria-activedescendant={
+              filtered[active] ? `command-palette-${filtered[active].id}` : undefined
+            }
           />
           <span className="kbd">Esc</span>
         </div>
-        <div className="max-h-[52vh] overflow-y-auto p-2">
+        <div className="max-h-[52vh] overflow-y-auto p-2" role="listbox" id="command-palette-list">
           {filtered.length === 0 ? (
             <div className="px-3 py-6 text-center text-[12px] text-[var(--muted)]">
               {t("command.noResults")}
@@ -357,6 +501,9 @@ export function CommandPalette() {
                     </div>
                   ) : null}
                   <button
+                    id={`command-palette-${command.id}`}
+                    role="option"
+                    aria-selected={index === active}
                     className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] transition-colors ${
                       index === active
                         ? "bg-[var(--accent-soft)] text-[var(--text)]"
@@ -366,8 +513,12 @@ export function CommandPalette() {
                     onClick={command.run}
                   >
                     <Icon size={14} className="shrink-0 text-[var(--accent)]" />
-                    <span className="flex-1">{t(command.label)}</span>
-                    {command.shortcut ? (
+                    <span className="flex-1">{t(command.label, command.labelParams)}</span>
+                    {command.binding && bindings[command.binding] ? (
+                      <span className="font-mono-ui text-[11px] text-[var(--faint)]">
+                        {formatAccelerator(bindings[command.binding], platform())}
+                      </span>
+                    ) : command.shortcut ? (
                       <span className="font-mono-ui text-[11px] text-[var(--faint)]">
                         {command.shortcut}
                       </span>

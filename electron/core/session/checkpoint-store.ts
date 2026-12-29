@@ -30,11 +30,12 @@ import { backupCorruptFile } from "../corrupt-backup";
  * Corrupt treatment follows retained.json: back the original up to
  * `checkpoints.json.corrupt-<ts>.bak`, warn, and refuse to overwrite it.
  *
- * Note the hash points at a dangling `git stash create` commit. Nothing
- * here pins it with a ref (that would write into the user's repository
- * namespace), so an aggressive `git gc --prune=now` can still collect
- * the object; restore then fails and undo/rollback report it instead of
- * pretending the code was rolled back.
+ * Note the hash points at a checkpoint commit pinned under
+ * `refs/jin/checkpoints/<hash>` (see agent/checkpoint.ts), so `git gc`
+ * cannot collect it while the entry lives. Legacy entries may point at
+ * an unpinned `git stash create` commit that gc already collected;
+ * restore then fails and undo/rollback report it instead of pretending
+ * the code was rolled back.
  */
 
 export const CHECKPOINTS_FILE = "checkpoints.json";

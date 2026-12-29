@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { isValidBranchName } from "../../../shared/git";
+import { translate, type Language, type MessageKey } from "../../../shared/i18n";
 import type {
   GitActionResult,
   GitBranch,
@@ -47,16 +48,12 @@ export function classifyGitFailure(
   return hasGitDir ? "corrupt" : "error";
 }
 
-const GIT_FAILURE_MESSAGES: Record<GitErrorKind, string> = {
-  "not-repo": "This folder is not a Git repository.",
-  "git-missing": "Git is not installed or not on PATH. Install Git, then refresh.",
-  ownership:
-    "Git refuses this repository because its owner differs (dubious ownership). " +
-    "Fix the folder ownership or add it to git's safe.directory, then refresh. Jin will not change that for you.",
-  corrupt:
-    "A .git directory exists but Git cannot read it (corrupt or incomplete repository). " +
-    "Repair or restore .git from a backup; Jin will not reinitialize over it.",
-  error: "Git failed to read this folder.",
+const GIT_FAILURE_KEYS: Record<GitErrorKind, MessageKey> = {
+  "not-repo": "git.failure.notRepo",
+  "git-missing": "git.failure.missing",
+  ownership: "git.failure.ownership",
+  corrupt: "git.failure.corrupt",
+  error: "git.failure.error",
 };
 
 export class GitError extends Error {
@@ -224,7 +221,10 @@ function parsePorcelain(
   };
 }
 
-export async function gitStatus(projectRoot: string): Promise<GitStatus> {
+export async function gitStatus(
+  projectRoot: string,
+  language: Language = "en",
+): Promise<GitStatus> {
   const top = await run(projectRoot, ["rev-parse", "--show-toplevel"], {
     allowFailure: true,
   });
@@ -249,7 +249,7 @@ export async function gitStatus(projectRoot: string): Promise<GitStatus> {
       untracked: [],
       conflicted: [],
       remotes: [],
-      message: `${GIT_FAILURE_MESSAGES[errorKind]}${top.stderr.trim() ? ` (${top.stderr.trim()})` : ""}`,
+      message: `${translate(language, GIT_FAILURE_KEYS[errorKind])}${top.stderr.trim() ? ` (${top.stderr.trim()})` : ""}`,
     };
   }
   const root = top.stdout.trim();
@@ -283,16 +283,24 @@ export async function gitStatus(projectRoot: string): Promise<GitStatus> {
  * other failure kind — initializing over a corrupt repo or past an
  * ownership refusal would destroy the evidence the user needs.
  */
-export async function gitInit(projectRoot: string): Promise<GitActionResult> {
-  const before = await gitStatus(projectRoot);
-  if (before.isRepo) return { status: before, message: "Already a Git repository." };
+export async function gitInit(
+  projectRoot: string,
+  language: Language = "en",
+): Promise<GitActionResult> {
+  const before = await gitStatus(projectRoot, language);
+  if (before.isRepo) return { status: before, message: translate(language, "git.alreadyRepo") };
   if (before.errorKind !== "not-repo") {
     throw new GitError(
-      `Refusing to run git init: ${before.message ?? before.errorKind ?? "unknown Git failure"}`,
+      translate(language, "git.initRefused", {
+        message: before.message ?? before.errorKind ?? "unknown Git failure",
+      }),
     );
   }
   await run(projectRoot, ["init"]);
-  return { status: await gitStatus(projectRoot), message: "Initialized Git repository." };
+  return {
+    status: await gitStatus(projectRoot, language),
+    message: translate(language, "git.initialized"),
+  };
 }
 
 async function hasHead(root: string): Promise<boolean> {

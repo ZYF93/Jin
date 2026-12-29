@@ -36,6 +36,7 @@ export async function collectLspFacts(
   const deadline = Date.now() + (options.timeoutMs ?? 15_000);
   const symbols: LspFactSymbol[] = [];
   const diagnostics: LspFactDiagnostic[] = [];
+  const diagnosticFiles = new Set<string>();
   const servers: LspServerFacts[] = [];
 
   for (const status of statuses) {
@@ -79,6 +80,7 @@ export async function collectLspFacts(
         const found = client.currentDiagnostics();
         diagnostics.push(...found);
         diagnosticCount = found.length;
+        for (const file of client.diagnosticFiles()) diagnosticFiles.add(file);
       }
     } catch (startError) {
       error = startError instanceof Error ? startError.message : String(startError);
@@ -99,5 +101,31 @@ export async function collectLspFacts(
     diagnostics,
     servers,
     collectedAt: new Date().toISOString(),
+    diagnosticFiles: [...diagnosticFiles],
+  };
+}
+
+/**
+ * Diagnostics-only collection for a specific file set (e.g. the files an
+ * implementation just changed, inside its isolated workspace). Reuses the
+ * facts collector so server detection/timeouts behave identically; symbols
+ * are discarded. The returned diagnosticFiles set is the coverage proof
+ * the diagnostic gate needs before it may block on a new error.
+ */
+export async function collectDiagnosticsForFiles(
+  root: string,
+  files: readonly string[],
+  statuses: readonly LspStatus[],
+  options: CollectLspFactsOptions = {},
+): Promise<{ diagnostics: LspFactDiagnostic[]; diagnosticFiles: string[] }> {
+  const facts = await collectLspFacts(root, files, statuses, {
+    maxFilesPerServer: options.maxFilesPerServer ?? 60,
+    timeoutMs: options.timeoutMs ?? 9000,
+    signal: options.signal,
+    specs: options.specs,
+  });
+  return {
+    diagnostics: facts.diagnostics,
+    diagnosticFiles: facts.diagnosticFiles ?? [],
   };
 }

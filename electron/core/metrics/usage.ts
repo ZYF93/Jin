@@ -7,11 +7,18 @@ import { cachePath } from "../project/config";
 export type UsageSource = "plan" | "semantic" | "implement" | "eko" | "readonly";
 
 export interface ProviderTokenUsage {
+  /** Total prompt tokens, including prompt-cache reads/writes. */
   promptTokens: number;
   completionTokens: number;
+  /** Subset of promptTokens served from prompt cache, when reported. */
+  cachedPromptTokens?: number;
+  /** Subset of promptTokens written to prompt cache, when reported. */
+  cacheWriteTokens?: number;
 }
 
 export interface UsageEntry extends ProviderTokenUsage {
+  cachedPromptTokens: number;
+  cacheWriteTokens: number;
   id: string;
   at: string;
   source: UsageSource;
@@ -23,6 +30,14 @@ export interface UsageEntry extends ProviderTokenUsage {
 export interface PriceRates {
   inputPerMillion: number;
   outputPerMillion: number;
+  /**
+   * USD per million cache-read prompt tokens. When unset, cached tokens are
+   * billed at the full input rate (conservative: never invent a discount the
+   * provider may not grant) but still tracked separately.
+   */
+  cacheReadPerMillion?: number;
+  /** USD per million cache-write prompt tokens; unset = input rate. */
+  cacheWritePerMillion?: number;
 }
 
 const FILE = "usage.json";
@@ -39,10 +54,38 @@ function rate(value: unknown): number {
 export function costOf(usage: ProviderTokenUsage, rates: PriceRates): number {
   const input = counter(usage.promptTokens);
   const output = counter(usage.completionTokens);
+  // Cache reads/writes are subsets of the prompt total; clamp so a provider
+  // reporting them outside the total can never double-bill or go negative.
+  const cacheRead = Math.min(input, counter(usage.cachedPromptTokens));
+  const cacheWrite = Math.min(input - cacheRead, counter(usage.cacheWriteTokens));
+  const uncached = input - cacheRead - cacheWrite;
+  const cacheReadRate =
+    rates.cacheReadPerMillion !== undefined
+      ? rate(rates.cacheReadPerMillion)
+      : rate(rates.inputPerMillion);
+  const cacheWriteRate =
+    rates.cacheWritePerMillion !== undefined
+      ? rate(rates.cacheWritePerMillion)
+      : rate(rates.inputPerMillion);
   const cost =
-    (input / 1_000_000) * rate(rates.inputPerMillion) +
+    (uncached / 1_000_000) * rate(rates.inputPerMillion) +
+    (cacheRead / 1_000_000) * cacheReadRate +
+    (cacheWrite / 1_000_000) * cacheWriteRate +
     (output / 1_000_000) * rate(rates.outputPerMillion);
   return Math.round(cost * 1e8) / 1e8;
+}
+
+/**
+ * USD saved by prompt-cache reads versus billing them at the input rate.
+ * Zero when no cache rate is configured — savings are never invented.
+ */
+export function cacheSavingsOf(usage: ProviderTokenUsage, rates: PriceRates): number {
+  if (rates.cacheReadPerMillion === undefined) return 0;
+  const cacheRead = Math.min(counter(usage.promptTokens), counter(usage.cachedPromptTokens));
+  const saved =
+    (cacheRead / 1_000_000) *
+    Math.max(0, rate(rates.inputPerMillion) - rate(rates.cacheReadPerMillion));
+  return Math.round(saved * 1e8) / 1e8;
 }
 
 function isEntry(value: unknown): value is UsageEntry {
@@ -90,7 +133,14 @@ export class UsageLedger {
       if (typeof parsed !== "object" || parsed === null) return;
       const entries = (parsed as { entries?: unknown }).entries;
       if (!Array.isArray(entries)) return;
-      this.entries = entries.filter(isEntry).slice(-MAX_ENTRIES);
+      this.entries = entries
+        .filter(isEntry)
+        .map((entry) => ({
+          ...entry,
+          cachedPromptTokens: counter(entry.cachedPromptTokens),
+          cacheWriteTokens: counter(entry.cacheWriteTokens),
+        }))
+        .slice(-MAX_ENTRIES);
     } catch {
       // A corrupt telemetry cache must never prevent a project from opening.
       this.entries = [];
@@ -114,6 +164,11 @@ export class UsageLedger {
     const priced =
       (promptTokens > 0 && rate(rates.inputPerMillion) > 0) ||
       (completionTokens > 0 && rate(rates.outputPerMillion) > 0);
+    const cachedPromptTokens = Math.min(promptTokens, counter(usage.cachedPromptTokens));
+    const cacheWriteTokens = Math.min(
+      promptTokens - cachedPromptTokens,
+      counter(usage.cacheWriteTokens),
+    );
     this.entries.push({
       id: ulid(),
       at: new Date().toISOString(),
@@ -121,7 +176,12 @@ export class UsageLedger {
       model,
       promptTokens,
       completionTokens,
-      costUsd: costOf({ promptTokens, completionTokens }, rates),
+      cachedPromptTokens,
+      cacheWriteTokens,
+      costUsd: costOf(
+        { promptTokens, completionTokens, cachedPromptTokens, cacheWriteTokens },
+        rates,
+      ),
       priced,
     });
     if (this.entries.length > MAX_ENTRIES) {
@@ -138,10 +198,14 @@ export class UsageLedger {
       totalTokens: 0,
       costUsd: 0,
       pricedCalls: 0,
+      cachedPromptTokens: 0,
+      cacheWriteTokens: 0,
     };
     for (const entry of this.entries) {
       totals.promptTokens += entry.promptTokens;
       totals.completionTokens += entry.completionTokens;
+      totals.cachedPromptTokens = (totals.cachedPromptTokens ?? 0) + entry.cachedPromptTokens;
+      totals.cacheWriteTokens = (totals.cacheWriteTokens ?? 0) + entry.cacheWriteTokens;
       totals.costUsd += entry.costUsd;
       if (entry.priced) totals.pricedCalls += 1;
     }

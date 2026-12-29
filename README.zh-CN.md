@@ -72,7 +72,7 @@ Jin 把顺序反过来：你审的是**意图和影响面**，不是 800 行 dif
 
 **Jin 适合**改动大到 diff 读不下去的场景：跨模块重构、功能开发、改错成本高的生产代码。如果你想在"怎么写"之前先批准"改什么"，这就是你要的工具。
 
-**Jin 不适合**一次性脚本、demo 和快速原型——一个小修补不值得走提案流程。也诚实说明当前局限：目前还没有真正的 OS 沙箱——可选开启的受限执行（环境白名单并剥离疑似密钥变量、尽力而为的禁网络与 workspace 外写入阻止：Linux `unshare` mount namespace/`bwrap` 只读 bind、macOS `sandbox-exec` 写入白名单、Windows 无（只能检测）、执行后区内写入范围检测；读不限制）只是在白名单 + 审计之上的第一步，不是完整隔离，验收裁判目前仍是模型，版本还是 0.2.x。完整情况见 [docs/overview.zh-CN.md](docs/overview.zh-CN.md)。
+**Jin 不适合**一次性脚本、demo 和快速原型——一个小修补不值得走提案流程。也诚实说明当前局限：目前还没有真正的 OS 沙箱——可选开启的受限执行（环境白名单并剥离疑似密钥变量、尽力而为的禁网络与 workspace 外写入阻止：Linux `unshare` mount namespace/`bwrap` 只读 bind、macOS `sandbox-exec` 写入白名单、Windows 无（只能检测）、执行后区内写入范围检测；读不限制）只是在白名单 + 审计之上的第一步，不是完整隔离，验收裁判目前仍是模型，版本还是 0.3.x。完整情况见 [docs/overview.zh-CN.md](docs/overview.zh-CN.md)。
 
 ## Jin 能做什么
 
@@ -219,6 +219,8 @@ pnpm test --run
 pnpm build:app          # 编译渲染进程、Electron 主进程和 preload
 pnpm pack:dir           # 为当前平台生成未安装的桌面应用目录
 pnpm dist               # 生成当前平台的安装包
+pnpm verify:electron    # 真 Electron 前端验收（无显示时走 xvfb）
+pnpm check:readme-numbers # 校验下方数字/版本与代码树是否漂移
 ```
 
 仓库带 pre-commit hook（`.vite-hooks/pre-commit`，`vp install` 时经 `prepare` 脚本自动安装）：先对暂存的代码文件自动格式化与自动修复（`vp fmt`、`vp lint --fix`），再以 `--max-warnings 0` 复查，自动修复不了的问题直接拦住提交，不再拖到 CI 才失败。单次绕过用 `git commit --no-verify`；CI 仍是最终门，继续强制零警告。
@@ -227,7 +229,9 @@ pnpm dist               # 生成当前平台的安装包
 
 基于 LSP 的符号发现依赖用户环境中安装的语言服务器。没有语言服务器时，架构扫描仍可运行，但对应语言的符号跳转和诊断会受限。
 
-顺带一提：Electron 主进程、React 渲染层与共享 IPC 层合计约 66,000 行 TypeScript，92 个测试文件、884 个测试，三平台桌面打包（Windows / macOS / Linux）。
+`pnpm verify:electron` 会启动仓库自带的 Electron 二进制（无显示环境下经 `xvfb-run`），对夹具项目（或用 `--project <root>` 对真实项目）实跑隐藏窗口前端验收：截图、DOM/console/网络采集、登录态注入、pixel baseline 记录与比对。pixel baseline 默认放在 `.jin/frontend-verify-baselines/`，只在显式更新时写入（`JIN_UPDATE_PIXEL_BASELINES=1` 或 `--update-baselines`），验收运行本身绝不自动生成 baseline。
+
+顺带一提：Electron 主进程、React 渲染层与共享 IPC 层合计约 77,000 行 TypeScript，118 个测试文件、1077 个测试，三平台桌面打包（Windows / macOS / Linux）。
 
 ## 发布
 

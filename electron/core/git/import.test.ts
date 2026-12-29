@@ -1,0 +1,94 @@
+import { describe, expect, it } from "vite-plus/test";
+import {
+  extractChecklist,
+  importWorkItem,
+  intentDraftFromImport,
+  parseIssueRef,
+  type ImportFetcher,
+} from "./import";
+
+describe("parseIssueRef", () => {
+  it("parses URLs and shorthand", () => {
+    expect(parseIssueRef("https://github.com/ZYF93/Jin/issues/12")).toEqual({
+      owner: "ZYF93",
+      repo: "Jin",
+      number: 12,
+      kind: "issue",
+    });
+    expect(parseIssueRef("https://github.com/ZYF93/Jin/pull/34/files")).toMatchObject({
+      number: 34,
+      kind: "pull",
+    });
+    expect(parseIssueRef("ZYF93/Jin#7")).toMatchObject({ number: 7, kind: "issue" });
+  });
+
+  it("rejects unresolvable references", () => {
+    expect(() => parseIssueRef("#12")).toThrow();
+    expect(() => parseIssueRef("https://example.com/a/b/issues/1")).toThrow();
+    expect(() => parseIssueRef("owner/repo#0")).toThrow();
+  });
+});
+
+describe("extractChecklist", () => {
+  it("splits open and done items", () => {
+    const { open, done } = extractChecklist(
+      "- [ ] first\n- [x] second\n* [ ]  third   item \nplain text",
+    );
+    expect(open).toEqual(["first", "third item"]);
+    expect(done).toEqual(["second"]);
+  });
+});
+
+describe("importWorkItem", () => {
+  const issuePayload = {
+    title: "Login redirect loops",
+    body: "Steps...\n- [ ] no loop on refresh\n- [x] repro confirmed",
+    state: "open",
+    labels: [{ name: "bug" }, "auth"],
+    user: { login: "someone" },
+    html_url: "https://github.com/o/r/issues/3",
+  };
+
+  it("imports an issue and drafts an intent with checklist acceptance", async () => {
+    const fetcher: ImportFetcher = async () => ({ status: 200, json: issuePayload });
+    const item = await importWorkItem("o/r#3", { fetcher });
+    expect(item.labels).toEqual(["bug", "auth"]);
+    expect(item.acceptance).toEqual(["no loop on refresh"]);
+    const draft = intentDraftFromImport(item);
+    expect(draft.title).toBe("Login redirect loops");
+    expect(draft.acceptance).toEqual(["no loop on refresh"]);
+    expect(draft.goal).toContain("Imported from o/r#3");
+    expect(draft.goal).toContain("repro confirmed");
+  });
+
+  it("imports a PR with changed files bounding the task scope", async () => {
+    const fetcher: ImportFetcher = async (url) =>
+      url.includes("/files")
+        ? { status: 200, json: [{ filename: "src/a.ts" }, { filename: "src/b.ts" }] }
+        : {
+            status: 200,
+            json: {
+              title: "Fix redirect",
+              body: "",
+              state: "open",
+              labels: [],
+              user: { login: "dev" },
+              head: { ref: "fix-redirect" },
+              base: { ref: "main" },
+              draft: false,
+            },
+          };
+    const item = await importWorkItem("https://github.com/o/r/pull/9", { fetcher });
+    expect(item.pull).toMatchObject({
+      headBranch: "fix-redirect",
+      baseBranch: "main",
+      changedFiles: ["src/a.ts", "src/b.ts"],
+    });
+    expect(intentDraftFromImport(item).tasks[0].files).toEqual(["src/a.ts", "src/b.ts"]);
+  });
+
+  it("fails explicitly on 404 instead of drafting an empty intent", async () => {
+    const fetcher: ImportFetcher = async () => ({ status: 404, json: null });
+    await expect(importWorkItem("o/r#99", { fetcher })).rejects.toThrow(/not found/);
+  });
+});

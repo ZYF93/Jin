@@ -1,6 +1,7 @@
 import {
   app,
   BrowserWindow,
+  crashReporter,
   dialog,
   ipcMain,
   Menu,
@@ -12,7 +13,8 @@ import {
   type MenuItemConstructorOptions,
   type OpenDialogOptions,
 } from "electron";
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -77,6 +79,9 @@ import {
   NoStandaloneServerError,
 } from "./core/lsp/marketplace";
 import { SettingsStore } from "./core/settings/app-settings";
+import { WindowSessionRegistry } from "./core/window-registry";
+import { buildDiagnosticsBundle, diagnosticsFileName } from "./core/diagnostics/diagnostics";
+import { resolveKeybindings } from "../shared/keybindings";
 import { UpdateService } from "./core/update/update-service";
 import { currentLlmLogPath, initLlmLog, llmLogDir } from "./core/log/llm-log";
 import {
@@ -106,6 +111,14 @@ import {
 } from "./core/git/service";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
+
+// Local crash dumps only (batch 17): never uploaded; the diagnostics
+// bundle inventories them so a user can attach them to a bug report.
+try {
+  crashReporter.start({ uploadToServer: false, compress: true });
+} catch {
+  // Crash reporting must never block startup.
+}
 
 // Opt-in CDP access for development and UI smoke tests. Never enabled by default.
 const debugPort = process.env.JIN_DEBUG_PORT;
@@ -139,12 +152,44 @@ const BUILTIN_TOOLS = [
   "skill.read",
 ];
 
-let mainWindow: BrowserWindow | null = null;
+/** All live windows by BrowserWindow id (batch 18 multi-window). */
+const windows = new Map<number, BrowserWindow>();
+/** One project session per window; one window per project root. */
+const sessionRegistry = new WindowSessionRegistry<ProjectSession>();
+/**
+ * Window context for the current IPC/menu call. IPC handlers are wrapped
+ * so every handler (including after awaits) resolves its own window's
+ * session; menu/dialog code falls back to the focused window.
+ */
+const windowContext = new AsyncLocalStorage<{ windowId: number }>();
+
+function currentWindowId(): number | null {
+  const fromContext = windowContext.getStore()?.windowId;
+  if (fromContext !== undefined && windows.has(fromContext)) return fromContext;
+  const focused = BrowserWindow.getFocusedWindow();
+  if (focused && windows.has(focused.id)) return focused.id;
+  const first = windows.keys().next();
+  return first.done ? null : first.value;
+}
+
+function currentWindow(): BrowserWindow | null {
+  const id = currentWindowId();
+  return id === null ? null : (windows.get(id) ?? null);
+}
+
+/** Session of the current window (parallel sessions live in other windows). */
+function activeSession(): ProjectSession | null {
+  const id = currentWindowId();
+  return id === null ? null : sessionRegistry.sessionForWindow(id);
+}
+
+function runInWindow<T>(windowId: number, fn: () => T): T {
+  return windowContext.run({ windowId }, fn);
+}
 let appDatabase: AppDatabase | null = null;
 let settingsStore: SettingsStore | null = null;
 let lspMarketplace: LspMarketplace | null = null;
 let updateService: UpdateService | null = null;
-let activeSession: ProjectSession | null = null;
 let applicationInitialized = false;
 /** Monotonic sequence stamped on every project event sent to the renderer. */
 let eventSeq = 0;
@@ -221,7 +266,7 @@ function emptySettings(): AppSettings {
       scanProgressTokens: true,
     },
     identity: { actorId: "user:uninitialized", name: t("common.jinUser"), email: "" },
-    ui: { reduceMotion: false, fontScale: 1 },
+    ui: { reduceMotion: false, fontScale: 1, keybindings: {} },
     updates: { autoCheck: true, feedUrl: "" },
   };
 }
@@ -303,11 +348,14 @@ function emptyState(): AppState {
 }
 
 function sessionState(): AppState {
-  return activeSession ? activeSession.getState() : emptyState();
+  const session = activeSession();
+  return session ? session.getState() : emptyState();
 }
 
-function sendEvent(event: JinEvent): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
+function sendEvent(event: JinEvent, windowId?: number): void {
+  const targetId = windowId ?? currentWindowId();
+  const win = targetId === null ? null : windows.get(targetId);
+  if (!win || win.isDestroyed()) return;
   // Stamp project events with a global monotonic seq (+ projectRoot when the
   // session did not already stamp it) so the renderer can drop expired or
   // previous-project events after a switch.
@@ -319,27 +367,43 @@ function sendEvent(event: JinEvent): void {
     event.type === "chat-delete"
   ) {
     eventSeq += 1;
-    const projectRoot = event.projectRoot ?? activeSession?.root;
-    mainWindow.webContents.send(IPC_CHANNELS.event, {
+    const session = targetId === null ? null : sessionRegistry.sessionForWindow(targetId);
+    const projectRoot = event.projectRoot ?? session?.root;
+    win.webContents.send(IPC_CHANNELS.event, {
       ...event,
       ...(projectRoot ? { projectRoot } : {}),
       seq: eventSeq,
     });
     return;
   }
-  mainWindow.webContents.send(IPC_CHANNELS.event, event);
+  win.webContents.send(IPC_CHANNELS.event, event);
+}
+
+/** App-level events (updates, settings-driven state) go to every window. */
+function broadcastEvent(event: JinEvent): void {
+  for (const windowId of windows.keys()) sendEvent(event, windowId);
 }
 
 function broadcastState(): void {
-  // Through the session when one is open so the emitted-state version and
+  // Through each session when one is open so the emitted-state version and
   // domain-patch base stay in sync; the empty state has no session base.
-  if (activeSession) activeSession.emitFullState();
-  else sendEvent({ type: "state", state: sessionState() });
+  for (const windowId of windows.keys()) {
+    runInWindow(windowId, () => {
+      const session = activeSession();
+      if (session) session.emitFullState();
+      else sendEvent({ type: "state", state: sessionState() }, windowId);
+    });
+  }
+  if (windows.size === 0) {
+    const session = activeSession();
+    if (session) session.emitFullState();
+  }
 }
 
 function requireSession(): ProjectSession {
-  if (!activeSession) throw new Error(t("error.openProjectFirst"));
-  return activeSession;
+  const session = activeSession();
+  if (!session) throw new Error(t("error.openProjectFirst"));
+  return session;
 }
 
 function requireSettings(): SettingsStore {
@@ -369,11 +433,13 @@ function applyNativeTheme(theme: AppSettings["theme"]): void {
 }
 
 function showMessage(options: MessageBoxOptions) {
-  return mainWindow ? dialog.showMessageBox(mainWindow, options) : dialog.showMessageBox(options);
+  const win = currentWindow();
+  return win ? dialog.showMessageBox(win, options) : dialog.showMessageBox(options);
 }
 
 function showOpenDialog(options: OpenDialogOptions) {
-  return mainWindow ? dialog.showOpenDialog(mainWindow, options) : dialog.showOpenDialog(options);
+  const win = currentWindow();
+  return win ? dialog.showOpenDialog(win, options) : dialog.showOpenDialog(options);
 }
 
 async function pickProjectDirectory(title: string): Promise<string | null> {
@@ -418,10 +484,24 @@ async function openProjectPath(
   // deep inside init/session construction.
   preflightProjectPaths(root);
 
-  if (activeSession?.root === root) {
-    await activeSession.refresh();
+  const windowId = currentWindowId();
+  const current = activeSession();
+  if (current?.root === root) {
+    await current.refresh();
     broadcastState();
     return sessionState();
+  }
+  // Same project in another window: focus it instead of a second session
+  // over the same WAL/index (batch 18).
+  const ownerWindow = sessionRegistry.windowForRoot(root);
+  if (ownerWindow !== null && ownerWindow !== windowId) {
+    const owner = windows.get(ownerWindow);
+    if (owner && !owner.isDestroyed()) {
+      if (owner.isMinimized()) owner.restore();
+      owner.show();
+      owner.focus();
+      return sessionState();
+    }
   }
 
   if (!existsSync(configPath(root))) {
@@ -435,18 +515,20 @@ async function openProjectPath(
     initProject(root);
   }
 
-  const previous = activeSession;
+  const previous = current;
   let next: ProjectSession;
   try {
     next = new ProjectSession(root, {
       settings: requireSettings(),
       recentProjects,
-      // Seal the previous session's emit the moment a new session becomes
-      // active: only the active session may paint the UI, so a cancelled
-      // implementation in the old project cannot stream/state over the new
-      // one. (The session also seals itself on close().)
+      // Only the session registered for this window may paint its UI, so
+      // a cancelled implementation in the old project cannot stream/state
+      // over the new one, and parallel windows never cross-paint. (The
+      // session also seals itself on close().)
       emit: (event) => {
-        if (activeSession === next) sendEvent(event);
+        if (windowId !== null && sessionRegistry.sessionForWindow(windowId) === next) {
+          sendEvent(event, windowId);
+        }
       },
       globalRules: () => readGlobalAgentsMd(app.getPath("userData")),
       marketplace: requireMarketplace(),
@@ -478,16 +560,25 @@ async function openProjectPath(
     throw error;
   }
 
-  activeSession = next;
+  // Register before initialize so its progress events paint this window.
+  // The previous session is released (not closed) first; if initialize
+  // fails it is reattached untouched, matching the old rollback.
+  if (windowId !== null) {
+    sessionRegistry.release(windowId);
+    sessionRegistry.attach(windowId, next);
+  }
   try {
     await next.initialize();
   } catch (error) {
-    next.close();
-    activeSession = previous;
+    if (windowId !== null) {
+      sessionRegistry.detach(windowId);
+      if (previous) sessionRegistry.attach(windowId, previous);
+    } else {
+      next.close();
+    }
     broadcastState();
     throw error;
   }
-
   previous?.close();
   recordRecentProject(requireDatabase(), {
     path: next.root,
@@ -515,8 +606,8 @@ async function createProjectFromDialog(): Promise<AppState> {
 }
 
 function closeProject(): AppState {
-  activeSession?.close();
-  activeSession = null;
+  const windowId = currentWindowId();
+  if (windowId !== null) sessionRegistry.detach(windowId);
   rebuildApplicationMenu();
   broadcastState();
   return sessionState();
@@ -560,7 +651,8 @@ async function showAbout(): Promise<void> {
 }
 
 async function installDriverFromMenu(): Promise<void> {
-  if (!activeSession) {
+  const session = activeSession();
+  if (!session) {
     await showMessage({
       type: "info",
       title: t("dialog.noProject"),
@@ -570,7 +662,7 @@ async function installDriverFromMenu(): Promise<void> {
     return;
   }
   try {
-    const result = await activeSession.installMergeDriver();
+    const result = await session.installMergeDriver();
     await showMessage({
       type: result.ok ? "info" : "error",
       title: t("dialog.driverTitle"),
@@ -601,7 +693,10 @@ function recentProjectMenu(): MenuItemConstructorOptions[] {
 
 function buildApplicationMenu(): Menu {
   const isMac = process.platform === "darwin";
-  const hasProject = Boolean(activeSession);
+  const hasProject = Boolean(activeSession());
+  const bindings = resolveKeybindings(settingsStore?.get().ui.keybindings);
+  const accel = (command: keyof typeof bindings): string | undefined =>
+    bindings[command] ?? undefined;
   const template: MenuItemConstructorOptions[] = [];
 
   if (isMac) {
@@ -612,7 +707,7 @@ function buildApplicationMenu(): Menu {
         { type: "separator" },
         {
           label: t("menu.settings"),
-          accelerator: "CmdOrCtrl+,",
+          accelerator: accel("settings"),
           click: () => sendMenu("settings"),
         },
         { type: "separator" },
@@ -632,7 +727,7 @@ function buildApplicationMenu(): Menu {
     submenu: [
       {
         label: t("menu.newProject"),
-        accelerator: "CmdOrCtrl+Shift+N",
+        accelerator: accel("newProject"),
         click: () => {
           void createProjectFromDialog().catch((error: unknown) =>
             showMenuError(t("dialog.createError"), error),
@@ -641,7 +736,7 @@ function buildApplicationMenu(): Menu {
       },
       {
         label: t("menu.openProject"),
-        accelerator: "CmdOrCtrl+O",
+        accelerator: accel("openProject"),
         click: () => {
           void openProjectFromDialog().catch((error: unknown) =>
             showMenuError(t("dialog.openError"), error),
@@ -651,7 +746,15 @@ function buildApplicationMenu(): Menu {
       { label: t("menu.openRecent"), submenu: recentProjectMenu() },
       { type: "separator" },
       {
+        label: t("command.newWindow"),
+        accelerator: accel("newWindow"),
+        click: () => {
+          createWindow();
+        },
+      },
+      {
         label: t("menu.closeProject"),
+        accelerator: accel("closeProject"),
         enabled: hasProject,
         click: () => {
           closeProject();
@@ -663,7 +766,7 @@ function buildApplicationMenu(): Menu {
             { type: "separator" },
             {
               label: t("menu.settings"),
-              accelerator: "CmdOrCtrl+,",
+              accelerator: accel("settings"),
               click: () => sendMenu("settings"),
             },
             { type: "separator" },
@@ -709,32 +812,33 @@ function buildApplicationMenu(): Menu {
     submenu: [
       {
         label: t("menu.commandPalette"),
-        accelerator: "CmdOrCtrl+K",
+        accelerator: accel("commandPalette"),
         click: () => sendMenu("command-palette"),
       },
       { type: "separator" },
       {
         label: t("menu.scan"),
-        accelerator: "CmdOrCtrl+Shift+S",
+        accelerator: accel("scan"),
         enabled: hasProject,
         click: () => sendMenu("scan"),
       },
       { type: "separator" },
       {
         label: t("menu.approve"),
-        accelerator: "CmdOrCtrl+Shift+Enter",
+        accelerator: accel("approve"),
         enabled: hasProject,
         click: () => sendMenu("approve"),
       },
       {
         label: t("menu.reject"),
+        accelerator: accel("reject"),
         enabled: hasProject,
         click: () => sendMenu("reject"),
       },
       { type: "separator" },
       {
         label: t("menu.toggleIntents"),
-        accelerator: "CmdOrCtrl+Alt+I",
+        accelerator: accel("toggleIntents"),
         enabled: hasProject,
         click: () => sendMenu("toggle-intents"),
       },
@@ -776,39 +880,116 @@ function rebuildApplicationMenu(): void {
 }
 
 function registerIpcHandlers(): void {
-  ipcMain.handle(IPC_CHANNELS.getState, () => sessionState());
+  // Every handler runs inside its sender window's context (batch 18), so
+  // requireSession()/sessionState() resolve that window's parallel
+  // session even after awaits. Unknown senders fall back to focused.
+  const handle = (channel: string, listener: (event: any, ...args: any[]) => unknown): void => {
+    ipcMain.handle(channel, (event, ...args) => {
+      const owner = BrowserWindow.fromWebContents(event.sender);
+      return owner && windows.has(owner.id)
+        ? runInWindow(owner.id, () => listener(event, ...args))
+        : listener(event, ...args);
+    });
+  };
+  handle(IPC_CHANNELS.getState, () => sessionState());
 
-  ipcMain.handle(IPC_CHANNELS.openProject, async (_event, path?: unknown) => {
+  handle(IPC_CHANNELS.openProject, async (_event, path?: unknown) => {
     if (typeof path === "string" && path.trim()) return openProjectPath(path);
     return openProjectFromDialog();
   });
 
-  ipcMain.handle(IPC_CHANNELS.createProject, () => createProjectFromDialog());
+  handle(IPC_CHANNELS.createProject, () => createProjectFromDialog());
 
-  ipcMain.handle(IPC_CHANNELS.closeProject, () => closeProject());
+  handle(IPC_CHANNELS.closeProject, () => closeProject());
 
-  ipcMain.handle(IPC_CHANNELS.chooseProjectDirectory, () =>
+  handle(IPC_CHANNELS.openNewWindow, () => {
+    createWindow();
+  });
+
+  handle(IPC_CHANNELS.exportDiagnostics, async (): Promise<string | null> => {
+    const session = activeSession();
+    const logTails: Array<{ name: string; text: string }> = [];
+    try {
+      for (const name of readdirSync(llmLogDir()).sort().slice(-2)) {
+        try {
+          logTails.push({ name, text: readFileSync(join(llmLogDir(), name), "utf8") });
+        } catch {
+          // A log vanishing mid-export must not fail the bundle.
+        }
+      }
+    } catch {
+      // No log directory yet.
+    }
+    const crashDumps: Array<{ name: string; sizeBytes: number; modifiedAt: string }> = [];
+    try {
+      const dumpDir = app.getPath("crashDumps");
+      for (const name of readdirSync(dumpDir).sort().slice(-20)) {
+        try {
+          const stat = statSync(join(dumpDir, name));
+          if (stat.isFile()) {
+            crashDumps.push({ name, sizeBytes: stat.size, modifiedAt: stat.mtime.toISOString() });
+          }
+        } catch {
+          // Skip unreadable dump entries.
+        }
+      }
+    } catch {
+      // Crash dumps unavailable on this platform/run.
+    }
+    const bundle = buildDiagnosticsBundle({
+      generatedAt: nowIso(),
+      appVersion: app.getVersion(),
+      packaged: app.isPackaged,
+      platform: process.platform,
+      arch: process.arch,
+      versions: {
+        electron: process.versions.electron,
+        chrome: process.versions.chrome,
+        node: process.versions.node,
+      },
+      settings: requireSettings().get(),
+      rag: session ? { ...session.getState().rag, execution: session.ragExecutionStatus() } : null,
+      projectRoot: session?.root ?? null,
+      logTails,
+      crashDumps,
+      homeDir: homedir(),
+    });
+    const win = currentWindow();
+    const options = {
+      title: t("command.exportDiagnostics"),
+      defaultPath: diagnosticsFileName(),
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    };
+    const result = win
+      ? await dialog.showSaveDialog(win, options)
+      : await dialog.showSaveDialog(options);
+    if (result.canceled || !result.filePath) return null;
+    writeFileSync(result.filePath, `${JSON.stringify(bundle, null, 2)}\n`, "utf8");
+    return result.filePath;
+  });
+
+  handle(IPC_CHANNELS.chooseProjectDirectory, () =>
     pickProjectDirectory(t("dialog.chooseProjectTitle")),
   );
 
-  ipcMain.handle(IPC_CHANNELS.refresh, async () => requireSession().refresh());
+  handle(IPC_CHANNELS.refresh, async () => requireSession().refresh());
 
-  ipcMain.handle(IPC_CHANNELS.scan, async () => requireSession().scan());
+  handle(IPC_CHANNELS.scan, async () => requireSession().scan());
 
-  ipcMain.handle(IPC_CHANNELS.retrySemantic, async () => requireSession().retrySemantic());
+  handle(IPC_CHANNELS.retrySemantic, async () => requireSession().retrySemantic());
 
-  ipcMain.handle(IPC_CHANNELS.acceptPartialScan, async () => requireSession().acceptPartialScan());
+  handle(IPC_CHANNELS.acceptPartialScan, async () => requireSession().acceptPartialScan());
 
-  ipcMain.handle(IPC_CHANNELS.amendArchitecture, async (_event, versionId: unknown) => {
+  handle(IPC_CHANNELS.amendArchitecture, async (_event, versionId: unknown) => {
     if (typeof versionId !== "string" || !versionId) {
       throw new Error(t("error.versionIdRequired"));
     }
     return requireSession().amendArchitecture(versionId);
   });
 
-  ipcMain.handle(IPC_CHANNELS.mergeIntent, async () => requireSession().mergeIntent());
+  handle(IPC_CHANNELS.mergeIntent, async () => requireSession().mergeIntent());
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.sendMessage,
     async (_event, text: unknown, images: unknown, mode: unknown): Promise<AppState> => {
       if (typeof text !== "string") throw new Error(t("error.messageTextString"));
@@ -825,33 +1006,30 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(IPC_CHANNELS.approveProposal, async (_event, id: unknown, note: unknown) => {
+  handle(IPC_CHANNELS.approveProposal, async (_event, id: unknown, note: unknown) => {
     if (typeof id !== "string") throw new Error(t("error.proposalIdString"));
     return requireSession().approveProposal(id, typeof note === "string" ? note : "");
   });
 
-  ipcMain.handle(IPC_CHANNELS.rejectProposal, async (_event, id: unknown, note: unknown) => {
+  handle(IPC_CHANNELS.rejectProposal, async (_event, id: unknown, note: unknown) => {
     if (typeof id !== "string") throw new Error(t("error.proposalIdString"));
     return requireSession().rejectProposal(id, typeof note === "string" ? note : "");
   });
 
-  ipcMain.handle(IPC_CHANNELS.replanStaleProposal, async (_event, id: unknown, note: unknown) => {
+  handle(IPC_CHANNELS.replanStaleProposal, async (_event, id: unknown, note: unknown) => {
     if (typeof id !== "string") throw new Error(t("error.proposalIdString"));
     return requireSession().replanStaleProposal(id, typeof note === "string" ? note : "");
   });
 
-  ipcMain.handle(
-    IPC_CHANNELS.requestProposalChanges,
-    async (_event, id: unknown, feedback: unknown) => {
-      if (typeof id !== "string") throw new Error(t("error.proposalIdString"));
-      return requireSession().requestProposalChanges(
-        id,
-        typeof feedback === "string" ? feedback : "",
-      );
-    },
-  );
+  handle(IPC_CHANNELS.requestProposalChanges, async (_event, id: unknown, feedback: unknown) => {
+    if (typeof id !== "string") throw new Error(t("error.proposalIdString"));
+    return requireSession().requestProposalChanges(
+      id,
+      typeof feedback === "string" ? feedback : "",
+    );
+  });
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.proposeConstraint,
     async (_event, correctionText: unknown, source: unknown) => {
       if (typeof correctionText !== "string") throw new Error(t("error.constraintTextRequired"));
@@ -862,7 +1040,7 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.proposeInvariantTest,
     async (_event, invariantText: unknown, target: unknown) => {
       if (typeof invariantText !== "string") throw new Error(t("error.invariantTextRequired"));
@@ -889,17 +1067,17 @@ function registerIpcHandlers(): void {
       return requireSession().proposeInvariantTest(invariantText, draft);
     },
   );
-  ipcMain.handle(IPC_CHANNELS.approveConstraintProposal, async (_event, id: unknown) => {
+  handle(IPC_CHANNELS.approveConstraintProposal, async (_event, id: unknown) => {
     if (typeof id !== "string") throw new Error(t("error.constraintProposalUnknown"));
     return requireSession().approveConstraintProposal(id);
   });
 
-  ipcMain.handle(IPC_CHANNELS.rejectConstraintProposal, async (_event, id: unknown) => {
+  handle(IPC_CHANNELS.rejectConstraintProposal, async (_event, id: unknown) => {
     if (typeof id !== "string") throw new Error(t("error.constraintProposalUnknown"));
     return requireSession().rejectConstraintProposal(id);
   });
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.toggleConstraint,
     async (_event, id: unknown, enabled: unknown, reason: unknown) => {
       if (typeof id !== "string") throw new Error(t("error.constraintUnknown"));
@@ -911,77 +1089,74 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(IPC_CHANNELS.addConstraintRule, async (_event, draft: unknown) => {
+  handle(IPC_CHANNELS.addConstraintRule, async (_event, draft: unknown) => {
     if (typeof draft !== "object" || draft === null) throw new Error(t("error.constraintUnknown"));
     return requireSession().addConstraintRule(draft as never);
   });
 
-  ipcMain.handle(
-    IPC_CHANNELS.updateConstraintProposal,
-    async (_event, id: unknown, draft: unknown) => {
-      if (typeof id !== "string" || typeof draft !== "object" || draft === null) {
-        throw new Error(t("error.constraintProposalUnknown"));
-      }
-      return requireSession().updateConstraintProposal(id, draft as never);
-    },
-  );
+  handle(IPC_CHANNELS.updateConstraintProposal, async (_event, id: unknown, draft: unknown) => {
+    if (typeof id !== "string" || typeof draft !== "object" || draft === null) {
+      throw new Error(t("error.constraintProposalUnknown"));
+    }
+    return requireSession().updateConstraintProposal(id, draft as never);
+  });
 
-  ipcMain.handle(IPC_CHANNELS.previewConstraintRule, (_event, draft: unknown) => {
+  handle(IPC_CHANNELS.previewConstraintRule, (_event, draft: unknown) => {
     if (typeof draft !== "object" || draft === null) throw new Error(t("error.constraintUnknown"));
     return requireSession().previewConstraint(draft as never);
   });
 
-  ipcMain.handle(IPC_CHANNELS.clearProjectCache, () => requireSession().clearProjectCache());
+  handle(IPC_CHANNELS.clearProjectCache, () => requireSession().clearProjectCache());
 
-  ipcMain.handle(IPC_CHANNELS.toolAudit, (_event, limit: unknown) =>
+  handle(IPC_CHANNELS.toolAudit, (_event, limit: unknown) =>
     requireSession().toolAudit(typeof limit === "number" ? limit : 50),
   );
 
-  ipcMain.handle(IPC_CHANNELS.deleteConstraint, async (_event, id: unknown) => {
+  handle(IPC_CHANNELS.deleteConstraint, async (_event, id: unknown) => {
     if (typeof id !== "string") throw new Error(t("error.constraintUnknown"));
     return requireSession().deleteConstraint(id);
   });
 
-  ipcMain.handle(IPC_CHANNELS.retryImplementation, async (_event, versionId: unknown) => {
+  handle(IPC_CHANNELS.retryImplementation, async (_event, versionId: unknown) => {
     if (versionId !== undefined && typeof versionId !== "string") {
       throw new Error(t("error.versionIdString"));
     }
     return requireSession().retryImplementation(versionId);
   });
 
-  ipcMain.handle(IPC_CHANNELS.reacceptImplementation, async (_event, versionId: unknown) => {
+  handle(IPC_CHANNELS.reacceptImplementation, async (_event, versionId: unknown) => {
     if (versionId !== undefined && typeof versionId !== "string") {
       throw new Error(t("error.versionIdString"));
     }
     return requireSession().reacceptImplementation(versionId);
   });
 
-  ipcMain.handle(IPC_CHANNELS.replayVersion, (_event, versionId: unknown): VersionReplay => {
+  handle(IPC_CHANNELS.replayVersion, (_event, versionId: unknown): VersionReplay => {
     if (typeof versionId !== "string" || !versionId) {
       throw new Error(t("error.versionIdRequired"));
     }
     return requireSession().replayVersion(versionId);
   });
 
-  ipcMain.handle(IPC_CHANNELS.cancelAgent, () => {
+  handle(IPC_CHANNELS.cancelAgent, () => {
     requireSession().cancelAgent();
   });
 
-  ipcMain.handle(IPC_CHANNELS.getFileTree, (): FileNode => requireSession().getFileTree());
+  handle(IPC_CHANNELS.getFileTree, (): FileNode => requireSession().getFileTree());
 
-  ipcMain.handle(IPC_CHANNELS.getArchitectureNode, (_event, nodeId: unknown) => {
+  handle(IPC_CHANNELS.getArchitectureNode, (_event, nodeId: unknown) => {
     if (typeof nodeId !== "string" || !nodeId) return null;
-    return activeSession ? activeSession.architectureNodeDetail(nodeId) : null;
+    return activeSession()?.architectureNodeDetail(nodeId) ?? null;
   });
 
-  ipcMain.handle(IPC_CHANNELS.readFile, (_event, path: unknown): FileContent => {
+  handle(IPC_CHANNELS.readFile, (_event, path: unknown): FileContent => {
     if (typeof path !== "string" || !path) {
       throw new Error(t("error.filePathRequired"));
     }
     return requireSession().readFile(path);
   });
 
-  ipcMain.handle(IPC_CHANNELS.openInExternalEditor, async (_event, path: unknown) => {
+  handle(IPC_CHANNELS.openInExternalEditor, async (_event, path: unknown) => {
     if (typeof path !== "string" || !path) {
       throw new Error(t("error.filePathRequired"));
     }
@@ -990,35 +1165,35 @@ function registerIpcHandlers(): void {
     if (error) throw new Error(error);
   });
 
-  ipcMain.handle(IPC_CHANNELS.getSettings, (): AppSettings => requireSettings().get());
-  ipcMain.handle(IPC_CHANNELS.getLlmLogPath, (): string => currentLlmLogPath());
-  ipcMain.handle(IPC_CHANNELS.openLlmLogFolder, async (): Promise<void> => {
+  handle(IPC_CHANNELS.getSettings, (): AppSettings => requireSettings().get());
+  handle(IPC_CHANNELS.getLlmLogPath, (): string => currentLlmLogPath());
+  handle(IPC_CHANNELS.openLlmLogFolder, async (): Promise<void> => {
     const dir = llmLogDir();
     if (!dir) throw new Error(t("error.logsUnavailable"));
     const error = await shell.openPath(dir);
     if (error) throw new Error(error);
   });
-  ipcMain.handle(IPC_CHANNELS.getGlobalAgentsMd, () => {
+  handle(IPC_CHANNELS.getGlobalAgentsMd, () => {
     const dir = app.getPath("userData");
     // The Settings editor gets the full stored file; only prompt injection
     // clips at 16k. Returning the clipped text here made saving from
     // Settings truncate the original file.
     return { content: readGlobalAgentsMdRaw(dir), path: globalAgentsMdPath(dir) };
   });
-  ipcMain.handle(IPC_CHANNELS.saveGlobalAgentsMd, (_event, content: unknown) => {
+  handle(IPC_CHANNELS.saveGlobalAgentsMd, (_event, content: unknown) => {
     if (typeof content !== "string") throw new Error(t("error.settingsObject"));
     const path = writeGlobalAgentsMd(app.getPath("userData"), content);
     return { path };
   });
-  ipcMain.handle(IPC_CHANNELS.saveSettings, (_event, patch: unknown): AppSettings => {
+  handle(IPC_CHANNELS.saveSettings, (_event, patch: unknown): AppSettings => {
     if (typeof patch !== "object" || patch === null || Array.isArray(patch)) {
       throw new Error(t("error.settingsObject"));
     }
     const settings = requireSettings().save(patch as SettingsPatch);
     applyNativeTheme(settings.theme);
-    if (activeSession) {
-      activeSession.setConfigTheme(settings.theme, settings.glass);
-      activeSession.resumePendingImplementation();
+    for (const session of sessionRegistry.sessions()) {
+      session.setConfigTheme(settings.theme, settings.glass);
+      session.resumePendingImplementation();
     }
     if (updateService) {
       updateService.configure({
@@ -1031,14 +1206,12 @@ function registerIpcHandlers(): void {
     return settings;
   });
 
-  ipcMain.handle(IPC_CHANNELS.getUpdateState, (): UpdateState => requireUpdateService().getState());
-  ipcMain.handle(IPC_CHANNELS.checkForUpdates, (): Promise<UpdateState> =>
-    requireUpdateService().check(),
-  );
-  ipcMain.handle(IPC_CHANNELS.downloadUpdate, (): Promise<UpdateState> =>
+  handle(IPC_CHANNELS.getUpdateState, (): UpdateState => requireUpdateService().getState());
+  handle(IPC_CHANNELS.checkForUpdates, (): Promise<UpdateState> => requireUpdateService().check());
+  handle(IPC_CHANNELS.downloadUpdate, (): Promise<UpdateState> =>
     requireUpdateService().download(),
   );
-  ipcMain.handle(IPC_CHANNELS.installUpdate, (): void => {
+  handle(IPC_CHANNELS.installUpdate, (): void => {
     const state = requireUpdateService().getState();
     // Manual feed fallback: hand the installer URL off to the OS.
     if (state.downloadUrl && state.status === "available") {
@@ -1046,16 +1219,15 @@ function registerIpcHandlers(): void {
       return;
     }
     if (!requireUpdateService().install()) {
-      throw new Error(t("settings.updateError", { message: "No downloaded update" }));
+      throw new Error(t("settings.updateError", { message: t("error.noDownloadedUpdate") }));
     }
   });
 
-  ipcMain.handle(IPC_CHANNELS.getTools, (): ToolsInfo =>
-    activeSession ? activeSession.getTools() : globalToolsInfo(),
-  );
+  handle(IPC_CHANNELS.getTools, (): ToolsInfo => activeSession()?.getTools() ?? globalToolsInfo());
 
-  ipcMain.handle(IPC_CHANNELS.refreshTools, async (): Promise<ToolsInfo> => {
-    if (activeSession) return activeSession.refreshTools();
+  handle(IPC_CHANNELS.refreshTools, async (): Promise<ToolsInfo> => {
+    const session = activeSession();
+    if (session) return session.refreshTools();
     if (globalMcp) {
       await globalMcp.refresh();
       return globalToolsInfo();
@@ -1072,18 +1244,19 @@ function registerIpcHandlers(): void {
    */
   function mcpForScope(scope: McpConfigScope): McpManager | null {
     if (scope === "user") return globalMcp;
-    if (activeSession?.mcp) return activeSession.mcp;
+    const session = activeSession();
+    if (session?.mcp) return session.mcp;
     // No open project → fall back to user scope so the Settings UI can still
     // write to ~/.config/jin/mcp.json.
     return globalMcp;
   }
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.mcpImportSources,
     (): McpImportSourceInfo[] => globalMcp?.importSources() ?? [],
   );
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.mcpReadImport,
     (_event, source: unknown): Array<{ name: string; config: McpServerConfig }> => {
       if (typeof source !== "string") return [];
@@ -1092,14 +1265,14 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.mcpImport,
     async (_event, source: unknown, scope: unknown, names: unknown): Promise<McpEditResult> => {
       if (typeof source !== "string") {
-        return { ok: false, message: "Import source is required." };
+        return { ok: false, message: t("error.mcpImportSourceRequired") };
       }
       const target = mcpForScope(scope === "project" ? "project" : "user");
-      if (!target) return { ok: false, message: "No MCP config layer available." };
+      if (!target) return { ok: false, message: t("error.mcpNoConfigLayer") };
       try {
         const result = target.importFromSource(
           source as McpImportSourceInfo["id"],
@@ -1123,17 +1296,17 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.mcpUpsert,
     async (_event, scope: unknown, name: unknown, config: unknown): Promise<McpEditResult> => {
       if (typeof name !== "string" || !name) {
-        return { ok: false, message: "MCP server name is required." };
+        return { ok: false, message: t("error.mcpServerNameRequired") };
       }
       if (typeof config !== "object" || config === null) {
-        return { ok: false, message: "MCP server config must be an object." };
+        return { ok: false, message: t("error.mcpServerConfigObject") };
       }
       const target = mcpForScope(scope === "project" ? "project" : "user");
-      if (!target) return { ok: false, message: "No MCP config layer available." };
+      if (!target) return { ok: false, message: t("error.mcpNoConfigLayer") };
       try {
         target.upsertServer(
           scope === "project" ? "project" : "user",
@@ -1148,14 +1321,14 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.mcpRemove,
     async (_event, scope: unknown, name: unknown): Promise<McpEditResult> => {
       if (typeof name !== "string" || !name) {
-        return { ok: false, message: "MCP server name is required." };
+        return { ok: false, message: t("error.mcpServerNameRequired") };
       }
       const target = mcpForScope(scope === "project" ? "project" : "user");
-      if (!target) return { ok: false, message: "No MCP config layer available." };
+      if (!target) return { ok: false, message: t("error.mcpNoConfigLayer") };
       let removed: boolean;
       try {
         removed = target.removeServer(scope === "project" ? "project" : "user", name);
@@ -1172,14 +1345,14 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.mcpToggle,
     async (_event, scope: unknown, name: unknown, disabled: unknown): Promise<McpEditResult> => {
       if (typeof name !== "string" || !name) {
-        return { ok: false, message: "MCP server name is required." };
+        return { ok: false, message: t("error.mcpServerNameRequired") };
       }
       const target = mcpForScope(scope === "project" ? "project" : "user");
-      if (!target) return { ok: false, message: "No MCP config layer available." };
+      if (!target) return { ok: false, message: t("error.mcpNoConfigLayer") };
       let ok: boolean;
       try {
         ok = target.setServerDisabled(
@@ -1195,7 +1368,7 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.mcpReadLayer,
     (_event, scope: unknown): Array<{ name: string; config: McpServerConfig }> => {
       const target = mcpForScope(scope === "project" ? "project" : "user");
@@ -1204,9 +1377,9 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(IPC_CHANNELS.rtkStatus, (): RtkStatus => rtkStatus());
+  handle(IPC_CHANNELS.rtkStatus, (): RtkStatus => rtkStatus());
 
-  ipcMain.handle(IPC_CHANNELS.installRtk, async (): Promise<RtkStatus> =>
+  handle(IPC_CHANNELS.installRtk, async (): Promise<RtkStatus> =>
     installRtk().catch((error: unknown) => {
       throw new Error(
         t("error.rtkInstall", { message: error instanceof Error ? error.message : String(error) }),
@@ -1214,7 +1387,7 @@ function registerIpcHandlers(): void {
     }),
   );
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.searchExtensions,
     async (_event, query: unknown, limit: unknown): Promise<MarketplaceSearchResult> => {
       if (typeof query !== "string") throw new Error(t("error.queryString"));
@@ -1226,13 +1399,13 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.installLspExtension,
     async (_event, id: unknown): Promise<LspInstallResult> => {
       if (typeof id !== "string" || !id) throw new Error(t("error.extensionId"));
       try {
         const outcome = await requireMarketplace().install(id);
-        const lsp = activeSession?.refreshLsp() ?? [];
+        const lsp = activeSession()?.refreshLsp() ?? [];
         return {
           ok: true,
           message: t("settings.marketplace.installed", {
@@ -1248,7 +1421,7 @@ function registerIpcHandlers(): void {
             ok: false,
             message: t("settings.marketplace.licenseGated"),
             extension: null,
-            lsp: activeSession?.refreshLsp() ?? [],
+            lsp: activeSession()?.refreshLsp() ?? [],
           };
         }
         if (error instanceof NoStandaloneServerError) {
@@ -1256,7 +1429,7 @@ function registerIpcHandlers(): void {
             ok: false,
             message: t("settings.marketplace.noServer"),
             extension: null,
-            lsp: activeSession?.refreshLsp() ?? [],
+            lsp: activeSession()?.refreshLsp() ?? [],
           };
         }
         return {
@@ -1265,13 +1438,13 @@ function registerIpcHandlers(): void {
             message: error instanceof Error ? error.message : String(error),
           }),
           extension: null,
-          lsp: activeSession?.refreshLsp() ?? [],
+          lsp: activeSession()?.refreshLsp() ?? [],
         };
       }
     },
   );
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.uninstallLspExtension,
     async (_event, id: unknown): Promise<LspInstallResult> => {
       if (typeof id !== "string" || !id) throw new Error(t("error.extensionId"));
@@ -1284,10 +1457,10 @@ function registerIpcHandlers(): void {
           ok: false,
           message: error instanceof Error ? error.message : String(error),
           extension: null,
-          lsp: activeSession?.refreshLsp() ?? [],
+          lsp: activeSession()?.refreshLsp() ?? [],
         };
       }
-      const lsp = activeSession?.refreshLsp() ?? [];
+      const lsp = activeSession()?.refreshLsp() ?? [];
       return {
         ok: Boolean(removed),
         message: removed
@@ -1299,7 +1472,7 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.searchCode,
     async (_event, query: unknown, limit: unknown): Promise<ReuseCandidate[]> => {
       if (typeof query !== "string") throw new Error(t("error.queryString"));
@@ -1308,49 +1481,46 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.listModels,
-    async (_event, input: unknown): Promise<ProviderModelCatalog> => {
-      if (typeof input !== "object" || input === null || Array.isArray(input)) {
-        throw new ModelCatalogError("Invalid model catalog request.");
-      }
-      const request = input as Partial<ProviderModelRequest>;
-      const allowedKinds: ReadonlySet<ProviderModelRequest["kind"]> = new Set([
-        "openai-compatible",
-        "openai-responses",
-        "anthropic",
-        "gemini",
-        "ollama",
-      ]);
-      if (typeof request.kind !== "string" || !allowedKinds.has(request.kind)) {
-        throw new ModelCatalogError("Choose a provider before fetching models.");
-      }
-      if (typeof request.baseUrl !== "string" || !request.baseUrl.trim()) {
-        throw new ModelCatalogError("Enter the provider base URL first.");
-      }
-      if (
-        request.apiKey !== undefined &&
-        request.apiKey !== null &&
-        typeof request.apiKey !== "string"
-      ) {
-        throw new ModelCatalogError("Invalid API key.");
-      }
-      const storedKey = requireSettings().getProviderApiKey();
-      const apiKey =
-        request.apiKey === undefined
-          ? storedKey
-          : request.apiKey === null
-            ? null
-            : request.apiKey.trim() || null;
-      return fetchModelCatalog({
-        kind: request.kind,
-        baseUrl: request.baseUrl.trim(),
-        apiKey,
-      });
-    },
-  );
+  handle(IPC_CHANNELS.listModels, async (_event, input: unknown): Promise<ProviderModelCatalog> => {
+    if (typeof input !== "object" || input === null || Array.isArray(input)) {
+      throw new ModelCatalogError(t("error.modelCatalogInvalidRequest"));
+    }
+    const request = input as Partial<ProviderModelRequest>;
+    const allowedKinds: ReadonlySet<ProviderModelRequest["kind"]> = new Set([
+      "openai-compatible",
+      "openai-responses",
+      "anthropic",
+      "gemini",
+      "ollama",
+    ]);
+    if (typeof request.kind !== "string" || !allowedKinds.has(request.kind)) {
+      throw new ModelCatalogError(t("error.modelCatalogChooseProvider"));
+    }
+    if (typeof request.baseUrl !== "string" || !request.baseUrl.trim()) {
+      throw new ModelCatalogError(t("error.modelCatalogBaseUrl"));
+    }
+    if (
+      request.apiKey !== undefined &&
+      request.apiKey !== null &&
+      typeof request.apiKey !== "string"
+    ) {
+      throw new ModelCatalogError(t("error.modelCatalogApiKey"));
+    }
+    const storedKey = requireSettings().getProviderApiKey();
+    const apiKey =
+      request.apiKey === undefined
+        ? storedKey
+        : request.apiKey === null
+          ? null
+          : request.apiKey.trim() || null;
+    return fetchModelCatalog({
+      kind: request.kind,
+      baseUrl: request.baseUrl.trim(),
+      apiKey,
+    });
+  });
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.mcpCall,
     async (_event, server: unknown, tool: unknown, args: unknown): Promise<McpCallResult> => {
       if (typeof server !== "string" || !server) {
@@ -1371,36 +1541,33 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.undoImplementation,
-    async (_event, versionId: unknown): Promise<AppState> =>
-      requireSession().undoLastImplementation(
-        typeof versionId === "string" && versionId ? versionId : undefined,
-      ),
+  handle(IPC_CHANNELS.undoImplementation, async (_event, versionId: unknown): Promise<AppState> =>
+    requireSession().undoLastImplementation(
+      typeof versionId === "string" && versionId ? versionId : undefined,
+    ),
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.cancelVersion,
-    async (_event, versionId: unknown): Promise<AppState> => {
-      if (typeof versionId !== "string" || !versionId) {
-        throw new Error(t("error.unknownVersionShort"));
-      }
-      return requireSession().cancelVersion(versionId);
-    },
-  );
+  handle(IPC_CHANNELS.cancelVersion, async (_event, versionId: unknown): Promise<AppState> => {
+    if (typeof versionId !== "string" || !versionId) {
+      throw new Error(t("error.unknownVersionShort"));
+    }
+    return requireSession().cancelVersion(versionId);
+  });
 
-  ipcMain.handle(IPC_CHANNELS.deleteChatMessage, (_event, id: unknown): AppState => {
+  handle(IPC_CHANNELS.deleteChatMessage, (_event, id: unknown): AppState => {
     if (typeof id !== "string" || !id) throw new Error(t("error.messageIdString"));
     return requireSession().deleteMessage(id);
   });
 
-  ipcMain.handle(IPC_CHANNELS.gitStatus, (): Promise<GitStatus> =>
-    gitStatus(requireSession().root),
+  handle(IPC_CHANNELS.gitStatus, (): Promise<GitStatus> =>
+    gitStatus(requireSession().root, requireSettings().get().language),
   );
 
-  ipcMain.handle(IPC_CHANNELS.gitInit, () => gitInit(requireSession().root));
+  handle(IPC_CHANNELS.gitInit, () =>
+    gitInit(requireSession().root, requireSettings().get().language),
+  );
 
-  ipcMain.handle(IPC_CHANNELS.removeRecentProject, (_event, path: unknown): AppState => {
+  handle(IPC_CHANNELS.removeRecentProject, (_event, path: unknown): AppState => {
     if (typeof path !== "string" || !path) throw new Error(t("error.folderMissing", { path: "" }));
     removeRecentProject(requireDatabase(), path);
     rebuildApplicationMenu();
@@ -1408,11 +1575,11 @@ function registerIpcHandlers(): void {
     return sessionState();
   });
 
-  ipcMain.handle(IPC_CHANNELS.gitBranches, (): Promise<GitBranchList> =>
+  handle(IPC_CHANNELS.gitBranches, (): Promise<GitBranchList> =>
     gitBranches(requireSession().root),
   );
 
-  ipcMain.handle(
+  handle(
     IPC_CHANNELS.gitCheckout,
     (_event, name: unknown, create: unknown, dirtyAction: unknown): Promise<GitActionResult> => {
       if (typeof name !== "string" || !name.trim()) {
@@ -1428,12 +1595,12 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(IPC_CHANNELS.gitLog, (_event, limit: unknown): Promise<GitCommit[]> => {
+  handle(IPC_CHANNELS.gitLog, (_event, limit: unknown): Promise<GitCommit[]> => {
     const count = typeof limit === "number" && Number.isFinite(limit) ? limit : 30;
     return gitLog(requireSession().root, count);
   });
 
-  ipcMain.handle(IPC_CHANNELS.gitShow, (_event, hash: unknown): Promise<GitCommitDetail> => {
+  handle(IPC_CHANNELS.gitShow, (_event, hash: unknown): Promise<GitCommitDetail> => {
     if (typeof hash !== "string" || !hash.trim()) {
       throw new Error(t("error.gitHashRequired"));
     }
@@ -1449,41 +1616,37 @@ function registerIpcHandlers(): void {
     return value as string[];
   };
 
-  ipcMain.handle(IPC_CHANNELS.gitStage, (_event, paths: unknown): Promise<GitActionResult> =>
+  handle(IPC_CHANNELS.gitStage, (_event, paths: unknown): Promise<GitActionResult> =>
     gitStage(requireSession().root, gitPaths(paths)),
   );
 
-  ipcMain.handle(IPC_CHANNELS.gitUnstage, (_event, paths: unknown): Promise<GitActionResult> =>
+  handle(IPC_CHANNELS.gitUnstage, (_event, paths: unknown): Promise<GitActionResult> =>
     gitUnstage(requireSession().root, gitPaths(paths)),
   );
 
-  ipcMain.handle(IPC_CHANNELS.gitCommit, (_event, message: unknown): Promise<GitActionResult> => {
+  handle(IPC_CHANNELS.gitCommit, (_event, message: unknown): Promise<GitActionResult> => {
     if (typeof message !== "string") throw new Error(t("error.gitCommitMessage"));
     return gitCommit(requireSession().root, message);
   });
 
-  ipcMain.handle(IPC_CHANNELS.gitPush, (): Promise<GitActionResult> =>
-    gitPush(requireSession().root),
-  );
+  handle(IPC_CHANNELS.gitPush, (): Promise<GitActionResult> => gitPush(requireSession().root));
 
-  ipcMain.handle(IPC_CHANNELS.gitPull, (): Promise<GitActionResult> =>
-    gitPull(requireSession().root),
-  );
+  handle(IPC_CHANNELS.gitPull, (): Promise<GitActionResult> => gitPull(requireSession().root));
 
-  ipcMain.handle(IPC_CHANNELS.gitFetch, (): Promise<GitActionResult> =>
-    gitFetch(requireSession().root),
-  );
+  handle(IPC_CHANNELS.gitFetch, (): Promise<GitActionResult> => gitFetch(requireSession().root));
 
-  ipcMain.handle(IPC_CHANNELS.installMergeDriver, async () => {
-    if (!activeSession) {
+  handle(IPC_CHANNELS.installMergeDriver, async () => {
+    const session = activeSession();
+    if (!session) {
       return { ok: false, message: t("dialog.openProjectFirst") };
     }
-    return activeSession.installMergeDriver();
+    return session.installMergeDriver();
   });
 
-  ipcMain.handle(IPC_CHANNELS.mergeInstructions, (): string => {
-    if (!activeSession) return t("dialog.openProjectFirst");
-    return activeSession.mergeInstructions();
+  handle(IPC_CHANNELS.mergeInstructions, (): string => {
+    const session = activeSession();
+    if (!session) return t("dialog.openProjectFirst");
+    return session.mergeInstructions();
   });
 }
 
@@ -1510,7 +1673,7 @@ function createWindow(): BrowserWindow {
     },
   });
 
-  mainWindow = win;
+  windows.set(win.id, win);
 
   win.once("ready-to-show", () => {
     win.show();
@@ -1529,8 +1692,13 @@ function createWindow(): BrowserWindow {
   });
 
   win.on("closed", () => {
-    if (mainWindow === win) mainWindow = null;
+    windows.delete(win.id);
+    // Closing a window closes only its own session; parallel projects in
+    // other windows keep running.
+    sessionRegistry.detach(win.id);
+    rebuildApplicationMenu();
   });
+  win.on("focus", () => rebuildApplicationMenu());
 
   if (VITE_DEV_SERVER_URL) {
     void win.loadURL(VITE_DEV_SERVER_URL);
@@ -1607,7 +1775,7 @@ function initializeApplication(): void {
     envFeedUrl: process.env.JIN_UPDATE_FEED_URL,
     autoCheck: settings.updates.autoCheck,
     devConfigPath: join(app.getPath("userData"), "dev-app-update.yml"),
-    onState: (update) => sendEvent({ type: "update", update }),
+    onState: (update) => broadcastEvent({ type: "update", update }),
   });
   registerIpcHandlers();
   rebuildApplicationMenu();
@@ -1680,29 +1848,33 @@ if (!hasLock) {
       initializeApplicationOrReport();
       return;
     }
-    if (!mainWindow) {
+    const win = currentWindow();
+    if (!win) {
       createWindow();
       return;
     }
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
   });
 
   void app.whenReady().then(() => {
     app.setName("Jin");
     protocol.handle("jin-image", (request) => {
-      const root = activeSession?.root;
-      if (!root) return new Response("no project", { status: 404 });
       let name = "";
       try {
         name = decodeURIComponent(new URL(request.url).pathname.replace(/^\//, ""));
       } catch {
         return new Response("bad request", { status: 400 });
       }
-      const absolute = resolveChatImagePath(cachePath(root), `.jin/cache/images/${name}`);
-      if (!absolute || !existsSync(absolute)) return new Response("not found", { status: 404 });
-      return net.fetch(pathToFileURL(absolute).toString());
+      // Any open project's image directory may serve (multi-window).
+      for (const session of sessionRegistry.sessions()) {
+        const absolute = resolveChatImagePath(cachePath(session.root), `.jin/cache/images/${name}`);
+        if (absolute && existsSync(absolute)) {
+          return net.fetch(pathToFileURL(absolute).toString());
+        }
+      }
+      return new Response("not found", { status: 404 });
     });
     initializeApplicationOrReport();
   });
@@ -1722,8 +1894,7 @@ if (!hasLock) {
   });
 
   app.on("before-quit", () => {
-    activeSession?.close();
-    activeSession = null;
+    sessionRegistry.closeAll();
     if (appDatabase) {
       try {
         closeAppDatabase(appDatabase);

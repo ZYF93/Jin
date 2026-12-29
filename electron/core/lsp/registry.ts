@@ -262,6 +262,10 @@ export function languageServerSpecFor(
   status: LspStatus,
   installed: readonly LanguageServerSpec[] = [],
 ): LanguageServerSpec | null {
+  // The bundled TypeScript server is reported by detectLanguageServers but
+  // lives in neither list below; without this branch collectLspFacts
+  // silently skipped it and TS diagnostics/symbols never actually ran.
+  if (status.id === "typescript-bundled") return bundledTypeScriptSpec();
   return (
     installed.find((spec) => spec.id === status.id) ??
     LANGUAGE_SERVERS.find((spec) => spec.id === status.id) ??

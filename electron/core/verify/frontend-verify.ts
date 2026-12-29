@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -21,6 +21,14 @@ import {
   resolveEnvProfile,
   type FrontendVerifyConfig,
 } from "./frontend-config";
+import {
+  comparePixelBaseline,
+  createElectronPngDecoder,
+  DEFAULT_PIXEL_BASELINE_DIR,
+  updatePixelBaseline,
+  type PngDecoder,
+} from "./pixel-baseline";
+import { judgeScreenshot, type VisionJudge } from "./vision-judge";
 import {
   buildVisionVerifyInput,
   DEFAULT_VIEWPORTS,
@@ -65,9 +73,16 @@ import {
  * - No build output and no server: an explicit `skip` (runtime-only) or
  *   `fail` (plan browser assertions were approved but cannot run) — never
  *   a pass. The frontend-evidence gate still applies on top.
- * - Screenshots are evidence artifacts. The vision input (route, viewport,
- *   checklist) is assembled and named in the detail, but no vision model
- *   judges the image in this stage.
+ * - Screenshots are evidence artifacts. When the caller wires a
+ *   `visionJudge` (vision-judge.ts), each screenshot is attached to that
+ *   judge and its verdict becomes a `visual:<item>` check; without one
+ *   the vision input is assembled and named in the detail, but no model
+ *   judges the image and the detail says so. Pixel diff runs when the
+ *   config declares `pixelDiff` (or the caller passes `pixelBaseline`):
+ *   captures are compared with committed baselines under the project
+ *   (default `.jin/frontend-verify-baselines`), and baselines are only
+ *   (re)written on explicit update (`pixelBaseline.update` or
+ *   `JIN_UPDATE_PIXEL_BASELINES=1`), never auto-created by a verify run.
  * - `startCommand` under sandbox mode drops network/filesystem isolation
  *   (the browser sits outside the sandbox, so an isolated server's
  *   loopback is unreachable — see frontend-config `assessLoopbackAccess`);
@@ -99,6 +114,29 @@ export interface FrontendVerifyOptions {
   commandTimeoutMs?: number;
   /** startCommand readiness timeout. Default 30s. */
   startTimeoutMs?: number;
+  /**
+   * Vision judge for screenshots (see vision-judge.ts). Only wire one
+   * when the acceptance model is vision-capable; absent = screenshots
+   * stay evidence-only and the detail says no model judged them.
+   */
+  visionJudge?: VisionJudge;
+  /** Extra acceptance criteria handed to the vision judge per screenshot. */
+  visionCriteria?: readonly string[];
+  /**
+   * Pixel-baseline overrides. Mode/threshold/baselineDir normally come
+   * from `.jin/frontend-verify.json` `pixelDiff`; passing this object
+   * enables the layer even without config (mode defaults to "warn").
+   * `update` records fresh baselines instead of comparing (also via
+   * env `JIN_UPDATE_PIXEL_BASELINES=1`).
+   */
+  pixelBaseline?: {
+    /** Absolute baseline dir; default: config baselineDir under projectRoot. */
+    dir?: string;
+    update?: boolean;
+    /** PNG decoder; default Electron nativeImage (see pixel-baseline.ts). */
+    decodePng?: PngDecoder;
+    environment?: string;
+  };
 }
 
 const BUILD_OUTPUT_DIRS = ["dist", "build", "out"] as const;
@@ -803,21 +841,113 @@ export async function runFrontendVerify(
       driverFactory: options.driverFactory,
       ...(auth ? { auth } : {}),
     });
-    browserChecks.forEach((check, index) => {
+    // Visual layer per capture: vision judging (when a judge is wired)
+    // and pixel-baseline compare/update (when configured). Sequential:
+    // baseline manifest writes must not race each other.
+    const pixelMode = config?.pixelDiff?.mode ?? (options.pixelBaseline ? "warn" : undefined);
+    const pixelUpdate =
+      options.pixelBaseline?.update === true || envSource.JIN_UPDATE_PIXEL_BASELINES === "1";
+    let pixelDir: string | null = null;
+    if (pixelMode && pixelMode !== "off") {
+      if (options.pixelBaseline?.dir) {
+        pixelDir = options.pixelBaseline.dir;
+      } else {
+        const relativeDir = config?.pixelDiff?.baselineDir ?? DEFAULT_PIXEL_BASELINE_DIR;
+        pixelDir = insideRoot(options.projectRoot, relativeDir);
+        if (!pixelDir) {
+          checks.push({
+            name: "pixel baseline",
+            status: "fail",
+            detail: `pixelDiff.baselineDir "${relativeDir}" escapes the project root; pixel comparison refused.`,
+          });
+        }
+      }
+    }
+    for (const [index, check] of browserChecks.entries()) {
       const run = runs[index];
       if (!run) {
         checks.push(check);
-        return;
+        continue;
       }
       const vision = buildVisionVerifyInput({ item: run.visionItem });
       checks.push({
         ...check,
         detail:
           `${check.detail}\nvision input assembled (${vision.itemId}, ${vision.checklist.length} ` +
-          "checklist item(s)); the screenshot artifact is evidence only — no vision model " +
-          "judged it in this stage, and the acceptance reviewer cannot see the image.",
+          (options.visionJudge
+            ? "checklist item(s)); the screenshot was attached to the vision judge — " +
+              `verdict in the visual:${vision.itemId} check.`
+            : "checklist item(s)); the screenshot artifact is evidence only — no vision model " +
+              "judged it in this stage, and the acceptance reviewer cannot see the image."),
       });
-    });
+      const wantVision = options.visionJudge !== undefined;
+      const wantPixel = pixelMode !== undefined && pixelMode !== "off" && pixelDir !== null;
+      if (!wantVision && !wantPixel) continue;
+      const screenshot = check.artifacts?.find((artifact) => artifact.kind === "screenshot");
+      let png: Uint8Array | null = null;
+      if (screenshot) {
+        try {
+          png = new Uint8Array(readFileSync(screenshot.path));
+        } catch {
+          png = null;
+        }
+      }
+      if (wantVision) {
+        checks.push(
+          png
+            ? await judgeScreenshot({
+                judge: options.visionJudge!,
+                item: run.visionItem,
+                imagePng: png,
+                criteria: options.visionCriteria,
+                signal: options.signal,
+              })
+            : {
+                name: `visual:${run.visionItem.id}`,
+                status: "fail",
+                detail:
+                  `${run.visionItem.fileName}: no screenshot artifact was captured, so the ` +
+                  "vision judge had nothing to judge (failed closed)",
+              },
+        );
+      }
+      if (wantPixel && pixelDir) {
+        if (!png) {
+          checks.push({
+            name: `pixel:${run.visionItem.id}`,
+            status: pixelMode === "hard" ? "fail" : "skip",
+            detail: `${run.visionItem.id}: no screenshot artifact was captured; pixel comparison did not run`,
+          });
+        } else if (pixelUpdate) {
+          const entry = await updatePixelBaseline({
+            dir: pixelDir,
+            item: run.visionItem,
+            png,
+            environment: options.pixelBaseline?.environment,
+          });
+          checks.push({
+            name: `pixel:${run.visionItem.id}`,
+            status: "pass",
+            detail:
+              `${run.visionItem.id}: pixel baseline updated at ${join(pixelDir, entry.file)} ` +
+              `(sha256 ${entry.sha256}, ${entry.environment}); commit the baseline dir — ` +
+              "this run recorded the baseline instead of comparing against it",
+          });
+        } else {
+          checks.push(
+            await comparePixelBaseline({
+              dir: pixelDir,
+              item: run.visionItem,
+              png,
+              mode: pixelMode,
+              threshold: config?.pixelDiff?.threshold,
+              decodePng: options.pixelBaseline?.decodePng ?? createElectronPngDecoder(),
+              environment: options.pixelBaseline?.environment,
+            }),
+          );
+        }
+      }
+    }
     const bundle = bundleCheck();
     if (bundle) checks.push(bundle);
     return finish(checks);

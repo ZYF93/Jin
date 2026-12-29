@@ -6,8 +6,17 @@ export interface ProviderConfig extends Omit<ProviderSettings, "hasApiKey"> {
 }
 
 export interface ProviderTokenUsage {
+  /** Total prompt tokens, including any served from / written to prompt cache. */
   promptTokens: number;
   completionTokens: number;
+  /**
+   * Prompt tokens served from the provider's prompt cache (a subset of
+   * promptTokens), when the provider reports them. Absent = not reported,
+   * which is not the same as zero cache hits.
+   */
+  cachedPromptTokens?: number;
+  /** Prompt tokens written into the prompt cache (Anthropic cache creation). */
+  cacheWriteTokens?: number;
 }
 
 export interface CompletionOptions {
@@ -120,8 +129,43 @@ export function extractUsage(value: unknown): ProviderTokenUsage | null {
       usage.output_tokens ??
       usage.eval_count,
   );
-  if (promptTokens === 0 && completionTokens === 0) return null;
-  return { promptTokens, completionTokens };
+  // Prompt-cache accounting, normalized so promptTokens always includes
+  // cached tokens and cachedPromptTokens is the cache-read subset:
+  // - OpenAI chat: usage.prompt_tokens_details.cached_tokens (subset)
+  // - OpenAI Responses: usage.input_tokens_details.cached_tokens (subset)
+  // - Gemini: usageMetadata.cachedContentTokenCount (subset)
+  // - Anthropic: usage.cache_read_input_tokens / cache_creation_input_tokens
+  //   are reported OUTSIDE input_tokens, so they are added back into the
+  //   prompt total here.
+  const promptDetails =
+    typeof usage.prompt_tokens_details === "object" && usage.prompt_tokens_details !== null
+      ? (usage.prompt_tokens_details as Record<string, unknown>)
+      : typeof usage.input_tokens_details === "object" && usage.input_tokens_details !== null
+        ? (usage.input_tokens_details as Record<string, unknown>)
+        : null;
+  const anthropicCacheRead = count(usage.cache_read_input_tokens);
+  const anthropicCacheWrite = count(usage.cache_creation_input_tokens);
+  const isAnthropicCacheShape =
+    "cache_read_input_tokens" in usage || "cache_creation_input_tokens" in usage;
+  const cachedPromptTokens = isAnthropicCacheShape
+    ? anthropicCacheRead
+    : count(
+        promptDetails?.cached_tokens ??
+          usage.cachedContentTokenCount ??
+          usage.cached_tokens ??
+          usage.cachedPromptTokens,
+      );
+  const cacheWriteTokens = anthropicCacheWrite;
+  const totalPromptTokens = isAnthropicCacheShape
+    ? promptTokens + anthropicCacheRead + anthropicCacheWrite
+    : promptTokens;
+  if (totalPromptTokens === 0 && completionTokens === 0) return null;
+  return {
+    promptTokens: totalPromptTokens,
+    completionTokens,
+    ...(cachedPromptTokens > 0 ? { cachedPromptTokens } : {}),
+    ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+  };
 }
 
 export class ProviderError extends Error {
@@ -1435,9 +1479,13 @@ function mergeUsage(
 ): ProviderTokenUsage | null {
   if (!next) return previous;
   if (!previous) return next;
+  const cachedPromptTokens = next.cachedPromptTokens ?? previous.cachedPromptTokens;
+  const cacheWriteTokens = next.cacheWriteTokens ?? previous.cacheWriteTokens;
   return {
     promptTokens: next.promptTokens || previous.promptTokens,
     completionTokens: next.completionTokens || previous.completionTokens,
+    ...(cachedPromptTokens !== undefined ? { cachedPromptTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
   };
 }
 

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { ProjectSession } from "./session";
 import type { SessionDeps } from "./session";
 import { RagService } from "./rag/rag";
+import { inProcessRagClient } from "./worker/rag-worker";
 import type { JinEvent } from "../../shared/ipc";
 import type { ProviderConfig } from "./agent/provider";
 import type { ArchitectureDesignInput, ArchitectureDesignResult } from "./scan/arch-agent";
@@ -120,7 +121,7 @@ function makeSession(
   } as unknown as SessionDeps;
   const session = ProjectSession.lightweight(deps, tmpDir);
   (session as unknown as { marketplace: unknown }).marketplace = { specs: () => [] };
-  (session as unknown as { rag: RagService }).rag = new RagService(null);
+  (session as unknown as { rag: unknown }).rag = inProcessRagClient(new RagService(null));
   return session;
 }
 
@@ -156,47 +157,55 @@ describe("first scan via architecture design agent", () => {
     await expect(session.sendMessage("hello")).rejects.toThrow(/first scan/i);
   });
 
-  it("lets a retry complete the first scan and unlock chat", async () => {
-    // First scan leaves L1/facet undescribed.
-    const session = makeSession(makeDesigner(false));
-    await session.scan();
-    expect(
-      (session.getState() as { scan: { firstScanComplete: boolean } }).scan.firstScanComplete,
-    ).toBe(false);
+  it(
+    "lets a retry complete the first scan and unlock chat",
+    async () => {
+      // First scan leaves L1/facet undescribed.
+      const session = makeSession(makeDesigner(false));
+      await session.scan();
+      expect(
+        (session.getState() as { scan: { firstScanComplete: boolean } }).scan.firstScanComplete,
+      ).toBe(false);
 
-    // A successful retry (all filled) establishes the architecture.
-    const retryable = session as unknown as {
-      pendingSemanticUnrefined: unknown;
-      designArchitecture: (input: ArchitectureDesignInput) => Promise<ArchitectureDesignResult>;
-    };
-    const deps = retryable as unknown as { deps: { designArchitecture?: unknown } };
-    deps.deps.designArchitecture = makeDesigner(true);
-    await session.retrySemantic();
-    expect(
-      (session.getState() as { scan: { firstScanComplete: boolean } }).scan.firstScanComplete,
-    ).toBe(true);
-    // No proposal/approval is created for a completed first scan.
-    expect((session as unknown as { proposal: unknown }).proposal ?? null).toBe(null);
-  });
+      // A successful retry (all filled) establishes the architecture.
+      const retryable = session as unknown as {
+        pendingSemanticUnrefined: unknown;
+        designArchitecture: (input: ArchitectureDesignInput) => Promise<ArchitectureDesignResult>;
+      };
+      const deps = retryable as unknown as { deps: { designArchitecture?: unknown } };
+      deps.deps.designArchitecture = makeDesigner(true);
+      await session.retrySemantic();
+      expect(
+        (session.getState() as { scan: { firstScanComplete: boolean } }).scan.firstScanComplete,
+      ).toBe(true);
+      // No proposal/approval is created for a completed first scan.
+      expect((session as unknown as { proposal: unknown }).proposal ?? null).toBe(null);
+    },
+    MULTI_SESSION_TEST_TIMEOUT_MS,
+  );
 
-  it("keeps a failed first-scan retry blocked without offering approval", async () => {
-    // Both the scan and the retry leave nodes undescribed (model keeps failing).
-    const session = makeSession(makeDesigner(false));
-    await session.scan();
-    const deps = session as unknown as { deps: { designArchitecture?: unknown } };
-    deps.deps.designArchitecture = makeDesigner(false);
-    await session.retrySemantic();
+  it(
+    "keeps a failed first-scan retry blocked without offering approval",
+    async () => {
+      // Both the scan and the retry leave nodes undescribed (model keeps failing).
+      const session = makeSession(makeDesigner(false));
+      await session.scan();
+      const deps = session as unknown as { deps: { designArchitecture?: unknown } };
+      deps.deps.designArchitecture = makeDesigner(false);
+      await session.retrySemantic();
 
-    const state = session.getState() as {
-      scan: { firstScanComplete: boolean; semanticRetryPending: boolean };
-      proposal: { status: string } | null;
-    };
-    expect(state.scan.firstScanComplete).toBe(false);
-    // Still blocked: chat must be refused.
-    await expect(session.sendMessage("hello")).rejects.toThrow(/first scan/i);
-    // Crucially: NO approval proposal is offered while the first scan is pending.
-    expect(state.proposal ?? null).toBe(null);
-  });
+      const state = session.getState() as {
+        scan: { firstScanComplete: boolean; semanticRetryPending: boolean };
+        proposal: { status: string } | null;
+      };
+      expect(state.scan.firstScanComplete).toBe(false);
+      // Still blocked: chat must be refused.
+      await expect(session.sendMessage("hello")).rejects.toThrow(/first scan/i);
+      // Crucially: NO approval proposal is offered while the first scan is pending.
+      expect(state.proposal ?? null).toBe(null);
+    },
+    MULTI_SESSION_TEST_TIMEOUT_MS,
+  );
 
   it("explicit partial acceptance unlocks chat but stays marked incomplete", async () => {
     const session = makeSession(makeDesigner(false));

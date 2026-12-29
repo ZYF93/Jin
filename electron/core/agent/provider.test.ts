@@ -40,6 +40,55 @@ describe("extractUsage", () => {
     });
   });
 
+  it("reads prompt-cache tokens across provider shapes", () => {
+    // OpenAI chat: cached is a subset of prompt_tokens.
+    expect(
+      extractUsage({
+        usage: {
+          prompt_tokens: 1000,
+          completion_tokens: 10,
+          prompt_tokens_details: { cached_tokens: 800 },
+        },
+      }),
+    ).toEqual({ promptTokens: 1000, completionTokens: 10, cachedPromptTokens: 800 });
+    // OpenAI Responses: input_tokens_details.cached_tokens.
+    expect(
+      extractUsage({
+        usage: {
+          input_tokens: 1000,
+          output_tokens: 10,
+          input_tokens_details: { cached_tokens: 600 },
+        },
+      }),
+    ).toEqual({ promptTokens: 1000, completionTokens: 10, cachedPromptTokens: 600 });
+    // Anthropic: cache tokens sit outside input_tokens and are added back.
+    expect(
+      extractUsage({
+        usage: {
+          input_tokens: 200,
+          output_tokens: 10,
+          cache_read_input_tokens: 700,
+          cache_creation_input_tokens: 100,
+        },
+      }),
+    ).toEqual({
+      promptTokens: 1000,
+      completionTokens: 10,
+      cachedPromptTokens: 700,
+      cacheWriteTokens: 100,
+    });
+    // Gemini: cachedContentTokenCount is a subset of promptTokenCount.
+    expect(
+      extractUsage({
+        usageMetadata: {
+          promptTokenCount: 1000,
+          candidatesTokenCount: 10,
+          cachedContentTokenCount: 500,
+        },
+      }),
+    ).toEqual({ promptTokens: 1000, completionTokens: 10, cachedPromptTokens: 500 });
+  });
+
   it("returns null when the provider reports no tokens", () => {
     expect(extractUsage({ choices: [{ message: { content: "ok" } }] })).toBeNull();
     expect(extractUsage({ usage: { prompt_tokens: 0, completion_tokens: 0 } })).toBeNull();

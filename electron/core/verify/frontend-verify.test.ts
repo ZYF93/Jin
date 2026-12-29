@@ -294,6 +294,55 @@ describe("runFrontendVerify orchestration (fake driver)", () => {
   });
 });
 
+describe("vision judge + pixel baseline wiring", () => {
+  it("judges screenshots and records then compares pixel baselines", async () => {
+    const { root, workspace } = await tempProject();
+    await writeConfig(root, {
+      version: 1,
+      routes: ["/"],
+      pixelDiff: { mode: "warn", threshold: 0.01, baselineDir: "baselines" },
+    });
+    const artifactDir = join(root, "artifacts");
+    const judged: string[] = [];
+    // FakePage screenshot is fixed bytes; decoder maps any bytes to 1x1.
+    const decodePng = () => ({ width: 1, height: 1, data: new Uint8Array([0, 0, 0, 255]) });
+    const run = (update: boolean) =>
+      runFrontendVerify({
+        projectRoot: root,
+        workspaceRoot: workspace,
+        changedPaths: ["src/App.tsx"],
+        artifactDir,
+        driverFactory: fakeFactory(),
+        visionJudge: async (request) => {
+          judged.push(request.item.id);
+          expect(request.imageDataUrl.startsWith("data:image/png;base64,")).toBe(true);
+          return '{"pass": true, "issues": []}';
+        },
+        pixelBaseline: { update, decodePng, environment: "test-env" },
+      });
+
+    const missing = await run(false);
+    expect(missing.filter((c) => c.name.startsWith("visual:"))).toHaveLength(2);
+    expect(missing.filter((c) => c.name.startsWith("visual:"))[0]?.status).toBe("pass");
+    expect(missing.filter((c) => c.name.startsWith("pixel:"))[0]?.status).toBe("skip");
+    expect(missing.find((c) => c.name.startsWith("browser:"))?.detail).toContain(
+      "attached to the vision judge",
+    );
+
+    const updated = await run(true);
+    expect(updated.filter((c) => c.name.startsWith("pixel:"))[0]?.detail).toContain(
+      "baseline updated",
+    );
+    expect(existsSync(join(root, "baselines", "manifest.json"))).toBe(true);
+
+    const compared = await run(false);
+    const pixel = compared.filter((c) => c.name.startsWith("pixel:"));
+    expect(pixel).toHaveLength(2);
+    expect(pixel[0]?.status).toBe("pass");
+    expect(judged.length).toBe(6);
+  }, 20_000);
+});
+
 describe("findBuildOutput", () => {
   it("finds monorepo package output next to a changed file and rejects escaping bundleDir", async () => {
     const { workspace } = await tempProject(false);

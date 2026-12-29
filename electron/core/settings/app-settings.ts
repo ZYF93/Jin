@@ -15,6 +15,7 @@ import type {
   L0InputStrategy,
 } from "../../../shared/ipc";
 import { deleteSetting, getSetting, setSetting, type AppDatabase } from "../db/app-db";
+import { normalizeKeybindingOverrides } from "../../../shared/keybindings";
 import { ulid } from "../ids/ulid";
 
 const SETTINGS_KEY = "app.settings.v1";
@@ -101,7 +102,10 @@ function defaults(): StoredSettings {
       maxWorkers: 0,
       rtkCompression: false,
       smokeTest: "off",
-      sandbox: false,
+      // Default ON (evaluated in docs/sandbox.md): agent shell/checks run
+      // with env whitelist + isolation unless the user opts out. A stored
+      // explicit false is preserved; only unset/new installs get the default.
+      sandbox: true,
       maxSteps: 32,
       repairRounds: 2,
       commandTimeoutSeconds: 120,
@@ -119,6 +123,7 @@ function defaults(): StoredSettings {
     ui: {
       reduceMotion: false,
       fontScale: 1,
+      keybindings: {},
     },
     updates: {
       autoCheck: true,
@@ -351,6 +356,7 @@ function normalize(raw: unknown): StoredSettings {
         1.3,
         fallback.ui.fontScale,
       ),
+      keybindings: normalizeKeybindingOverrides(ui.keybindings),
     },
     updates: {
       autoCheck:
@@ -688,6 +694,9 @@ export class SettingsStore {
     }
     if (typeof patch.userEmail === "string") {
       raw.identity.email = patch.userEmail.trim();
+    }
+    if (patch.keybindings !== undefined) {
+      raw.ui.keybindings = normalizeKeybindingOverrides(patch.keybindings);
     }
     if (typeof patch.reduceMotion === "boolean") {
       raw.ui.reduceMotion = patch.reduceMotion;

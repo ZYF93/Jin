@@ -40,6 +40,7 @@ beforeAll(() => {
     format: "cjs",
     target: "node20",
     outfile: workerPath,
+    external: ["onnxruntime-node"],
     logLevel: "silent",
   });
 });

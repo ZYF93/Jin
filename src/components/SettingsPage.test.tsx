@@ -82,7 +82,7 @@ const settings = {
     scanProgressTokens: true,
   },
   identity: { actorId: "user:x:1", name: "tester", email: "" },
-  ui: { reduceMotion: false, fontScale: 1 },
+  ui: { reduceMotion: false, fontScale: 1, keybindings: {} },
   updates: { autoCheck: true, feedUrl: "https://example.com/feed" },
 } as AppSettings;
 

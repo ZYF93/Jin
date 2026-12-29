@@ -1,4 +1,4 @@
-import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -116,14 +116,46 @@ interface BgePipeline {
 
 let cached: Promise<BgePipeline> | null = null;
 
+/**
+ * Locate a bundled BGE asset across layouts: source tree
+ * (electron/core/rag/assets), main/worker bundles in dist-electron (assets
+ * stay under electron/core/rag/assets, asar-unpacked when packaged), and
+ * the repo root during tests. The first existing candidate wins; when none
+ * exists the source-layout path is returned so the status check reports
+ * "missing" against a meaningful location.
+ */
+function moduleDir(): string {
+  // The worker bundle is CJS, where import.meta is empty; __dirname is the
+  // bundle directory there. In ESM source runs import.meta.url is authoritative.
+  try {
+    if (import.meta.url) return dirname(fileURLToPath(import.meta.url));
+  } catch {
+    // fall through to __dirname / cwd
+  }
+  return typeof __dirname === "string" ? __dirname : process.cwd();
+}
+
+export function resolveBgeAssetPath(name: string, here = moduleDir()): string {
+  const candidates = [
+    join(here, "assets", name),
+    join(here, "..", "electron", "core", "rag", "assets", name),
+    join(here, "..", "..", "electron", "core", "rag", "assets", name),
+    join(process.cwd(), "electron", "core", "rag", "assets", name),
+  ];
+  for (const candidate of candidates) {
+    const unpacked = candidate.replace("app.asar", "app.asar.unpacked");
+    if (existsSync(unpacked)) return unpacked;
+    if (existsSync(candidate)) return candidate;
+  }
+  return candidates[0];
+}
+
 function modelAssetPath(): string {
-  const here = dirname(fileURLToPath(import.meta.url));
-  return join(here, "assets", "bge-small.onnx");
+  return resolveBgeAssetPath("bge-small.onnx");
 }
 
 function vocabAssetPath(): string {
-  const here = dirname(fileURLToPath(import.meta.url));
-  return join(here, "assets", "bge-small-vocab.txt");
+  return resolveBgeAssetPath("bge-small-vocab.txt");
 }
 
 function loadVocab(): Map<string, number> {

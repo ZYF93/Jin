@@ -19,6 +19,7 @@ import { applyUnifiedPatchFile, parseUnifiedPatch } from "./patch";
 import { normalizeProjectPath } from "./path-safety";
 import type { ProviderConfig } from "./provider";
 import { createResilientProviderFetch, resilientProviderFetch } from "./provider";
+import { formatSecretFindings, scanStagedContentForSecrets } from "./secret-scan";
 import { runShell, shellResultText } from "./shell";
 import { runProjectChecks } from "../verify/verify";
 import { grepFiles, globFiles } from "./code-search";
@@ -668,6 +669,8 @@ export class StagedWorkspace {
    */
   private readonly allowedPaths: ReadonlySet<string> | null;
   private readonly staged = new Map<string, { content: string | null }>();
+  /** Pre-run disk content per path, captured on first stage (secret scan baseline). */
+  private readonly originals = new Map<string, string | null>();
   private readonly diskWrites = new Set<string>();
   /** Write-tool calls made during this run (seeding retained edits excluded). */
   private touchedCount = 0;
@@ -800,6 +803,35 @@ export class StagedWorkspace {
     if (bytes > this.maxBytes) {
       throw new Error(
         `Content exceeds the ${Math.round(this.maxBytes / 1024)} KB edit limit: ${relative}`,
+      );
+    }
+    // Diff secret scan at the staging choke point (write_file and
+    // apply_patch both land here): only lines added vs the pre-run
+    // original count, findings are redacted, and the edit is refused
+    // whole so the model re-stages with an env reference instead.
+    if (!this.originals.has(relative)) {
+      const absolute = join(this.root, relative);
+      let original: string | null = null;
+      try {
+        if (existsSync(absolute) && statSync(absolute).isFile()) {
+          original = readFileSync(absolute, "utf8");
+        }
+      } catch {
+        original = null;
+      }
+      this.originals.set(relative, original);
+    }
+    const findings = scanStagedContentForSecrets(
+      relative,
+      content,
+      this.originals.get(relative) ?? null,
+    );
+    if (findings.length > 0) {
+      throw new Error(
+        `Refusing to stage ${relative}: added lines look like secrets ` +
+          `(${formatSecretFindings(findings)}). Read the value from an environment ` +
+          `variable or secret store instead of writing it into the project. ` +
+          `For a fake test fixture, add a jin-allow-secret comment on that line.`,
       );
     }
     this.staged.set(relative, { content });

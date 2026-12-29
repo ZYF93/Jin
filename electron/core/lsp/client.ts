@@ -4,6 +4,12 @@ import { extname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ScanMember } from "../scan/scanner";
 import type { LanguageServerSpec } from "./registry";
+import {
+  applyRenameEdits,
+  assertValidSymbolName,
+  parseWorkspaceEdit,
+  type RenamePlan,
+} from "./semantic";
 
 export interface LspFactSymbol {
   path: string;
@@ -38,6 +44,12 @@ export interface LspFacts {
   diagnostics: LspFactDiagnostic[];
   servers: LspServerFacts[];
   collectedAt: string;
+  /**
+   * Files a server actually published diagnostics for (empty list = clean).
+   * Absent in facts persisted before this field existed; the diagnostic
+   * gate treats absent coverage as "no baseline", never as clean.
+   */
+  diagnosticFiles?: string[];
 }
 
 interface PendingRequest {
@@ -107,16 +119,17 @@ function languageId(path: string): string {
 }
 
 function serverArgs(spec: LanguageServerSpec, command: string): string[] {
-  if (spec.args) return spec.args;
-  const base = command.split(/[\\/]/).pop() ?? command;
-  if (spec.id === "typescript" || spec.id === "vue") return ["--stdio"];
   if (spec.id === "typescript-bundled") {
-    // The bundled spec's `args` already points at the CLI; the launch helper
-    // adds the LSP protocol flag and the CLI as the first argv item.
-    const cli = spec.entryPath ?? "";
+    // The bundled spec's `args` points at the CLI but carries no protocol
+    // flag; launching without --stdio makes the server exit immediately.
+    // This branch must precede the generic args return below.
+    const cli = spec.entryPath ?? spec.args?.[0] ?? "";
     if (!cli) return [];
     return [cli, "--stdio"];
   }
+  if (spec.args) return spec.args;
+  const base = command.split(/[\\/]/).pop() ?? command;
+  if (spec.id === "typescript" || spec.id === "vue") return ["--stdio"];
   if (spec.id === "python" && base.includes("pyright")) return ["--stdio"];
   return [];
 }
@@ -223,6 +236,8 @@ export class LspClient {
   private readonly pending = new Map<number, PendingRequest>();
   private readonly diagnostics = new Map<string, LspFactDiagnostic[]>();
   private readonly diagnosticSeen = new Set<string>();
+  /** uri -> version last sent via didOpen/didChange. */
+  private readonly openedDocuments = new Map<string, number>();
   private closed = false;
   private readonly workspaceUri: string;
 
@@ -260,6 +275,7 @@ export class LspClient {
             textDocument: {
               documentSymbol: { hierarchicalDocumentSymbolSupport: true },
               publishDiagnostics: { relatedInformation: false },
+              rename: { prepareSupport: true },
             },
             workspace: {
               workspaceFolders: true,
@@ -412,26 +428,42 @@ export class LspClient {
     this.write({ jsonrpc: "2.0", method, params });
   }
 
-  async documentSymbols(
-    path: string,
-    timeoutMs = 4000,
-  ): Promise<{ symbols: LspFactSymbol[]; diagnosticsSeen: boolean }> {
+  /**
+   * Open (or refresh) a document with the server. Repeated didOpen for the
+   * same uri is a protocol error on strict servers, so re-opens become
+   * full-text didChange with a bumped version.
+   */
+  private openDocument(path: string): { uri: string; text: string } | null {
     const absolute = join(this.root, path);
     let text: string;
     try {
       text = readFileSync(absolute, "utf8");
     } catch {
-      return { symbols: [], diagnosticsSeen: false };
+      return null;
     }
     const uri = pathToFileURL(absolute).href;
-    this.notify("textDocument/didOpen", {
-      textDocument: {
-        uri,
-        languageId: languageId(path),
-        version: 1,
-        text,
-      },
-    });
+    const version = (this.openedDocuments.get(uri) ?? 0) + 1;
+    this.openedDocuments.set(uri, version);
+    if (version === 1) {
+      this.notify("textDocument/didOpen", {
+        textDocument: { uri, languageId: languageId(path), version, text },
+      });
+    } else {
+      this.notify("textDocument/didChange", {
+        textDocument: { uri, version },
+        contentChanges: [{ text }],
+      });
+    }
+    return { uri, text };
+  }
+
+  async documentSymbols(
+    path: string,
+    timeoutMs = 4000,
+  ): Promise<{ symbols: LspFactSymbol[]; diagnosticsSeen: boolean }> {
+    const opened = this.openDocument(path);
+    if (!opened) return { symbols: [], diagnosticsSeen: false };
+    const { uri } = opened;
     const result = await this.request(
       "textDocument/documentSymbol",
       { textDocument: { uri } },
@@ -446,6 +478,125 @@ export class LspClient {
   currentDiagnostics(path?: string): LspFactDiagnostic[] {
     if (path) return [...(this.diagnostics.get(path) ?? [])];
     return [...this.diagnostics.values()].flat();
+  }
+
+  /**
+   * Files the server has actually published diagnostics for (possibly an
+   * empty list = clean). This is the baseline-coverage set the diagnostic
+   * gate needs: a file absent here was never checked, not checked-clean.
+   */
+  diagnosticFiles(): string[] {
+    return [...this.diagnosticSeen];
+  }
+
+  /**
+   * Ask whether the symbol at a 1-based position can be renamed.
+   * Returns the current name when the server reports a range/placeholder,
+   * null when rename is not available there.
+   */
+  async prepareRename(
+    path: string,
+    line: number,
+    character: number,
+    timeoutMs = 8000,
+  ): Promise<{ name: string } | null> {
+    const opened = this.openDocument(path);
+    if (!opened) return null;
+    const result = await this.request(
+      "textDocument/prepareRename",
+      {
+        textDocument: { uri: opened.uri },
+        position: { line: line - 1, character: character - 1 },
+      },
+      timeoutMs,
+    );
+    if (!result || typeof result !== "object") return null;
+    const record = result as Record<string, unknown>;
+    if (typeof record.placeholder === "string") return { name: record.placeholder };
+    // Bare range response: read the name out of the document text.
+    const range = (record.range ?? record) as {
+      start?: { line?: unknown; character?: unknown };
+      end?: { line?: unknown; character?: unknown };
+    };
+    const startLine = range.start?.line;
+    const startChar = range.start?.character;
+    const endChar = range.end?.character;
+    if (
+      typeof startLine === "number" &&
+      typeof startChar === "number" &&
+      typeof endChar === "number"
+    ) {
+      const text = opened.text.split("\n")[startLine] ?? "";
+      const name = text.slice(startChar, endChar);
+      return name ? { name } : null;
+    }
+    return null;
+  }
+
+  /**
+   * Semantic rename: ask the server for a WorkspaceEdit and apply it to
+   * in-memory contents, returning a staging-ready plan. Nothing is written
+   * to disk here — the caller stages/commits through the usual scope and
+   * review machinery. `loadContent` supplies current text for every file
+   * the edit touches (defaults to reading from the project root).
+   */
+  async rename(
+    path: string,
+    line: number,
+    character: number,
+    newName: string,
+    options: {
+      timeoutMs?: number;
+      expectedOldText?: string;
+      loadContent?: (path: string) => string | null;
+      /**
+       * Files to open with the server before renaming. Some servers only
+       * return edits for open documents, so callers that know the likely
+       * referencing files (scan imports) should pass them; without this a
+       * cross-file rename can silently miss unopened files.
+       */
+      contextFiles?: readonly string[];
+    } = {},
+  ): Promise<RenamePlan> {
+    assertValidSymbolName(newName);
+    for (const contextFile of options.contextFiles ?? []) {
+      if (contextFile !== path) this.openDocument(contextFile);
+    }
+    const opened = this.openDocument(path);
+    if (!opened) throw new Error(`Cannot rename in missing file: ${path}`);
+    const result = await this.request(
+      "textDocument/rename",
+      {
+        textDocument: { uri: opened.uri },
+        position: { line: line - 1, character: character - 1 },
+        newName,
+      },
+      options.timeoutMs ?? 15000,
+    );
+    if (!result) throw new Error(`Language server returned no rename edit for ${path}.`);
+    const edits = parseWorkspaceEdit(result, this.root);
+    if (edits.length === 0) {
+      throw new Error(`Language server returned an empty rename edit for ${path}.`);
+    }
+    const contents = new Map<string, string>();
+    for (const editPath of new Set(edits.map((edit) => edit.path))) {
+      const content = options.loadContent
+        ? options.loadContent(editPath)
+        : (() => {
+            try {
+              return readFileSync(join(this.root, editPath), "utf8");
+            } catch {
+              return null;
+            }
+          })();
+      if (content === null) {
+        throw new Error(`Rename touches unreadable file: ${editPath}`);
+      }
+      contents.set(editPath, content);
+    }
+    return applyRenameEdits(edits, contents, {
+      expectedOldText: options.expectedOldText,
+    });
   }
 
   async waitForDiagnostics(timeoutMs = 600): Promise<void> {

@@ -72,7 +72,7 @@ A full walkthrough of the differences is in [docs/overview.md](docs/overview.md)
 
 **Jin fits when** the change is big enough that a diff is hard to trust: refactors, feature work across modules, and production code where a wrong edit is expensive. If you want to approve _what_ changes before _how_ it changes, this is the tool.
 
-**Jin is not for** one-off scripts, demos, or quick prototypes — a small fix doesn't need a proposal round-trip. It's also honest about its current limits: there is no true OS sandbox yet — an opt-in restricted-execution mode (environment whitelist with secret-looking variables stripped, best-effort network isolation and outside-workspace write prevention via Linux `unshare` mount namespace/`bwrap` read-only binds and macOS `sandbox-exec` write whitelist, none on Windows (detection only there), and post-run in-workspace write-scope detection; reads stay unrestricted) is a first step on top of allowlist + audit, not full isolation, the acceptance judge is still a model, and it's a 0.2.x project. See [docs/overview.md](docs/overview.md) for the full picture.
+**Jin is not for** one-off scripts, demos, or quick prototypes — a small fix doesn't need a proposal round-trip. It's also honest about its current limits: there is no true OS sandbox yet — an opt-in restricted-execution mode (environment whitelist with secret-looking variables stripped, best-effort network isolation and outside-workspace write prevention via Linux `unshare` mount namespace/`bwrap` read-only binds and macOS `sandbox-exec` write whitelist, none on Windows (detection only there), and post-run in-workspace write-scope detection; reads stay unrestricted) is a first step on top of allowlist + audit, not full isolation, the acceptance judge is still a model, and it's a 0.3.x project. See [docs/overview.md](docs/overview.md) for the full picture.
 
 ## What Jin does
 
@@ -219,6 +219,8 @@ pnpm test --run
 pnpm build:app          # compile the renderer and Electron main/preload bundles
 pnpm pack:dir           # create an unpacked desktop app for the current platform
 pnpm dist               # create the platform installer(s)
+pnpm verify:electron    # real-Electron frontend verification (xvfb on headless Linux)
+pnpm check:readme-numbers # fail if the numbers/version below drift from the tree
 ```
 
 A pre-commit hook (`.vite-hooks/pre-commit`, installed by `vp install` via the `prepare` script) auto-formats and auto-fixes staged code files (`vp fmt`, `vp lint --fix`), then re-lints with `--max-warnings 0`: anything auto-fix cannot repair blocks the commit instead of failing CI later. Bypass once with `git commit --no-verify`; CI remains the final gate and still enforces zero warnings.
@@ -227,7 +229,9 @@ Scan structure extraction runs in a worker thread (`dist-electron/scan-worker.cj
 
 LSP-based symbol discovery depends on language servers installed on the user's machine. The architecture scan still works without an LSP server, but symbol-level navigation and diagnostics will be limited for that language.
 
-By the numbers: ~66,000 lines of TypeScript across the Electron main process, React renderer, and shared IPC layer; 92 test files, 884 tests; three-platform desktop builds (Windows / macOS / Linux).
+`pnpm verify:electron` launches the repo's Electron binary (under `xvfb-run` when there is no display) and runs the actual hidden-window frontend verification — screenshots, DOM/console/network capture, auth injection, pixel-baseline record + compare — against a fixture project, or against a real project with `--project <root>`. Pixel baselines live in `.jin/frontend-verify-baselines/` by default and are only (re)written on explicit update (`JIN_UPDATE_PIXEL_BASELINES=1` or `--update-baselines`), never auto-created by a verify run.
+
+By the numbers: ~77,000 lines of TypeScript across the Electron main process, React renderer, and shared IPC layer; 118 test files, 1077 tests; three-platform desktop builds (Windows / macOS / Linux).
 
 ## Releases
 

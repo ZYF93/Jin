@@ -1,6 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { ArchSnapshot } from "../../../shared/ledger/types";
+import { translate, type Language } from "../../../shared/i18n";
 import type { ReuseCandidate, ReusePlan } from "../../../shared/ipc";
 import type { ScanResult, ScannedFile } from "../scan/scanner";
 import { bgeModelStatus, bgePipeline, type BgeModelStatus } from "./bge";
@@ -373,7 +374,7 @@ export class RagService {
     return this.docs.length;
   }
 
-  async search(query: string, limit = 8): Promise<ReuseCandidate[]> {
+  async search(query: string, limit = 8, language: Language = "en"): Promise<ReuseCandidate[]> {
     this.hydrate();
     const terms = [...new Set(tokenize(query))];
     if (terms.length === 0) return [];
@@ -445,7 +446,8 @@ export class RagService {
         symbol: doc.symbols.slice(0, 180),
         score: Math.round(score * 100) / 100,
         reason:
-          doc.responsibility || `Matches ${terms.slice(0, 5).join(", ")} in the scanned source.`,
+          doc.responsibility ||
+          translate(language, "rag.reasonMatches", { terms: terms.slice(0, 5).join(", ") }),
         snippet: snippetFor(doc.text, query),
       }));
   }
@@ -456,7 +458,7 @@ export class RagService {
    * old search path when BGE is not installed; when BGE is installed the
    * result is still useful but slightly less semantic.
    */
-  private searchSync(query: string, limit: number): ReuseCandidate[] {
+  private searchSync(query: string, limit: number, language: Language = "en"): ReuseCandidate[] {
     this.hydrate();
     const terms = [...new Set(tokenize(query))];
     if (terms.length === 0) return [];
@@ -501,7 +503,8 @@ export class RagService {
         symbol: doc.symbols.slice(0, 180),
         score: Math.round(score * 100) / 100,
         reason:
-          doc.responsibility || `Matches ${terms.slice(0, 5).join(", ")} in the scanned source.`,
+          doc.responsibility ||
+          translate(language, "rag.reasonMatches", { terms: terms.slice(0, 5).join(", ") }),
         snippet: snippetFor(doc.text, query),
       }));
   }
@@ -529,14 +532,17 @@ export class RagService {
     return this.bgeQueryVector(query);
   }
 
-  plan(query: string): ReusePlan {
-    const candidates = this.searchSync(query, 8);
+  plan(query: string, language: Language = "en"): ReusePlan {
+    const candidates = this.searchSync(query, 8, language);
     return {
       query,
       summary:
         candidates.length > 0
-          ? `Found ${candidates.length} existing unit${candidates.length === 1 ? "" : "s"} worth reusing before writing new code.`
-          : "No close existing implementation found; new code may be justified, but explain why reuse is not possible.",
+          ? translate(language, "rag.planFound", {
+              count: candidates.length,
+              plural: candidates.length === 1 ? "" : "s",
+            })
+          : translate(language, "rag.planNone"),
       candidates,
       createdAt: new Date().toISOString(),
     };

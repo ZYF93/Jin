@@ -110,6 +110,19 @@ describe("StagedWorkspace", () => {
     expect(MAX_STAGED_BYTES).toBe(2 * 1024 * 1024);
   });
 
+  it("refuses to stage added lines that look like secrets (redacted)", () => {
+    const root = fixture();
+    const workspace = new StagedWorkspace(root);
+    const fake = `ghp_${"A1b2C3d4".repeat(5)}`; // jin-allow-secret
+    expect(() => workspace.stageWrite("src/config.ts", `const k = "${fake}";\n`)).toThrow(
+      /look like secrets.*github-token/,
+    );
+    expect(workspace.size).toBe(0);
+    // Env reference stages fine.
+    workspace.stageWrite("src/config.ts", "const k = process.env.GITHUB_TOKEN;\n");
+    expect(workspace.size).toBe(1);
+  });
+
   it("refuses to read a file deleted in the same run", () => {
     const root = fixture();
     const workspace = new StagedWorkspace(root);

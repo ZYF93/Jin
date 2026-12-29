@@ -112,7 +112,8 @@ import { openJinIndex, type JinIndex } from "./db/jin-index";
 import { buildFileTree, readProjectFile, resolveProjectFile } from "./files/tree";
 import { ulid } from "./ids/ulid";
 import { detectLanguageServers } from "./lsp/registry";
-import { collectLspFacts } from "./lsp/facts";
+import { collectDiagnosticsForFiles, collectLspFacts } from "./lsp/facts";
+import { diagnosticGate } from "./lsp/semantic";
 import { LspMarketplace } from "./lsp/marketplace";
 import { LspStore } from "./lsp/store";
 import type { LspFacts } from "./lsp/client";
@@ -153,6 +154,7 @@ import {
 } from "./wal/record";
 import { HlcClock, formatHlc } from "./time/hlc";
 import { RagService, RagStore } from "./rag/rag";
+import { createRagClient, inProcessRagClient, type RagClient } from "./worker/rag-worker";
 import { evaluateReuse } from "./rag/reuse-guard";
 import { UsageLedger, type UsageSource } from "./metrics/usage";
 import { computeProjectMetrics } from "./metrics/metrics";
@@ -203,10 +205,20 @@ import { diffScanToOps, scanNodeIntents } from "./scan/import";
 import type { ScanResult } from "./scan/scanner";
 import { listSourceFilesInWorker, scanProjectInWorker } from "./worker/scan-worker";
 import { readScanManifest, writeScanManifest } from "./scan/manifest";
+import { assessArchitectureDrift, type ArchitectureDrift } from "./scan/drift";
+import { TokenBudget } from "./agent/token-budget";
+import {
+  changedLineNumbers,
+  coverageGateCheck,
+  evaluateCoverageGate,
+  loadCoverageArtifact,
+} from "./verify/coverage-gate";
 import { estimateArchitectureDesign, runArchitectureDesignAgent } from "./scan/arch-agent";
 import { gitState, runProjectChecks, verifyArchitecture } from "./verify/verify";
 import { runSmokeCheck } from "./verify/smoke";
 import { runFrontendVerify } from "./verify/frontend-verify";
+import { createProviderVisionJudge } from "./verify/vision-judge";
+import { presetFor } from "../../shared/model-presets";
 import { installMergeDriver, mergeInstructions } from "./git/merge-driver";
 import type { SettingsStore } from "./settings/app-settings";
 import {
@@ -290,6 +302,12 @@ import {
   unique,
   type ChatCache,
 } from "./session/session-helpers";
+import {
+  assembleFileContext,
+  diagnosticsBlock,
+  symbolWindowContent,
+  symbolsByPath,
+} from "./session/context-helpers";
 
 export {
   committedCancellationKey,
@@ -402,7 +420,9 @@ export class ProjectSession {
   private lspStore: LspStore;
   private lastLspFacts: LspFacts | null = null;
   private scanResult: ScanResult | null = null;
-  private rag: RagService;
+  /** Latest architecture-vs-code drift verdict from the structural scan. */
+  private lastArchitectureDrift: ArchitectureDrift | null = null;
+  private rag: RagClient;
   private readonly skills: SkillManager;
   /** Exposed to the IPC layer so Settings can edit/import MCP server config. */
   readonly mcp: McpManager;
@@ -568,7 +588,7 @@ export class ProjectSession {
     };
     this.branch = this.readGitBranch();
     this.index = openJinIndex(this.root);
-    this.rag = new RagService(new RagStore(this.index.db));
+    this.rag = this.makeRagClient();
     this.lspStore = new LspStore(this.index.db);
     this.loadWalIntoState();
     this.applyLoadedChat(this.loadChat());
@@ -608,6 +628,21 @@ export class ProjectSession {
     this.loadCheckpointsFromDisk();
     this.lsp = detectLanguageServers([], this.marketplace.specs());
     this.startWatcher();
+  }
+
+  /** RAG runs in the worker bundle; see worker/rag-worker.ts (batch 14). */
+  private makeRagClient(): RagClient {
+    return createRagClient({
+      dbPath: this.index.path,
+      fallbackStore: () => new RagStore(this.index.db),
+      onFallback: (reason) =>
+        console.warn(`Jin: RAG running in-process (worker unavailable): ${reason}`),
+    });
+  }
+
+  /** Where RAG actually runs, for the diagnostics bundle. */
+  ragExecutionStatus(): { via: "worker" | "fallback"; fallbackReason?: string } {
+    return this.rag.executionStatus();
   }
 
   /** Adopt a loaded chat cache, announcing corruption / image migration. */
@@ -696,7 +731,8 @@ export class ProjectSession {
     state.lsp = [];
     state.lastLspFacts = null;
     state.scanResult = null;
-    state.rag = new RagService(null);
+    state.lastArchitectureDrift = null;
+    state.rag = inProcessRagClient(new RagService(null));
     state.usage = new UsageLedger(root);
     state.taskMetrics = new TaskMetricsLedger(root);
     state.tools = { builtin: [], skills: [], mcpServers: [], updatedAt: nowIso() };
@@ -2255,10 +2291,11 @@ export class ProjectSession {
       total: listing.files.length,
     });
     this.emitState();
+    const previousManifest = readScanManifest(cachePath(this.root));
     const scanOutcome = await scanProjectInWorker(this.root, this.config, {
       signal,
       lspFacts: lspByPath,
-      manifest: readScanManifest(cachePath(this.root)),
+      manifest: previousManifest,
     });
     const scan = scanOutcome.result;
     // Worker failure falls back to a main-thread scan; say so in the scan
@@ -2268,6 +2305,22 @@ export class ProjectSession {
       scan.warnings.push(this.t("scan.workerFallback", { message: fallbackReason }));
     }
     this.scanResult = scan;
+    // Architecture drift: compare the approved graph against the fresh
+    // structural scan. Major/stale drift surfaces as a scan warning with an
+    // incremental rescan scope; minor drift is recorded silently so the
+    // graph can be refreshed without nagging on every hand edit.
+    this.lastArchitectureDrift = assessArchitectureDrift({
+      nodes: this.snapshot.nodes,
+      previousManifest,
+      currentManifest: scan.manifest,
+    });
+    if (
+      this.lastArchitectureDrift.warning &&
+      (this.lastArchitectureDrift.severity === "major" ||
+        this.lastArchitectureDrift.severity === "stale")
+    ) {
+      scan.warnings.push(this.lastArchitectureDrift.warning);
+    }
     void this.rag.update(this.root, scan, this.snapshot).catch((error: unknown) => {
       // The RAG index is a cache; a BGE model load failure must never block
       // the scan. Log and continue with the feature-hash vectors.
@@ -3078,7 +3131,7 @@ export class ProjectSession {
       let failureDraft = "";
       try {
         await this.ensureScan(signal);
-        const reusePlan = this.rag.plan(request);
+        const reusePlan = await this.rag.plan(request, this.deps.settings.get().language);
         let plan: PlanDraft;
         this.startStream(this.t("chat.streamPlanning"));
         let raw = "";
@@ -4838,55 +4891,12 @@ export class ProjectSession {
     } catch {
       return ""; // missing file (new component) — caller handles it
     }
-    const withLines = symbols.filter((symbol) => typeof symbol.line === "number");
-    if (withLines.length === 0) {
-      return content.slice(0, 28_000);
-    }
-    // Merge overlapping windows into line ranges so repeated symbols don't
-    // duplicate context.
-    const window = 40;
-    const ranges: Array<[number, number]> = withLines
-      .map((symbol): [number, number] => [
-        Math.max(1, (symbol.line as number) - window),
-        (symbol.line as number) + window,
-      ])
-      .sort((a, b) => a[0] - b[0]);
-    const merged: Array<[number, number]> = [];
-    for (const range of ranges) {
-      const last = merged.length ? merged[merged.length - 1] : null;
-      if (last && range[0] <= last[1] + 4) last[1] = Math.max(last[1], range[1]);
-      else merged.push([range[0], range[1]]);
-    }
-    const lines = content.split(/\r?\n/);
-    const picked: string[] = [];
-    let chars = 0;
-    for (const [from, to] of merged) {
-      const block = lines.slice(from - 1, to).join("\n");
-      picked.push(`// lines ${from}-${Math.min(to, lines.length)}\n${block}`);
-      chars += block.length;
-      if (chars > 28_000) break;
-    }
-    return picked.join("\n\n…\n\n");
+    return symbolWindowContent(content, symbols);
   }
 
   /** LSP diagnostics for the given files, rendered compactly for the prompt. */
   private diagnosticsFor(paths: readonly string[]): string {
-    const byPath = new Map<string, import("./lsp/client").LspFactDiagnostic[]>();
-    for (const diagnostic of this.lastLspFacts?.diagnostics ?? []) {
-      const list = byPath.get(diagnostic.path);
-      if (list) list.push(diagnostic);
-      else byPath.set(diagnostic.path, [diagnostic]);
-    }
-    const lines: string[] = [];
-    for (const path of unique(paths)) {
-      for (const diagnostic of byPath.get(path) ?? []) {
-        if (diagnostic.severity === "hint") continue;
-        lines.push(
-          `${diagnostic.path}:${diagnostic.line}:${diagnostic.character} [${diagnostic.severity}] ${diagnostic.source ? `${diagnostic.source}: ` : ""}${diagnostic.message}`,
-        );
-      }
-    }
-    return lines.slice(0, 40).join("\n");
+    return diagnosticsBlock(this.lastLspFacts?.diagnostics ?? [], paths);
   }
 
   /** Facet/L1 intents relevant to one worker's file scope (pure helper). */
@@ -4913,24 +4923,12 @@ export class ProjectSession {
   }
 
   private fileContext(paths: readonly string[], maxChars = 80_000, root = this.root): string {
-    const chunks: string[] = [];
-    let total = 0;
-    const symbolsByPath = new Map<string, Array<{ line?: number; character?: number }>>();
-    for (const symbol of this.lastLspFacts?.symbols ?? []) {
-      const list = symbolsByPath.get(symbol.path);
-      if (list) list.push(symbol);
-      else symbolsByPath.set(symbol.path, [symbol]);
-    }
-    for (const path of unique(paths)) {
-      if (total >= maxChars) break;
-      const symbols = symbolsByPath.get(path) ?? [];
-      const body = this.symbolWindow(path, root, symbols);
-      if (!body) continue;
-      const slice = body.slice(0, Math.min(28_000, maxChars - total));
-      chunks.push(`--- FILE: ${path} ${symbols.length ? "(symbol windows)" : ""} ---\n${slice}`);
-      total += slice.length;
-    }
-    return chunks.join("\n\n");
+    return assembleFileContext(
+      paths,
+      maxChars,
+      symbolsByPath(this.lastLspFacts?.symbols ?? []),
+      (path, symbols) => this.symbolWindow(path, root, symbols),
+    );
   }
 
   private safeWritePath(
@@ -5023,6 +5021,27 @@ export class ProjectSession {
     let latestProjectChecks: ImplementationCheck[] = retained?.projectChecks ?? [];
     let latestAcceptanceDetail: string | undefined = retained?.acceptanceDetail;
     const metricTokensAtStart = this.usageTokensTotal();
+    // Hard token budget for the whole run (workers + repair + acceptance):
+    // crossing it aborts the operation instead of letting a runaway loop
+    // spend unbounded tokens under the step cap. Retained edits survive
+    // through the normal cancellation path.
+    const implementBudget = new TokenBudget();
+    const onImplementUsage = (source: UsageSource, usage: ProviderTokenUsage): void => {
+      this.recordUsage(source, provider.model, usage);
+      const snapshot = implementBudget.record(usage);
+      if (snapshot.justExceeded && !signal.aborted) {
+        this.addMessage(
+          "assistant",
+          "error",
+          this.t("error.implementationTokenBudget", {
+            used: snapshot.usedTokens.toLocaleString(),
+            limit: snapshot.limitTokens.toLocaleString(),
+          }),
+          { proposalId: proposal.id },
+        );
+        operation.controller.abort();
+      }
+    };
     let latestAcceptanceCheck: ImplementationCheck | null = null;
     let latestConstraintRules: ConstraintRule[] = [];
     const attemptStartedAt = Date.now();
@@ -5118,7 +5137,11 @@ export class ProjectSession {
       const workspace = await createImplementationWorkspace(this.root, signal);
       implementationWorkspace = workspace;
       const reusePlan =
-        proposal.reusePlan ?? this.rag.plan(`${proposal.intent.title}\n${proposal.intent.goal}`);
+        proposal.reusePlan ??
+        (await this.rag.plan(
+          `${proposal.intent.title}\n${proposal.intent.goal}`,
+          this.deps.settings.get().language,
+        ));
       proposal.reusePlan = reusePlan;
       const wantedPaths = new Set<string>();
       for (const op of proposal.ops) {
@@ -5364,7 +5387,7 @@ ${TOOL_HIERARCHY_RULES}
                     };
                     this.emitState();
                   },
-                  onUsage: (usage) => this.recordUsage("eko", provider.model, usage),
+                  onUsage: (usage) => onImplementUsage("eko", usage),
                   onThinking: (text) => {
                     if (signal.aborted) return;
                     workerSections = upsertWorkerSection(workerSections, workerLabel, workerLabel, {
@@ -5744,6 +5767,62 @@ ${TOOL_HIERARCHY_RULES}
                 })),
               );
             }
+            // LSP diagnostics feedback: re-collect diagnostics for the
+            // changed files inside the isolated workspace and gate on NEW
+            // errors versus the scan baseline. A failure joins the checks,
+            // so its detail feeds the repair round like a failing test.
+            // Files the baseline never covered are reported, not gated.
+            if (this.lsp.some((status) => status.status === "available")) {
+              const changedPaths = currentChanged().map((edit) => edit.path);
+              try {
+                const collected = await collectDiagnosticsForFiles(
+                  workspace,
+                  changedPaths,
+                  this.lsp,
+                  { signal, specs: this.marketplace.specs() },
+                );
+                const gate = diagnosticGate({
+                  before: this.lastLspFacts?.diagnostics ?? [],
+                  after: collected.diagnostics,
+                  changedFiles: changedPaths,
+                  baselineCoveredFiles: new Set(this.lastLspFacts?.diagnosticFiles ?? []),
+                });
+                checks.push({
+                  name: "lsp diagnostics",
+                  status: gate.status,
+                  detail: gate.detail,
+                });
+              } catch (error) {
+                if (signal.aborted) throw error;
+                checks.push({
+                  name: "lsp diagnostics",
+                  status: "skip",
+                  detail: `Diagnostics collection failed: ${
+                    error instanceof Error ? error.message : String(error)
+                  }`,
+                });
+              }
+            }
+            // Changed-line coverage gate: only when the project's own test
+            // run produced a coverage artifact in the workspace. No
+            // artifact = no check at all (never a fabricated pass).
+            const coverageArtifact = loadCoverageArtifact(workspace);
+            if (coverageArtifact) {
+              const changedLines: Record<string, number[]> = {};
+              for (const edit of currentChanged()) {
+                if (edit.content === null) continue;
+                changedLines[edit.path] = changedLineNumbers(edit.originalContent, edit.content);
+              }
+              checks.push(
+                coverageGateCheck(
+                  evaluateCoverageGate({
+                    coverage: coverageArtifact.coverage,
+                    changedLines,
+                    artifactPath: coverageArtifact.path,
+                  }),
+                ),
+              );
+            }
             // Startup smoke check (opt-in, default off): briefly launch the
             // start/dev script in the isolated workspace. It joins the
             // deterministic stage, so a boot crash enters the repair loop
@@ -5776,6 +5855,14 @@ ${TOOL_HIERARCHY_RULES}
                   ),
                   signal,
                   sandbox: sandboxOn,
+                  ...(presetFor(provider.model)?.vision
+                    ? {
+                        visionJudge: createProviderVisionJudge({
+                          provider: provider as ProviderConfig,
+                        }),
+                        visionCriteria: acceptanceCriteria(proposal.intent),
+                      }
+                    : {}),
                 })),
               );
             }
@@ -5893,7 +5980,7 @@ ${TOOL_HIERARCHY_RULES}
                 this.setAgentWait("retry-wait", this.retryWaitMessage(wait.waitMs));
                 this.emitState();
               },
-              onUsage: (usage) => this.recordUsage("eko", provider.model, usage),
+              onUsage: (usage) => onImplementUsage("eko", usage),
             });
             return { edits: repair.edits, summary: repair.summary, warnings: repair.warnings };
           },
@@ -5941,7 +6028,7 @@ ${TOOL_HIERARCHY_RULES}
                 this.setAgentWait("retry-wait", this.retryWaitMessage(wait.waitMs));
                 this.emitState();
               },
-              onUsage: (usage) => this.recordUsage("implement", provider.model, usage),
+              onUsage: (usage) => onImplementUsage("implement", usage),
             });
             latestAcceptanceDetail = check.detail;
             latestAcceptanceCheck = check;
@@ -7030,9 +7117,12 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
       }
     }
     if (typeof this.index.clearAndReopen === "function") {
+      // The RAG worker holds its own handle on index.db; stop it before
+      // the file is deleted/reopened, then start a fresh client.
+      this.rag.dispose();
       removed.push(...this.index.clearAndReopen());
       // RagStore/LspStore captured the old db handle; rebind to the fresh one.
-      this.rag = new RagService(new RagStore(this.index.db));
+      this.rag = this.makeRagClient();
       this.lspStore = new LspStore(this.index.db);
       if (!this.walRepair) this.index.rebuild(this.records);
     }
@@ -7264,6 +7354,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
     // Seal first: from here on emitEvent drops everything, so this
     // session's teardown can never paint over the next project.
     this.closed = true;
+    this.rag.dispose();
     this.statePush.dispose();
     this.operations.cancelCurrent();
     if (this.streamTimer) clearTimeout(this.streamTimer);

@@ -65,6 +65,22 @@ describe("parseFrontendVerifyConfig", () => {
     expect(parseFrontendVerifyConfig("nope").ok).toBe(false);
   });
 
+  it("accepts a project-relative pixel baselineDir and rejects escaping ones", () => {
+    const ok = parseFrontendVerifyConfig({
+      routes: ["/"],
+      pixelDiff: { mode: "hard", threshold: 0.01, baselineDir: ".jin/baselines" },
+    });
+    expect(ok.ok).toBe(true);
+    if (ok.ok) expect(ok.config.pixelDiff?.baselineDir).toBe(".jin/baselines");
+    for (const baselineDir of ["../outside", "/abs/path", "a/../../b", ""]) {
+      const bad = parseFrontendVerifyConfig({
+        routes: ["/"],
+        pixelDiff: { mode: "warn", baselineDir },
+      });
+      expect(bad.ok).toBe(false);
+    }
+  });
+
   it("warns on non-loopback baseUrl and duplicate routes", () => {
     const result = parseFrontendVerifyConfig({
       baseUrl: "https://example.com",

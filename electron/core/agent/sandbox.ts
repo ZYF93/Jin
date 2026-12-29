@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /**
  * First-step execution sandbox for agent shell commands and project checks.
@@ -28,24 +29,36 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
  *   fails. macOS extends the `sandbox-exec` profile with
  *   `(deny file-write*)` plus an allow for the workspace subtree. The
  *   achieved level is reported as `filesystemIsolation`, never assumed.
- * - Windows: no mechanism is wired up, and that is stated, not papered
+ * - Windows: no mechanism is built in, and that is stated, not papered
  *   over. Job Objects bound resources and process lifetime but grant no
- *   filesystem or network whitelist, and a restricted token needs native
- *   Win32 calls Node's spawn cannot make without a native helper — so
- *   Windows reports network/filesystem isolation "none" and relies on the
- *   env whitelist, HOME/TMPDIR redirect, and write detection below.
+ *   filesystem or network whitelist, and a restricted token / AppContainer
+ *   needs native Win32 calls Node's spawn cannot make. A native helper
+ *   (`jin-sandbox-helper.exe`, protocol in docs/sandbox.md) is therefore
+ *   detected at runtime — bundled next to the app executable or named by
+ *   `JIN_SANDBOX_HELPER` — and used only when its `--self-test` probe
+ *   passes. Without it Windows reports isolation "none" and relies on
+ *   the env whitelist, HOME/TMPDIR redirect, and write detection below.
+ * - Reads are tiered, not whitelisted wholesale (a build needs the
+ *   toolchain): workspace and toolchain paths stay readable, the rest
+ *   of the filesystem stays readable too, but known credential stores
+ *   under the real HOME (~/.ssh, ~/.aws, ~/.gnupg, ~/.kube, ~/.npmrc,
+ *   …) are masked where the mechanism allows — bind-mounted empty /
+ *   /dev/null on Linux, `(deny file-read*)` in the macOS profile.
+ *   The achieved level is reported as `readIsolation`
+ *   ("sensitive-masked" is tier 1, not a full read whitelist).
  * - Inside-workspace writes are still detected, not prevented: the tree is
  *   snapshotted (path → mtime/size, bounded) before and after the command;
  *   writes outside the caller-provided allowed paths — or symlink escapes
  *   pointing outside the root — are reported as violations. Nothing is
- *   rolled back. Reads are not restricted on any platform (a build needs
- *   the toolchain), mountpoints whose paths contain spaces may stay
+ *   rolled back. Reads outside the credential-store mask are not
+ *   restricted (a build needs the toolchain), mountpoints whose paths
+ *   contain spaces may stay
  *   writable when the remount loop cannot parse them, and the writable
  *   `node_modules` exception is a deliberate hole. This is a stronger
  *   first step, still NOT a full OS sandbox.
  */
 
-export type NetworkIsolation = "unshare" | "sandbox-exec" | "none";
+export type NetworkIsolation = "unshare" | "sandbox-exec" | "windows-helper" | "none";
 
 /**
  * How writes outside the workspace are prevented, when they are:
@@ -57,7 +70,24 @@ export type NetworkIsolation = "unshare" | "sandbox-exec" | "none";
  * - "none": detection only (Windows always; Linux/macOS when every probe
  *   fails). Reported as-is so callers never claim prevention they lack.
  */
-export type FilesystemIsolation = "unshare-mount" | "bwrap" | "sandbox-exec" | "none";
+export type FilesystemIsolation =
+  | "unshare-mount"
+  | "bwrap"
+  | "sandbox-exec"
+  | "windows-helper"
+  | "none";
+
+/**
+ * Read restriction actually achieved:
+ * - "sensitive-masked": known credential stores under the real HOME are
+ *   masked (Linux bind mounts / macOS profile deny). Everything else —
+ *   workspace, toolchain, the rest of the filesystem — stays readable.
+ *   This is tier 1 of a read whitelist, not the whole thing.
+ * - "windows-helper": the native helper claims read masking.
+ * - "none": reads unrestricted (Windows without helper, Linux
+ *   network-only fallback, or no mechanism).
+ */
+export type ReadIsolation = "sensitive-masked" | "windows-helper" | "none";
 
 export interface SandboxOptions {
   /** Approved write paths (project-relative). Omit = only escape detection. */
@@ -201,6 +231,14 @@ export interface NetworkProbeDeps {
   platform?: NodeJS.Platform;
   /** Run a probe command; true when it exits 0. Injectable for tests. */
   runProbe?: (command: string, args: string[]) => boolean;
+  /** Real HOME whose credential stores get masked. Injectable for tests. */
+  homeDir?: string;
+  /** Explicit Windows helper path (else env/bundled candidates). */
+  helperPath?: string;
+  /** Existence check for helper candidates. Injectable for tests. */
+  fileExists?: (path: string) => boolean;
+  /** Environment for helper discovery (JIN_SANDBOX_HELPER). */
+  env?: NodeJS.ProcessEnv;
 }
 
 function defaultProbe(command: string, args: string[]): boolean {
@@ -223,7 +261,8 @@ let cachedIsolation: NetworkIsolation | null = null;
  * can exercise every platform branch.
  */
 export function detectNetworkIsolation(deps: NetworkProbeDeps = {}): NetworkIsolation {
-  const injected = deps.platform !== undefined || deps.runProbe !== undefined;
+  const injected =
+    deps.platform !== undefined || deps.runProbe !== undefined || deps.helperPath !== undefined;
   if (!injected && cachedIsolation !== null) return cachedIsolation;
   const platform = deps.platform ?? process.platform;
   const probe = deps.runProbe ?? defaultProbe;
@@ -237,7 +276,8 @@ export function detectNetworkIsolation(deps: NetworkProbeDeps = {}): NetworkIsol
       isolation = "sandbox-exec";
     }
   }
-  // win32 and anything else: no mechanism wired up — report "none" honestly.
+  if (platform === "win32" && detectWindowsHelper(deps)) isolation = "windows-helper";
+  // Anything else: no mechanism wired up — report "none" honestly.
   if (!injected) cachedIsolation = isolation;
   return isolation;
 }
@@ -260,6 +300,116 @@ export function wrapWithNetworkIsolation(
   return { executable, args: [...args] };
 }
 
+/** Credential stores under HOME that sandboxed commands must not read. */
+const SENSITIVE_HOME_DIRS = [
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  ".azure",
+  ".kube",
+  join(".config", "gcloud"),
+  join(".config", "gh"),
+  join(".docker"),
+  join("Library", "Keychains"),
+];
+const SENSITIVE_HOME_FILES = [
+  ".npmrc",
+  ".netrc",
+  ".git-credentials",
+  join(".docker", "config.json"),
+];
+
+export interface SensitiveReadPath {
+  path: string;
+  kind: "dir" | "file";
+}
+
+/**
+ * Credential-store paths under `home` to mask, excluding any that
+ * contain (or are inside) the workspace root — a project living under
+ * a sensitive directory keeps its own files readable (workspace tier
+ * wins), at the documented cost of that store staying readable.
+ */
+export function sensitiveReadPaths(root: string, home: string = homedir()): SensitiveReadPath[] {
+  const rootResolved = resolve(root);
+  const paths: SensitiveReadPath[] = [
+    ...SENSITIVE_HOME_DIRS.map((rel) => ({ path: join(home, rel), kind: "dir" as const })),
+    ...SENSITIVE_HOME_FILES.map((rel) => ({ path: join(home, rel), kind: "file" as const })),
+  ];
+  return paths.filter(({ path }) => {
+    const resolved = resolve(path);
+    const rootInside = rootResolved === resolved || rootResolved.startsWith(`${resolved}${sep}`);
+    const pathInsideRoot = resolved.startsWith(`${rootResolved}${sep}`);
+    return !rootInside && !pathInsideRoot;
+  });
+}
+
+export type ReadTier = "workspace" | "sensitive" | "toolchain" | "outside";
+
+const TOOLCHAIN_PREFIXES = [
+  "/usr",
+  "/bin",
+  "/sbin",
+  "/opt",
+  "/Library/Developer",
+  "/System/Library",
+  "C:\\Program Files",
+  "C:\\Windows",
+];
+
+/** Classify a path into the read tiers the sandbox enforces/reports. */
+export function classifyReadTier(root: string, path: string, home: string = homedir()): ReadTier {
+  const resolved = resolve(path);
+  const rootResolved = resolve(root);
+  if (resolved === rootResolved || resolved.startsWith(`${rootResolved}${sep}`)) return "workspace";
+  for (const sensitive of sensitiveReadPaths(root, home)) {
+    const target = resolve(sensitive.path);
+    if (resolved === target || resolved.startsWith(`${target}${sep}`)) return "sensitive";
+  }
+  if (
+    TOOLCHAIN_PREFIXES.some(
+      (prefix) =>
+        resolved === prefix ||
+        resolved.startsWith(`${prefix}${sep}`) ||
+        resolved.startsWith(`${prefix}/`),
+    )
+  ) {
+    return "toolchain";
+  }
+  return "outside";
+}
+
+/**
+ * Windows native-helper discovery. Feasibility (docs/sandbox.md): only a
+ * native binary can create a restricted token / AppContainer, assign a
+ * Job Object and apply WFP/network rules before exec; Node spawn cannot.
+ * Jin therefore ships no pretend mechanism — it detects a helper that
+ * speaks the documented protocol (`--self-test` exits 0;
+ * `--root <dir> --deny-network --mask-sensitive-reads -- <exe> <args…>`
+ * runs the command and passes through its exit code) and uses it only
+ * when the probe passes. Candidates, in order: explicit deps path,
+ * `JIN_SANDBOX_HELPER`, `jin-sandbox-helper.exe` next to the app
+ * executable. A candidate that exists but fails the probe is NOT used.
+ */
+export function windowsHelperCandidates(deps: NetworkProbeDeps = {}): string[] {
+  const env = deps.env ?? process.env;
+  const candidates: string[] = [];
+  if (deps.helperPath) candidates.push(deps.helperPath);
+  if (env.JIN_SANDBOX_HELPER) candidates.push(env.JIN_SANDBOX_HELPER);
+  candidates.push(join(dirname(process.execPath), "jin-sandbox-helper.exe"));
+  return [...new Set(candidates)];
+}
+
+export function detectWindowsHelper(deps: NetworkProbeDeps = {}): string | null {
+  const exists = deps.fileExists ?? existsSync;
+  const probe = deps.runProbe ?? defaultProbe;
+  for (const candidate of windowsHelperCandidates(deps)) {
+    if (!exists(candidate)) continue;
+    if (probe(candidate, ["--self-test"])) return candidate;
+  }
+  return null;
+}
+
 export interface SandboxWrapResult {
   executable: string;
   args: string[];
@@ -267,35 +417,49 @@ export interface SandboxWrapResult {
   networkIsolation: NetworkIsolation;
   /** Filesystem write-prevention level actually achieved. */
   filesystemIsolation: FilesystemIsolation;
+  /** Read-masking level actually achieved. */
+  readIsolation: ReadIsolation;
 }
 
 /**
  * Mount-namespace setup run inside `unshare -rmn`. Positional args:
  * $1 workspace root (bind read-write), $2 sandbox tmp dir to bind over
  * /tmp (empty = leave /tmp to the read-only remount), $3 symlinked
- * node_modules target to keep writable (empty = none); the rest is the
- * real command. Every other mount is remounted read-only; remount
+ * node_modules target to keep writable (empty = none), $4 empty dir
+ * bound over credential-store directories, then the sensitive paths
+ * to mask, a `--` separator, and the real command. Every other mount is remounted read-only; remount
  * failures are ignored (proc/sys/devpts refuse, and mountpoints with
  * escaped spaces in /proc/self/mounts do not parse — a named residual).
  * Setup failures before the remount loop exit 126 so the probe can tell
  * "mechanism unavailable" apart from the command's own failure.
  */
 const UNSHARE_MOUNT_SCRIPT = [
+  'root="$1"; tmp="$2"; nm="$3"; empty="$4"; shift 4',
   "mount --make-rprivate / || exit 126",
-  'mount --bind "$1" "$1" || exit 126',
-  'if [ -n "$2" ]; then mount --bind "$2" /tmp || exit 126; fi',
-  'if [ -n "$3" ]; then mount --bind "$3" "$3" || exit 126; fi',
+  'mount --bind "$root" "$root" || exit 126',
+  'if [ -n "$tmp" ]; then mount --bind "$tmp" /tmp || exit 126; fi',
+  'if [ -n "$nm" ]; then mount --bind "$nm" "$nm" || exit 126; fi',
+  // Mask credential stores (read tier 1): directories get the empty
+  // sandbox dir bound over them, files get /dev/null. Best-effort per
+  // path — one unmaskable store must not kill the whole mechanism,
+  // and the remount loop below turns the masks read-only.
+  'while [ "$1" != "--" ]; do',
+  '  if [ -d "$1" ]; then mount --bind "$empty" "$1" 2>/dev/null || true;',
+  '  elif [ -e "$1" ]; then mount --bind /dev/null "$1" 2>/dev/null || true; fi',
+  "  shift",
+  "done",
+  "shift",
   "for mp in $(awk '{print $2}' /proc/self/mounts | sort -ru); do",
-  '  case "$mp" in "$1") continue ;; esac',
-  '  if [ -n "$2" ] && [ "$mp" = /tmp ]; then continue; fi',
-  '  if [ -n "$3" ] && [ "$mp" = "$3" ]; then continue; fi',
+  '  case "$mp" in "$root") continue ;; esac',
+  '  if [ -n "$tmp" ] && [ "$mp" = /tmp ]; then continue; fi',
+  '  if [ -n "$nm" ] && [ "$mp" = "$nm" ]; then continue; fi',
   '  mount -o remount,ro,bind "$mp" 2>/dev/null || true',
   "done",
   // The inherited cwd references the pre-bind mount; re-resolve it by
   // physical path so relative writes go through the read-write root bind
   // instead of the now-read-only parent mount.
   'cd "$(pwd -P)" 2>/dev/null || true',
-  'shift 3; exec "$@"',
+  'exec "$@"',
 ].join("\n");
 
 function sandboxTmpDir(root: string): string {
@@ -329,12 +493,24 @@ function writableExceptions(root: string): { tmpBind: string; nodeModulesTarget:
   return { tmpBind, nodeModulesTarget };
 }
 
+function existingSensitivePaths(root: string, home?: string): SensitiveReadPath[] {
+  return sensitiveReadPaths(root, home).filter(({ path }) => existsSync(path));
+}
+
 function unshareMountWrap(
   executable: string,
   args: readonly string[],
   root: string,
+  home?: string,
 ): { executable: string; args: string[] } {
   const { tmpBind, nodeModulesTarget } = writableExceptions(root);
+  const emptyDir = join(root, ".jin", "cache", "sandbox-empty");
+  try {
+    ensureSandboxDir(root, emptyDir);
+  } catch {
+    // Masking is best-effort; a broken redirect dir already fails loudly
+    // in buildSandboxEnv before the command runs.
+  }
   return {
     executable: "unshare",
     args: [
@@ -346,6 +522,9 @@ function unshareMountWrap(
       resolve(root),
       tmpBind,
       nodeModulesTarget,
+      emptyDir,
+      ...existingSensitivePaths(root, home).map(({ path }) => path),
+      "--",
       executable,
       ...args,
     ],
@@ -357,6 +536,7 @@ function bwrapWrap(
   args: readonly string[],
   root: string,
   unshareNet: boolean,
+  home?: string,
 ): { executable: string; args: string[] } {
   const { tmpBind, nodeModulesTarget } = writableExceptions(root);
   const wrapped = [
@@ -370,6 +550,13 @@ function bwrapWrap(
   ];
   if (tmpBind) wrapped.push("--bind", tmpBind, "/tmp");
   if (nodeModulesTarget) wrapped.push("--bind", nodeModulesTarget, nodeModulesTarget);
+  // Mask credential stores (read tier 1): empty tmpfs over directories,
+  // /dev/null over files. Only existing paths — bwrap would otherwise
+  // create mount points inside the real HOME.
+  for (const sensitive of existingSensitivePaths(root, home)) {
+    if (sensitive.kind === "dir") wrapped.push("--tmpfs", sensitive.path);
+    else wrapped.push("--ro-bind", "/dev/null", sensitive.path);
+  }
   wrapped.push("--dev", "/dev");
   if (unshareNet) wrapped.push("--unshare-net");
   wrapped.push("--", executable, ...args);
@@ -387,15 +574,28 @@ function sbplString(path: string): string {
  * as Linux), plus the device nodes tools legitimately write to. SBPL
  * applies the last matching rule, so the allows follow the deny.
  */
-export function macosSandboxProfile(root: string): string {
+function macosSensitiveReadDeny(root: string, home?: string): string {
+  const targets = sensitiveReadPaths(root, home).map(({ path, kind }) =>
+    kind === "dir" ? `(subpath ${sbplString(path)})` : `(literal ${sbplString(path)})`,
+  );
+  return targets.length > 0 ? `(deny file-read* ${targets.join(" ")})` : "";
+}
+
+export function macosSandboxProfile(root: string, home?: string): string {
   const { nodeModulesTarget } = writableExceptions(root);
   const allows = [`(subpath ${sbplString(resolve(root))})`];
   if (nodeModulesTarget) allows.push(`(subpath ${sbplString(nodeModulesTarget)})`);
   allows.push('(literal "/dev/null")', '(literal "/dev/tty")', '(subpath "/dev/fd")');
   return (
     "(version 1)(allow default)(deny network*)(deny file-write*)" +
-    `(allow file-write* ${allows.join(" ")})`
+    `(allow file-write* ${allows.join(" ")})` +
+    macosSensitiveReadDeny(root, home)
   );
+}
+
+/** Network-only macOS fallback profile, still masking credential reads. */
+export function macosNetworkOnlyProfile(root: string, home?: string): string {
+  return MACOS_DENY_NETWORK_PROFILE + macosSensitiveReadDeny(root, home);
 }
 
 type SandboxMechanism =
@@ -403,6 +603,7 @@ type SandboxMechanism =
   | { kind: "bwrap"; unshareNet: boolean }
   | { kind: "sandbox-exec" }
   | { kind: "unshare-net-only" }
+  | { kind: "windows-helper"; helper: string }
   | { kind: "none" };
 
 const mechanismCache = new Map<string, SandboxMechanism>();
@@ -418,7 +619,8 @@ const mechanismCache = new Map<string, SandboxMechanism>();
  * unless deps are injected (tests), which bypasses the cache.
  */
 function detectSandboxMechanism(root: string, deps: NetworkProbeDeps): SandboxMechanism {
-  const injected = deps.platform !== undefined || deps.runProbe !== undefined;
+  const injected =
+    deps.platform !== undefined || deps.runProbe !== undefined || deps.helperPath !== undefined;
   const cacheKey = resolve(root);
   if (!injected) {
     const cached = mechanismCache.get(cacheKey);
@@ -434,12 +636,13 @@ function detectSandboxMechanism(root: string, deps: NetworkProbeDeps): SandboxMe
       "/bin/sh",
       ["-c", 'test -w "$1"', "jin-probe", resolve(root)],
       root,
+      deps.homeDir,
     );
     if (probe(mountProbe.executable, mountProbe.args)) {
       mechanism = { kind: "unshare-mount" };
     } else {
-      const bwrapNet = bwrapWrap("/usr/bin/true", [], root, true);
-      const bwrapPlain = bwrapWrap("/usr/bin/true", [], root, false);
+      const bwrapNet = bwrapWrap("/usr/bin/true", [], root, true, deps.homeDir);
+      const bwrapPlain = bwrapWrap("/usr/bin/true", [], root, false, deps.homeDir);
       if (probe(bwrapNet.executable, bwrapNet.args)) {
         mechanism = { kind: "bwrap", unshareNet: true };
       } else if (probe(bwrapPlain.executable, bwrapPlain.args)) {
@@ -449,13 +652,19 @@ function detectSandboxMechanism(root: string, deps: NetworkProbeDeps): SandboxMe
       }
     }
   } else if (platform === "darwin") {
-    if (probe("sandbox-exec", ["-p", macosSandboxProfile(root), "/usr/bin/true"])) {
+    if (probe("sandbox-exec", ["-p", macosSandboxProfile(root, deps.homeDir), "/usr/bin/true"])) {
       mechanism = { kind: "sandbox-exec" };
-    } else if (probe("sandbox-exec", ["-p", MACOS_DENY_NETWORK_PROFILE, "/usr/bin/true"])) {
+    } else if (
+      probe("sandbox-exec", ["-p", macosNetworkOnlyProfile(root, deps.homeDir), "/usr/bin/true"])
+    ) {
       mechanism = { kind: "unshare-net-only" };
     }
   }
-  // win32 and anything else: no mechanism — report "none" honestly.
+  if (platform === "win32") {
+    const helper = detectWindowsHelper(deps);
+    if (helper) mechanism = { kind: "windows-helper", helper };
+  }
+  // Anything else: no mechanism — report "none" honestly.
   if (!injected) mechanismCache.set(cacheKey, mechanism);
   return mechanism;
 }
@@ -476,30 +685,58 @@ export function wrapSandboxedCommand(
   switch (mechanism.kind) {
     case "unshare-mount":
       return {
-        ...unshareMountWrap(executable, args, root),
+        ...unshareMountWrap(executable, args, root, deps.homeDir),
         networkIsolation: "unshare",
         filesystemIsolation: "unshare-mount",
+        readIsolation: "sensitive-masked",
       };
     case "bwrap":
       return {
-        ...bwrapWrap(executable, args, root, mechanism.unshareNet),
+        ...bwrapWrap(executable, args, root, mechanism.unshareNet, deps.homeDir),
         networkIsolation: mechanism.unshareNet ? "unshare" : "none",
         filesystemIsolation: "bwrap",
+        readIsolation: "sensitive-masked",
       };
     case "sandbox-exec":
       return {
         executable: "sandbox-exec",
-        args: ["-p", macosSandboxProfile(root), executable, ...args],
+        args: ["-p", macosSandboxProfile(root, deps.homeDir), executable, ...args],
         networkIsolation: "sandbox-exec",
         filesystemIsolation: "sandbox-exec",
+        readIsolation: "sensitive-masked",
+      };
+    case "windows-helper":
+      return {
+        executable: mechanism.helper,
+        args: [
+          "--root",
+          resolve(root),
+          "--deny-network",
+          "--mask-sensitive-reads",
+          "--",
+          executable,
+          ...args,
+        ],
+        networkIsolation: "windows-helper",
+        filesystemIsolation: "windows-helper",
+        readIsolation: "windows-helper",
       };
     case "unshare-net-only": {
       const platform = deps.platform ?? process.platform;
-      const level: NetworkIsolation = platform === "darwin" ? "sandbox-exec" : "unshare";
+      if (platform === "darwin") {
+        return {
+          executable: "sandbox-exec",
+          args: ["-p", macosNetworkOnlyProfile(root, deps.homeDir), executable, ...args],
+          networkIsolation: "sandbox-exec",
+          filesystemIsolation: "none",
+          readIsolation: "sensitive-masked",
+        };
+      }
       return {
-        ...wrapWithNetworkIsolation(executable, args, level),
-        networkIsolation: level,
+        ...wrapWithNetworkIsolation(executable, args, "unshare"),
+        networkIsolation: "unshare",
         filesystemIsolation: "none",
+        readIsolation: "none",
       };
     }
     default:
@@ -508,6 +745,7 @@ export function wrapSandboxedCommand(
         args: [...args],
         networkIsolation: "none",
         filesystemIsolation: "none",
+        readIsolation: "none",
       };
   }
 }

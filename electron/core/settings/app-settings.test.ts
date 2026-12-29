@@ -19,10 +19,10 @@ afterEach(() => {
 });
 
 describe("agent smokeTest/sandbox settings", () => {
-  it("defaults smokeTest off and sandbox off (conservative)", () => {
+  it("defaults smokeTest off and sandbox ON (opt-out, docs/sandbox.md)", () => {
     const { settings } = store();
     expect(settings.get().agent.smokeTest).toBe("off");
-    expect(settings.get().agent.sandbox).toBe(false);
+    expect(settings.get().agent.sandbox).toBe(true);
   });
 
   it("round-trips patches", () => {
@@ -45,7 +45,8 @@ describe("agent smokeTest/sandbox settings", () => {
     );
     const loaded = settings.get();
     expect(loaded.agent.smokeTest).toBe("off");
-    expect(loaded.agent.sandbox).toBe(false);
+    // Invalid stored value falls back to the (now on) default.
+    expect(loaded.agent.sandbox).toBe(true);
   });
 
   it("ignores invalid patch values", () => {

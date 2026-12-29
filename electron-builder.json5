@@ -48,6 +48,13 @@
   // user-facing installer; the zip is the update payload.
   mac: {
     icon: "build/icon.icns",
+    // Signing/notarization prerequisites (batch 17): identity and Apple
+    // credentials come from CI env (CSC_LINK/CSC_NAME, APPLE_ID/...);
+    // scripts/check-signing.ts reports what is missing before release.
+    hardenedRuntime: true,
+    gatekeeperAssess: false,
+    entitlements: "build/entitlements.mac.plist",
+    entitlementsInherit: "build/entitlements.mac.plist",
     target: ["dmg", "zip"],
     category: "public.app-category.developer-tools",
     artifactName: "${productName}-Mac-${version}-Installer.${ext}",

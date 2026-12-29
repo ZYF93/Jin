@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -21,9 +21,21 @@ import {
 } from "lucide-react";
 import type { AppSettings, ProviderModel, SettingsPatch, ToolAuditEntry } from "../../shared/ipc";
 import { useT } from "../lib/i18n";
-import { copyText, errorMessage, formatCount, isImeComposing } from "../lib/utils";
+import { copyText, errorMessage, formatCount } from "../lib/utils";
 import { useJin } from "../state/useJin";
 import { ConstraintLibrarySection } from "./ConstraintLibrary";
+import { KeybindingsGroup } from "./settings-keybindings";
+import {
+  CommitNumber,
+  CommitSlider,
+  CommitText,
+  Group,
+  L,
+  Note,
+  Row,
+  Segmented,
+  type Lang,
+} from "./settings-primitives";
 import { RulesSection, TeamTab, ToolsTab, updateStatusText } from "./SettingsSections";
 import { SectionLabel, Spinner, ToggleSwitch } from "./ui";
 
@@ -53,9 +65,6 @@ import {
   type SettingsCategory,
 } from "./settings-page-model";
 
-type Lang = "en" | "zh";
-const L = (lang: Lang, zh: string, en: string): string => (lang === "zh" ? zh : en);
-
 const CATEGORY_ICONS: Record<SettingsCategory, typeof Cpu> = {
   model: Cpu,
   safety: ShieldCheck,
@@ -66,260 +75,6 @@ const CATEGORY_ICONS: Record<SettingsCategory, typeof Cpu> = {
   data: Database,
   constraints: Lock,
 };
-
-type Tag = "new" | "warn" | "danger" | undefined;
-
-function TagChip({ tag, lang }: { tag: Tag; lang: Lang }) {
-  if (!tag) return null;
-  const style =
-    tag === "new"
-      ? "border-[#4a3a6b] bg-[#221a33] text-[#b79cff]"
-      : tag === "warn"
-        ? "border-[#6b5216] bg-[#3a2c10] text-[#f5b544]"
-        : "border-[#6b352c] bg-[#3a1d19] text-[#ff7a6b]";
-  const label =
-    tag === "new"
-      ? L(lang, "建议新增", "New")
-      : tag === "warn"
-        ? L(lang, "调大慎重", "Raise with care")
-        : L(lang, "危险项", "Dangerous");
-  return (
-    <span
-      className={`rounded-full border px-1.5 py-px text-[10.5px] font-semibold whitespace-nowrap ${style}`}
-    >
-      {label}
-    </span>
-  );
-}
-
-function Row({
-  title,
-  desc,
-  tag,
-  lang,
-  children,
-}: {
-  title: string;
-  desc: string;
-  tag?: Tag;
-  lang: Lang;
-  children: ReactNode;
-}) {
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-x-7 gap-y-2 border-b border-[var(--border)] px-4 py-3 last:border-b-0">
-      <div className="min-w-[240px] flex-1">
-        <div className="flex items-center gap-2 text-[13.5px] font-semibold">
-          {title}
-          <TagChip tag={tag} lang={lang} />
-        </div>
-        <div className="mt-0.5 max-w-[620px] text-[12px] leading-relaxed text-[var(--muted)]">
-          {desc}
-        </div>
-      </div>
-      <div className="flex shrink-0 items-center gap-2">{children}</div>
-    </div>
-  );
-}
-
-function Group({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <section className="mt-5 first:mt-0">
-      <div className="mb-1.5 text-[11.5px] font-bold tracking-[0.12em] text-[var(--faint)] uppercase">
-        {title}
-      </div>
-      <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--panel)]">
-        {children}
-      </div>
-    </section>
-  );
-}
-
-function Note({ tone, children }: { tone: "blue" | "amber" | "red"; children: ReactNode }) {
-  const style =
-    tone === "blue"
-      ? "border-[#2c4a6b] bg-[#101c29] text-[#a9cdf2]"
-      : tone === "amber"
-        ? "border-[#6b5216] bg-[#241b0c] text-[#e8cf9a]"
-        : "border-[#6b352c] bg-[#26120f] text-[#f0b3aa]";
-  return (
-    <div className={`mt-3 rounded-xl border px-3.5 py-2.5 text-[12.5px] leading-relaxed ${style}`}>
-      {children}
-    </div>
-  );
-}
-
-function Segmented<T extends string>({
-  value,
-  options,
-  onChange,
-}: {
-  value: T;
-  options: Array<{ value: T; label: string }>;
-  onChange: (value: T) => void;
-}) {
-  return (
-    <div className="segmented flex-wrap">
-      {options.map((option) => (
-        <button
-          key={option.value}
-          type="button"
-          className={value === option.value ? "active" : ""}
-          onClick={() => onChange(option.value)}
-        >
-          {option.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-/** Text field committing on blur/Enter (immediate, no save button). */
-function CommitText({
-  value,
-  onCommit,
-  placeholder,
-  type = "text",
-  mono = false,
-  width = "w-[240px]",
-}: {
-  value: string;
-  onCommit: (value: string) => void;
-  placeholder?: string;
-  type?: string;
-  mono?: boolean;
-  width?: string;
-}) {
-  const [draft, setDraft] = useState(value);
-  const [focused, setFocused] = useState(false);
-  useEffect(() => {
-    if (!focused) setDraft(value);
-  }, [value, focused]);
-  const commit = (): void => {
-    if (draft !== value) onCommit(draft);
-  };
-  return (
-    <input
-      className={`field ${width} ${mono ? "font-mono-ui" : ""}`}
-      type={type}
-      value={draft}
-      placeholder={placeholder}
-      autoComplete="off"
-      onChange={(event) => setDraft(event.target.value)}
-      onFocus={() => setFocused(true)}
-      onBlur={() => {
-        setFocused(false);
-        commit();
-      }}
-      onKeyDown={(event) => {
-        if (event.key === "Enter" && !isImeComposing(event.nativeEvent)) {
-          (event.target as HTMLInputElement).blur();
-        }
-      }}
-    />
-  );
-}
-
-function CommitNumber({
-  value,
-  onCommit,
-  min,
-  max,
-  step = 1,
-  suffix,
-}: {
-  value: number;
-  onCommit: (value: number) => void;
-  min: number;
-  max: number;
-  step?: number;
-  suffix?: string;
-}) {
-  const [draft, setDraft] = useState(String(value));
-  const [focused, setFocused] = useState(false);
-  useEffect(() => {
-    if (!focused) setDraft(String(value));
-  }, [value, focused]);
-  const commit = (): void => {
-    const parsed = Number(draft);
-    if (Number.isFinite(parsed)) {
-      const clamped = Math.min(max, Math.max(min, parsed));
-      if (clamped !== value) onCommit(clamped);
-      setDraft(String(clamped));
-    } else {
-      setDraft(String(value));
-    }
-  };
-  return (
-    <span className="flex items-center gap-1.5">
-      <input
-        className="field font-mono-ui w-[120px] text-right"
-        type="number"
-        min={min}
-        max={max}
-        step={step}
-        value={draft}
-        onChange={(event) => setDraft(event.target.value)}
-        onFocus={() => setFocused(true)}
-        onBlur={() => {
-          setFocused(false);
-          commit();
-        }}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" && !isImeComposing(event.nativeEvent)) {
-            (event.target as HTMLInputElement).blur();
-          }
-        }}
-      />
-      {suffix ? <span className="text-[11.5px] text-[var(--faint)]">{suffix}</span> : null}
-    </span>
-  );
-}
-
-function CommitSlider({
-  value,
-  min,
-  max,
-  step,
-  format,
-  onCommit,
-}: {
-  value: number;
-  min: number;
-  max: number;
-  step: number;
-  format: (value: number) => string;
-  onCommit: (value: number) => void;
-}) {
-  const [draft, setDraft] = useState(value);
-  const [active, setActive] = useState(false);
-  useEffect(() => {
-    if (!active) setDraft(value);
-  }, [value, active]);
-  const commit = (): void => {
-    setActive(false);
-    if (draft !== value) onCommit(draft);
-  };
-  return (
-    <span className="flex items-center gap-2.5">
-      <input
-        type="range"
-        className="w-[160px] accent-[var(--accent)]"
-        min={min}
-        max={max}
-        step={step}
-        value={draft}
-        onChange={(event) => {
-          setActive(true);
-          setDraft(Number(event.target.value));
-        }}
-        onPointerUp={commit}
-        onKeyUp={commit}
-        onBlur={commit}
-      />
-      <span className="font-mono-ui w-[52px] text-right text-[12.5px]">{format(draft)}</span>
-    </span>
-  );
-}
 
 interface SectionProps {
   settings: AppSettings;
@@ -418,6 +173,7 @@ function ModelSection({ settings, lang, save }: SectionProps) {
           )}
         >
           <CommitText
+            label={L(lang, "服务地址 Base URL", "Base URL")}
             mono
             value={provider.baseUrl}
             placeholder="https://api.example.com/v1"
@@ -483,6 +239,7 @@ function ModelSection({ settings, lang, save }: SectionProps) {
         >
           <span className="flex flex-wrap items-center gap-1.5">
             <CommitText
+              label={L(lang, "模型", "Model")}
               mono
               width="w-[200px]"
               value={provider.model}
@@ -627,6 +384,7 @@ function ModelSection({ settings, lang, save }: SectionProps) {
           )}
         >
           <CommitSlider
+            label={L(lang, "温度 Temperature", "Temperature")}
             value={settings.agent.temperature}
             min={0}
             max={2}
@@ -645,6 +403,7 @@ function ModelSection({ settings, lang, save }: SectionProps) {
           )}
         >
           <CommitNumber
+            label={L(lang, "单次输出上限 maxTokens", "Max output tokens")}
             value={settings.agent.maxTokens}
             min={512}
             max={32000}
@@ -665,6 +424,7 @@ function ModelSection({ settings, lang, save }: SectionProps) {
           )}
         >
           <CommitNumber
+            label={L(lang, "上下文窗口", "Context window")}
             value={provider.contextWindow ?? 128000}
             min={1000}
             max={4000000}
@@ -682,6 +442,7 @@ function ModelSection({ settings, lang, save }: SectionProps) {
           )}
         >
           <CommitSlider
+            label={L(lang, "压缩触发比例", "Compaction ratio")}
             value={provider.compactionRatio ?? 0.8}
             min={0.1}
             max={1}
@@ -720,6 +481,7 @@ function ModelSection({ settings, lang, save }: SectionProps) {
         >
           <span className="flex items-center gap-1.5">
             <CommitNumber
+              label={L(lang, "价格（美元/百万 token）", "Prices (USD / 1M tokens)")}
               value={provider.inputPricePerMillion ?? 0}
               min={0}
               max={10000}
@@ -728,6 +490,7 @@ function ModelSection({ settings, lang, save }: SectionProps) {
             />
             <span className="text-[var(--faint)]">/</span>
             <CommitNumber
+              label={L(lang, "价格（美元/百万 token）", "Prices (USD / 1M tokens)")}
               value={provider.outputPricePerMillion ?? 0}
               min={0}
               max={10000}
@@ -750,6 +513,7 @@ function ModelSection({ settings, lang, save }: SectionProps) {
         >
           <span className="flex flex-wrap items-center gap-1.5">
             <CommitText
+              label={L(lang, "联网搜索接口", "Web search endpoint")}
               mono
               width="w-[220px]"
               value={provider.searchEndpoint ?? ""}
@@ -852,8 +616,8 @@ function SafetySection({ settings, lang, save }: SectionProps) {
           title={L(lang, "沙箱（受限执行）", "Sandbox (restricted execution)")}
           desc={L(
             lang,
-            "开：命令只带白名单环境变量（密钥类剥离）、HOME/TMP 指进隔离区、Linux（unshare mount/bwrap）/macOS（sandbox-exec）尽力禁网并阻止 workspace 外写入、跑完检测区内越界写入。关：继承完整环境。注意：不是完整 OS 沙箱（读不限制、node_modules 链接可写），Windows 无禁网与写入阻止、只能检测。默认关（剥环境会弄坏需要私有源/令牌的项目）。",
-            "On: env whitelist (secrets stripped), HOME/TMP redirected, best-effort network isolation and outside-workspace write prevention on Linux (unshare mount/bwrap) and macOS (sandbox-exec), in-workspace write-scope detection. Not a full OS sandbox (reads unrestricted, symlinked node_modules writable); Windows has neither network isolation nor write prevention, detection only. Default off.",
+            "开：命令只带白名单环境变量（密钥类剥离）、HOME/TMP 指进隔离区、Linux（unshare mount/bwrap）/macOS（sandbox-exec）尽力禁网、阻止 workspace 外写入并遮蔽 ~/.ssh 等凭证目录读取、跑完检测区内越界写入。关：继承完整环境。注意：不是完整 OS 沙箱（读不限制、node_modules 链接可写），Windows 无 helper 时无禁网与写入阻止、只能检测。默认开；需要私有源/令牌或联网装依赖的项目可关掉。",
+            "On: env whitelist (secrets stripped), HOME/TMP redirected, best-effort network isolation, outside-workspace write prevention and credential-store read masking (~/.ssh etc.) on Linux (unshare mount/bwrap) and macOS (sandbox-exec), in-workspace write-scope detection. Not a full OS sandbox (reads unrestricted, symlinked node_modules writable); Windows without a native helper has neither network isolation nor write prevention, detection only. Default on; turn it off for projects needing private registries/tokens or network installs.",
           )}
         >
           <ToggleSwitch
@@ -914,6 +678,7 @@ function SafetySection({ settings, lang, save }: SectionProps) {
           )}
         >
           <CommitNumber
+            label={L(lang, "单 worker 步数上限", "Worker step limit")}
             value={agent.maxSteps ?? 32}
             min={4}
             max={128}
@@ -932,6 +697,7 @@ function SafetySection({ settings, lang, save }: SectionProps) {
           )}
         >
           <CommitNumber
+            label={L(lang, "验收 repair 轮数", "Repair rounds")}
             value={agent.repairRounds ?? 2}
             min={0}
             max={5}
@@ -1000,6 +766,7 @@ function SafetySection({ settings, lang, save }: SectionProps) {
           )}
         >
           <CommitNumber
+            label={L(lang, "命令超时", "Command timeout")}
             value={agent.commandTimeoutSeconds ?? 120}
             min={5}
             max={600}
@@ -1075,6 +842,7 @@ function ScanSection({ settings, lang, save }: SectionProps) {
           )}
         >
           <CommitNumber
+            label={L(lang, "单轮扫描 token 预算", "Scan token budget")}
             value={agent.scanTokenBudget ?? 200000}
             min={10000}
             max={2000000}
@@ -1110,6 +878,7 @@ function ScanSection({ settings, lang, save }: SectionProps) {
           )}
         >
           <CommitNumber
+            label={L(lang, "L0 攻坚次数", "L0 attempts")}
             value={agent.l0MaxAttempts ?? 3}
             min={1}
             max={6}
@@ -1250,6 +1019,7 @@ function GitSection({ settings, lang, save, onClose }: SectionProps & { onClose?
           )}
         >
           <CommitText
+            label={L(lang, "显示名", "Display name")}
             value={settings.identity.name}
             onCommit={(v) => v.trim() && save({ userName: v.trim() })}
           />
@@ -1260,6 +1030,7 @@ function GitSection({ settings, lang, save, onClose }: SectionProps & { onClose?
           desc={L(lang, "写进 WAL 与提交信息，可留空。", "Written into WAL/commits; may be empty.")}
         >
           <CommitText
+            label={L(lang, "邮箱", "Email")}
             value={settings.identity.email}
             placeholder="you@example.com"
             onCommit={(v) => save({ userEmail: v.trim() })}
@@ -1344,15 +1115,6 @@ function GitSection({ settings, lang, save, onClose }: SectionProps & { onClose?
     </>
   );
 }
-
-const SHORTCUTS: Array<[string, string, string]> = [
-  ["⌘K", "命令面板", "Command palette"],
-  ["⌘O", "打开项目", "Open project"],
-  ["⌘⇧N", "新建项目", "New project"],
-  ["⌘⇧S", "扫描", "Scan"],
-  ["⌘⇧⏎", "批准并实现", "Approve & implement"],
-  ["⌘,", "设置", "Settings"],
-];
 
 function LookSection({ settings, lang, save }: SectionProps) {
   return (
@@ -1439,6 +1201,7 @@ function LookSection({ settings, lang, save }: SectionProps) {
           )}
         >
           <CommitSlider
+            label={L(lang, "字号缩放", "Font scale")}
             value={settings.ui.fontScale ?? 1}
             min={0.85}
             max={1.3}
@@ -1448,35 +1211,7 @@ function LookSection({ settings, lang, save }: SectionProps) {
           />
         </Row>
       </Group>
-      <Group title={L(lang, "快捷键", "Shortcuts")}>
-        <Row
-          lang={lang}
-          title={L(lang, "命令面板", "Command palette")}
-          desc={L(
-            lang,
-            "搜命令与项目。改键尚未落地，当前固定 ⌘K / Ctrl+K。",
-            "Search commands and projects. Rebinding is not implemented yet; fixed to ⌘K / Ctrl+K.",
-          )}
-        >
-          <span className="font-mono-ui text-[12.5px]">⌘K</span>
-        </Row>
-        <div className="px-4 py-3">
-          <div className="text-[13.5px] font-semibold">
-            {L(lang, "常用快捷键一览", "Shortcut reference")}
-          </div>
-          <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
-            {SHORTCUTS.map(([keys, zh, en]) => (
-              <div
-                key={keys}
-                className="flex items-center justify-between rounded-lg border border-[var(--border)] px-2.5 py-1.5 text-[12px]"
-              >
-                <span>{L(lang, zh, en)}</span>
-                <span className="font-mono-ui text-[var(--muted)]">{keys}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      </Group>
+      <KeybindingsGroup settings={settings} lang={lang} save={save} />
     </>
   );
 }
@@ -1686,6 +1421,7 @@ function DataSection({ settings, lang, save, saveAsync }: SectionProps) {
           )}
         >
           <CommitText
+            label={L(lang, "更新源", "Update feed")}
             mono
             width="w-[280px]"
             value={settings.updates.feedUrl}
