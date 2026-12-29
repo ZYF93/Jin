@@ -39,6 +39,21 @@ jobs:
       - name: Test
         run: pnpm test --run
 
+      - name: Format, lint, type check (vp check, warnings denied)
+        run: pnpm exec vp check --deny-warnings
+
+      - name: README numbers guard
+        run: pnpm check:readme-numbers
+
+      - name: BGE asset guard (ONNX header + pinned sha256)
+        run: pnpm check:bge
+
+      - name: BGE real inference
+        run: pnpm verify:bge
+
+      - name: Signing config check
+        run: pnpm check:signing
+
   build:
     name: Build and smoke test (${{ matrix.os }})
     needs: verify
@@ -87,6 +102,15 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y xvfb
 
+      - name: BGE + signing guards (packaging must not bypass them)
+        shell: bash
+        run: |
+          pnpm check:bge
+          pnpm check:signing
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            node scripts/check-windows-helper.mjs
+          fi
+
       - name: Build app bundles
         run: pnpm build:app
 
@@ -119,12 +143,36 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
 
+      - name: Release guard (checksums + latest metadata content)
+        shell: bash
+        env:
+          # Strict signing only once certificates are provisioned:
+          # set the JIN_RELEASE_STRICT repository variable to "1" then.
+          JIN_RELEASE_STRICT: ${{ vars.JIN_RELEASE_STRICT }}
+        run: |
+          # electron-builder output dir: release/<version>/ or release/
+          dir="$(find release -maxdepth 2 -name 'latest*.yml' -printf '%h\n' | head -n 1)"
+          if [[ -z "$dir" ]]; then
+            echo "no latest*.yml under release/; updater metadata missing" >&2
+            exit 1
+          fi
+          case "${{ runner.os }}" in
+            Linux) platform=linux ;;
+            macOS) platform=mac ;;
+            Windows) platform=win ;;
+          esac
+          # Build job writes SHA256SUMS; publish re-verifies it against
+          # the downloaded artifacts (not self-certifying, audit H10).
+          pnpm release:guard -- --dir "$dir" --platforms "$platform" --write-checksums
+          mv "$dir/SHA256SUMS" "$dir/SHA256SUMS-$platform"
+
       - name: Upload installers and update metadata
         uses: actions/upload-artifact@v7
         with:
           name: jin-${{ matrix.os }}
           path: |
             release/**/Jin-*
+            release/**/SHA256SUMS*
             release/**/latest*.yml
             release/**/*.blockmap
             !release/**/*-unpacked/**
@@ -148,6 +196,29 @@ jobs:
           pattern: jin-*
           path: release-assets
           merge-multiple: true
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.15.0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install (for release guard)
+        run: pnpm install --frozen-lockfile
+
+      - name: Release guard verify (pre-existing checksums, all platforms)
+        shell: bash
+        env:
+          JIN_RELEASE_STRICT: ${{ vars.JIN_RELEASE_STRICT }}
+        run: |
+          # Artifacts from three OS jobs merge into release-assets/;
+          # checksums were written per-platform in the build jobs.
+          # Verify each platform dir that carries its own SHA256SUMS,
+          # or the merged dir when checksums merged with artifacts.
+          pnpm release:guard -- --dir release-assets --platforms mac,win,linux --combine-checksums
 
       - name: Create release and upload installers
         env:
