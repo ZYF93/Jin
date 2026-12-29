@@ -1,24 +1,11 @@
-# Jin main-branch CI — MANUAL SUBMIT REQUIRED.
-#
-# This file is delivered outside the repository on purpose: the snapshot
-# push channel cannot carry workflow files, so this workflow is NOT active
-# until it is committed by hand to:
-#
-#   .github/workflows/ci.yml
-#
-# Until then, pushing to main triggers no CI at all (package-smoke runs on
-# pull requests touching packaging paths, release runs on v* tags), and the
-# local gates (vp check / vp test / pnpm lint / pnpm build:app) are the
-# only evidence.
-#
-# Validated against the repo on 2026-12-25: action versions, pnpm 12.15.0
-# and Node 24 match package-smoke.yml / release.yml and package.json
-# devEngines; typecheck/lint/test/build:app/check:bge scripts all exist.
-# `lfs: true` pulls the BGE weights so the BGE test really runs instead of
-# skipping, and the check:bge step fails loudly if the asset is still an
-# LFS pointer (which would silently degrade retrieval in a packaged build).
-
 name: CI
+
+# Audit H10/M4/L6 + CI expansion: the guards that existed only as
+# package.json scripts (README numbers, BGE asset/inference, golden
+# eval framework, evidence replay, scan bench, UI E2E) now run here.
+# NOTE: workflow files cannot ride a snapshot push; this file must be
+# committed to .github/workflows/ci.yml by the user (see handoff copy
+# Jin-ci-ci.yml-2026-12-29.yml in proactivity/).
 
 on:
   push:
@@ -30,12 +17,75 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   verify:
-    name: Verify (typecheck / lint / test / build)
+    name: Verify (check/lint/test/build + guards)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          lfs: true
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.15.0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Format, lint, type check (vp check, warnings denied)
+        run: pnpm exec vp check --deny-warnings
+
+      - name: Lint (zero warnings)
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Test
+        run: pnpm test --run
+
+      - name: README numbers guard
+        run: pnpm check:readme-numbers
+
+      - name: BGE asset guard (ONNX header + pinned sha256)
+        run: pnpm check:bge
+
+      - name: BGE real inference
+        run: pnpm verify:bge
+
+      - name: Signing config report (strict only with certificates)
+        run: pnpm check:signing
+
+      - name: Golden eval framework (fake runner, not model evidence)
+        run: pnpm eval:golden -- --fake
+
+      - name: Scan evidence replay (when packs are committed)
+        shell: bash
+        run: |
+          if compgen -G "tests/evidence/*.evidence.json" > /dev/null; then
+            pnpm scan:evidence -- --replay-dir tests/evidence
+          else
+            echo "no evidence packs committed yet; recording channel is scripts/scan-evidence.ts"
+          fi
+
+      - name: Scan benchmark regression ceiling
+        run: pnpm bench:scan -- --max-cold-ms 60000 --max-warm-ms 60000
+
+      - name: Build app bundles
+        run: pnpm build:app
+
+  e2e:
+    name: UI E2E (Linux xvfb, screenshot baseline)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -55,17 +105,11 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
 
-      - name: BGE model asset is real (not an LFS pointer)
-        run: pnpm check:bge
-
-      - name: Typecheck
-        run: pnpm typecheck
-
-      - name: Lint
-        run: pnpm lint
-
-      - name: Test
-        run: pnpm test --run
+      - name: Install xvfb
+        run: sudo apt-get update && sudo apt-get install -y xvfb
 
       - name: Build app bundles
         run: pnpm build:app
+
+      - name: E2E UI screenshot diff (tests/e2e/baselines/linux)
+        run: xvfb-run -a pnpm e2e:ui
