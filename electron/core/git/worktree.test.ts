@@ -1,6 +1,6 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import {
   dirtyPorcelainLines,
@@ -13,7 +13,11 @@ import {
   type GitRunner,
 } from "./worktree";
 
-const ROOT = "/home/dev/repo";
+// Canonical tmp base: a literal "/home/dev/repo" is rewritten by the
+// service's realpath canonicalization on macOS (/home is a firmlink to
+// /System/Volumes/Data/home), so the fake root must start canonical.
+const ROOT = join(realpathSync(tmpdir()), "jin-dev", "repo");
+const WORKTREES = join(dirname(ROOT), "repo-jin-worktrees");
 
 function fakeGit(handlers: Record<string, string>): { run: GitRunner; calls: string[][] } {
   const calls: string[][] = [];
@@ -36,11 +40,11 @@ const LIST = [
   "HEAD abcdef1234567890",
   "branch refs/heads/main",
   "",
-  "worktree /home/dev/repo-jin-worktrees/fix-login",
+  `worktree ${join(WORKTREES, "fix-login")}`,
   "HEAD 1234567890abcdef",
   "branch refs/heads/jin/fix-login",
   "",
-  "worktree /home/dev/detached",
+  `worktree ${join(dirname(ROOT), "detached")}`,
   "HEAD 9999999999999999",
   "detached",
   "",
@@ -73,13 +77,13 @@ describe("WorktreeService", () => {
     const { run, calls } = fakeGit({ "worktree list": LIST });
     const service = new WorktreeService(ROOT, run);
     const created = await service.create({ slug: "add-cache" });
-    expect(created.path).toBe("/home/dev/repo-jin-worktrees/add-cache");
+    expect(created.path).toBe(join(WORKTREES, "add-cache"));
     expect(calls).toContainEqual([
       "worktree",
       "add",
       "-b",
       "jin/add-cache",
-      "/home/dev/repo-jin-worktrees/add-cache",
+      join(WORKTREES, "add-cache"),
       "HEAD",
     ]);
   });
@@ -148,12 +152,7 @@ describe("WorktreeService", () => {
     const { run, calls } = fakeGit({ "worktree list": LIST });
     const service = new WorktreeService(ROOT, run);
     await service.remove("fix-login", { force: true });
-    expect(calls).toContainEqual([
-      "worktree",
-      "remove",
-      "--force",
-      "/home/dev/repo-jin-worktrees/fix-login",
-    ]);
+    expect(calls).toContainEqual(["worktree", "remove", "--force", join(WORKTREES, "fix-login")]);
     expect(calls.flat()).not.toContain("branch");
   });
 });

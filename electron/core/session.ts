@@ -5371,13 +5371,23 @@ export class ProjectSession {
     root = this.root,
   ): { relative: string; absolute: string } {
     const clean = normalizeProjectPath(relativePath);
-    const rootReal = resolve(root);
-    const absolute = resolve(rootReal, clean);
-    if (absolute !== rootReal && !absolute.startsWith(`${rootReal}${sep}`)) {
+    const rootResolved = resolve(root);
+    const absolute = resolve(rootResolved, clean);
+    if (absolute !== rootResolved && !absolute.startsWith(`${rootResolved}${sep}`)) {
       throw new Error(this.t("error.pathEscapesRoot", { path: relativePath }));
     }
-    if (existsSync(absolute)) {
-      const real = realpathSync(absolute);
+    // Compare realpaths on BOTH sides: rootResolved is lexical (/var/… on
+    // macOS) while realpathSync(target) is canonical (/private/var/…), so
+    // the old check branded every existing file under a symlinked root an
+    // escape. Judge the deepest existing ancestor so a symlinked parent
+    // directory cannot smuggle a not-yet-created leaf outside either.
+    const rootReal = existsSync(rootResolved) ? realpathSync(rootResolved) : rootResolved;
+    let ancestor = absolute;
+    while (!existsSync(ancestor) && dirname(ancestor) !== ancestor) {
+      ancestor = dirname(ancestor);
+    }
+    if (existsSync(ancestor)) {
+      const real = realpathSync(ancestor);
       if (real !== rootReal && !real.startsWith(`${rootReal}${sep}`)) {
         throw new Error(this.t("error.pathEscapesSymlink", { path: relativePath }));
       }
@@ -8622,16 +8632,35 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
   }
 
   close(): void {
+    // Idempotent: project switch, quit, and test teardown may all close
+    // the same session; a second close must not throw or re-run teardown.
+    if (this.closed) return;
     // Seal first: from here on emitEvent drops everything, so this
     // session's teardown can never paint over the next project.
     this.closed = true;
-    this.rag.dispose();
-    this.statePush.dispose();
+    // Each step is best-effort and isolated: one failing dispose (a stub
+    // rag client in tests, a watcher already gone) must not skip the
+    // index close that releases the SQLite file handle.
+    try {
+      this.rag.dispose();
+    } catch {
+      // best effort
+    }
+    try {
+      this.statePush.dispose();
+    } catch {
+      // best effort
+    }
     this.operations.cancelCurrent();
     if (this.streamTimer) clearTimeout(this.streamTimer);
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     if (this.sourceTimer) clearTimeout(this.sourceTimer);
-    this.watcher?.close();
+    try {
+      this.watcher?.close();
+    } catch {
+      // best effort
+    }
+    this.watcher = null;
     for (const watcher of this.sourceWatchers) {
       try {
         watcher.close();

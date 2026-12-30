@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { Actor, ImplementationRecord, Intent } from "../../shared/ledger/types";
@@ -9,6 +9,7 @@ import { createCheckpoint } from "./agent/checkpoint";
 import { diffHashForChanges, emptySnapshot, hashSnapshot } from "./arch/snapshot";
 import { ulid } from "./ids/ulid";
 import { ProjectSession, type SessionDeps } from "./session";
+import { removeTempDir, TeardownTracker } from "./session-test-teardown";
 import { checkpointsPath, writeCheckpoints } from "./session/checkpoint-store";
 import { formatHlc } from "./time/hlc";
 import { appendRecords } from "./wal/io";
@@ -22,6 +23,7 @@ const SESSION_TEST_TIMEOUT_MS = 15_000;
 
 const ACTOR: Actor = { id: "user:test", kind: "user", name: "tester" };
 let roots: string[] = [];
+const teardown = new TeardownTracker();
 let hlcCounter = 0;
 
 function nextHlc(): string {
@@ -172,7 +174,7 @@ function makeSession(root: string): ProjectSession {
     emit: () => undefined,
     marketplace: { specs: () => [] },
   } as unknown as SessionDeps;
-  return new ProjectSession(root, deps);
+  return teardown.track(new ProjectSession(root, deps));
 }
 
 interface Internals {
@@ -187,9 +189,11 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // Sessions are also closed in-test; tracking covers assertion-failure
+  // paths so the SQLite index/watcher never outlives the temp tree.
+  teardown.closeAll();
   for (const root of roots) {
-    if (existsSync(root))
-      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    if (existsSync(root)) removeTempDir(root);
   }
   vi.restoreAllMocks();
 });

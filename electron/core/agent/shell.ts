@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, realpathSync } from "node:fs";
-import { join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { normalizeProjectPath } from "./path-safety";
 import { rewriteWithRtk, rtkPathEnv, type RtkRewrite } from "./rtk";
 import {
@@ -180,12 +180,24 @@ export function validateShellCommand(command: string, root: string, cwd?: string
     }
   }
   // Resolve and realpath the working directory so symlinks cannot escape root.
+  // Canonicalize the deepest EXISTING ancestor and re-append the missing
+  // suffix: comparing a lexical missing path (/var/folders/…/missing on
+  // macOS) against the real root (/private/var/folders/…) misreports every
+  // missing cwd under a symlinked root as an escape instead of not-exist,
+  // and a missing leaf under a symlinked dir must still be judged by where
+  // that symlink actually points.
   const folder = cwd?.trim() && cwd.trim() !== "." ? normalizeProjectPath(cwd) : "";
   const absolute = folder ? resolve(root, folder) : resolve(root);
   const realRoot = realpathSync(root);
-  const realFolder = existsSync(absolute) ? realpathSync(absolute) : absolute;
+  const suffix: string[] = [];
+  let ancestor = absolute;
+  while (!existsSync(ancestor) && dirname(ancestor) !== ancestor) {
+    suffix.unshift(basename(ancestor));
+    ancestor = dirname(ancestor);
+  }
+  const realFolder = join(existsSync(ancestor) ? realpathSync(ancestor) : ancestor, ...suffix);
   const rel = relative(realRoot, realFolder);
-  if (rel.startsWith("..") || (rel && rel.split(sep).includes(".."))) {
+  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new Error("Working directory must stay inside the project root");
   }
   if (!existsSync(realFolder)) {

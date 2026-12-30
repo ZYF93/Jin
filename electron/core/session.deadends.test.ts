@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { ProjectSession, type SessionDeps } from "./session";
+import { removeTempDir, TeardownTracker } from "./session-test-teardown";
 
 process.env.JIN_QUIET = "1";
 
@@ -12,6 +13,7 @@ process.env.JIN_QUIET = "1";
 const SESSION_TEST_TIMEOUT_MS = 15_000;
 
 let tmpDir: string;
+const teardown = new TeardownTracker();
 
 beforeEach(() => {
   tmpDir = join(tmpdir(), `jin-deadends-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -21,8 +23,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (existsSync(tmpDir))
-    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  teardown.closeAll();
+  if (existsSync(tmpDir)) removeTempDir(tmpDir);
   vi.restoreAllMocks();
 });
 
@@ -57,7 +59,7 @@ function makeSession(): ProjectSession {
     emit: () => undefined,
     marketplace: { specs: () => [] },
   } as unknown as SessionDeps;
-  return new ProjectSession(tmpDir, deps);
+  return teardown.track(new ProjectSession(tmpDir, deps));
 }
 
 describe("dead-end audit batch 2 (session level)", () => {

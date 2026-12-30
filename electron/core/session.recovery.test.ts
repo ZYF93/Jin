@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -6,6 +6,7 @@ import type { Actor, Intent } from "../../shared/ledger/types";
 import { diffHashForChanges, emptySnapshot, hashSnapshot } from "./arch/snapshot";
 import { ulid } from "./ids/ulid";
 import { ProjectSession, type SessionDeps } from "./session";
+import { removeTempDir, TeardownTracker } from "./session-test-teardown";
 import { formatHlc } from "./time/hlc";
 import { appendRecords } from "./wal/io";
 import { sealRecord } from "./wal/record";
@@ -36,6 +37,7 @@ vi.mock("./agent/checkpoint", () => ({
 const ACTOR: Actor = { id: "user:test", kind: "user", name: "tester" };
 let tmpDir: string;
 let hlcCounter = 0;
+const teardown = new TeardownTracker();
 
 function mockSettings(): unknown {
   return {
@@ -73,6 +75,7 @@ interface Internals {
   checkpoints: Map<string, { hash: string; createdAt: string }>;
   retainedImplementations: Map<string, { edits: unknown[]; reason: string }>;
   implementVersion(proposal: unknown): Promise<void>;
+  safeWritePath(relativePath: string, root?: string): { relative: string; absolute: string };
 }
 const internals = (session: ProjectSession): Internals => session as unknown as Internals;
 
@@ -83,7 +86,7 @@ function makeSession(): ProjectSession {
     emit: () => undefined,
     marketplace: { specs: () => [] },
   } as unknown as SessionDeps;
-  const session = ProjectSession.lightweight(deps, tmpDir);
+  const session = teardown.track(ProjectSession.lightweight(deps, tmpDir));
   const inner = internals(session);
   inner.skills = { promptFor: () => "" };
   inner.mcp = { agentTools: () => [] };
@@ -151,8 +154,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (existsSync(tmpDir))
-    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  teardown.closeAll();
+  if (existsSync(tmpDir)) removeTempDir(tmpDir);
   vi.restoreAllMocks();
 });
 
@@ -330,4 +333,35 @@ describe("cancelVersion WAL ordering", () => {
     },
     SESSION_TEST_TIMEOUT_MS,
   );
+});
+
+describe("safeWritePath under a symlinked root (macOS /var → /private/var)", () => {
+  it("accepts existing files under a symlinked root, still rejects symlink escapes", () => {
+    const session = makeSession();
+    // Alias the project root through a symlink, exactly like the macOS
+    // tmpdir (/var/folders/… → /private/var/folders/…): staging used to
+    // brand src/a.ts a symlink escape and silently drop every edit, so
+    // Stop/budget retained 0 edits.
+    const alias = `${tmpDir}-alias`;
+    symlinkSync(tmpDir, alias, "junction");
+    try {
+      const target = internals(session).safeWritePath("src/a.ts", alias);
+      expect(target.relative).toBe("src/a.ts");
+      expect(existsSync(target.absolute)).toBe(true);
+      // A symlinked intermediate directory pointing outside still escapes,
+      // even for a leaf that does not exist yet.
+      const outside = `${tmpDir}-outside`;
+      mkdirSync(outside, { recursive: true });
+      try {
+        symlinkSync(outside, join(tmpDir, "escape"), "junction");
+        expect(() => internals(session).safeWritePath("escape/evil.ts", alias)).toThrow(
+          /symlink|escapes/i,
+        );
+      } finally {
+        removeTempDir(outside);
+      }
+    } finally {
+      rmSync(alias, { force: true });
+    }
+  });
 });

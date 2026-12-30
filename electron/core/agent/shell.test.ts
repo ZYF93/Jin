@@ -1,4 +1,12 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
@@ -68,7 +76,25 @@ describe("validateShellCommand", () => {
       expect(() => validateShellCommand("ls", root, "src/escape")).toThrow(
         /inside the project root/,
       );
+      // A missing leaf under the escaping symlink is still an escape,
+      // judged by the deepest existing ancestor.
+      expect(() => validateShellCommand("ls", root, "src/escape/missing")).toThrow(
+        /inside the project root/,
+      );
     }
+  });
+
+  it("reports a missing cwd under a symlinked root as missing, not as an escape", () => {
+    // macOS tmpdir shape: root reached through a symlink (/var -> /private/var),
+    // so the lexical missing path and the real root share no prefix.
+    if (process.platform === "win32") return;
+    const root = fixture();
+    const alias = `${root}-alias`;
+    symlinkSync(root, alias, "dir");
+    roots.push(alias);
+    expect(validateShellCommand("ls", alias, "src")).toBe("src");
+    expect(() => validateShellCommand("ls", alias, "missing")).toThrow(/does not exist/);
+    expect(realpathSync(alias)).toBe(realpathSync(root));
   });
 });
 

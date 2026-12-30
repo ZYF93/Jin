@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { runHooks } from "./agent/hooks";
 import { buildSandboxEnv } from "./agent/sandbox";
-import { getSetting, openAppDatabase, setSetting } from "./db/app-db";
+import { closeAppDatabase, getSetting, openAppDatabase, setSetting } from "./db/app-db";
 import { LspMarketplace } from "./lsp/marketplace";
 import { McpManager } from "./mcp/manager";
 import { configPath, readConfigWithWarnings } from "./project/config";
@@ -25,12 +25,21 @@ import {
   writeGlobalAgentsMd,
 } from "./rules/agents-md";
 import { parseChatCache, ProjectSession, type SessionDeps } from "./session";
+import { removeTempDir, TeardownTracker } from "./session-test-teardown";
 import { parseProposalFileDetailed } from "./session/proposal-store";
 import { SettingsStore } from "./settings/app-settings";
 
 process.env.JIN_QUIET = "1";
 
 const roots: string[] = [];
+const teardown = new TeardownTracker();
+
+/** Open an app db tracked for close-before-remove teardown (Windows EPERM). */
+function trackedAppDatabase(path: string): ReturnType<typeof openAppDatabase> {
+  const app = openAppDatabase(path);
+  teardown.trackClose(() => closeAppDatabase(app));
+  return app;
+}
 
 function tempRoot(prefix = "jin-batch3-"): string {
   const root = mkdtempSync(join(tmpdir(), prefix));
@@ -39,8 +48,10 @@ function tempRoot(prefix = "jin-batch3-"): string {
 }
 
 afterEach(() => {
-  for (const root of roots.splice(0))
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  // Close tracked dbs/sessions first: an open SQLite handle (jin.db, the
+  // project index) locks its file on Windows and rmSync EPERMs.
+  teardown.closeAll();
+  for (const root of roots.splice(0)) removeTempDir(root);
 });
 
 function corruptBackups(dir: string, base: string): string[] {
@@ -100,7 +111,7 @@ function projectRoot(): string {
 describe("batch 3 #8: corrupt settings JSON", () => {
   it("backs up the raw value, warns, keeps a stable actorId, and refuses overwrite", () => {
     const root = tempRoot();
-    const app = openAppDatabase(join(root, "jin.db"));
+    const app = trackedAppDatabase(join(root, "jin.db"));
     const corrupt = '{"identity":{"actorId":"user:original"},"provider":{broken';
     setSetting(app, "app.settings.v1", corrupt);
     const settings = new SettingsStore(app);
@@ -127,7 +138,7 @@ describe("batch 3 #8: corrupt settings JSON", () => {
 
   it("treats a non-object settings value as corrupt instead of resetting", () => {
     const root = tempRoot();
-    const app = openAppDatabase(join(root, "jin.db"));
+    const app = trackedAppDatabase(join(root, "jin.db"));
     setSetting(app, "app.settings.v1", '["not","settings"]');
     const settings = new SettingsStore(app);
     expect(settings.get().storageWarning).toMatch(/corrupt/i);
@@ -285,7 +296,7 @@ describe("batch 3 #12: corrupt hooks.json + sandbox symlink", () => {
   it("announces corrupt hooks in chat on project open", () => {
     const root = projectRoot();
     writeFileSync(join(root, ".jin", "hooks.json"), "{broken", "utf8");
-    const session = new ProjectSession(root, mockDeps());
+    const session = teardown.track(new ProjectSession(root, mockDeps()));
     try {
       const text = session
         .getState()
@@ -341,7 +352,7 @@ describe("batch 3 #13: corrupt proposal.json", () => {
     const cache = join(root, ".jin", "cache");
     const corrupt = '{"version":1,"proposal":{"id":"v1",}}';
     writeFileSync(join(cache, "proposal.json"), corrupt, "utf8");
-    const session = new ProjectSession(root, mockDeps());
+    const session = teardown.track(new ProjectSession(root, mockDeps()));
     try {
       const state = session.getState();
       expect(state.proposal).toBeNull();
@@ -409,7 +420,7 @@ describe("batch 3 #14: config fallbacks are explicit", () => {
   it("announces config fallbacks in chat on project open", () => {
     const root = projectRoot();
     writeFileSync(configPath(root), "scan:\n  roots: []\n", "utf8");
-    const session = new ProjectSession(root, mockDeps());
+    const session = teardown.track(new ProjectSession(root, mockDeps()));
     try {
       const text = session
         .getState()
@@ -470,7 +481,7 @@ describe("batch 3 #15: chat.json shape anomalies + backup failure", () => {
       ],
     });
     writeFileSync(join(cache, "chat.json"), raw, "utf8");
-    const session = new ProjectSession(root, mockDeps());
+    const session = teardown.track(new ProjectSession(root, mockDeps()));
     try {
       const state = session.getState();
       expect(state.messages.some((message) => message.content === "keep me")).toBe(true);
@@ -490,7 +501,7 @@ describe("batch 3 #15: chat.json shape anomalies + backup failure", () => {
     const cache = join(root, ".jin", "cache");
     const corrupt = "{not json, only copy";
     writeFileSync(join(cache, "chat.json"), corrupt, "utf8");
-    const session = ProjectSession.lightweight(mockDeps(), root);
+    const session = teardown.track(ProjectSession.lightweight(mockDeps(), root));
     const internals = session as unknown as {
       applyLoadedChat(chat: unknown): void;
       persistChat(): void;

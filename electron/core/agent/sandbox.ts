@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isSensitiveProjectPath } from "./path-safety";
 
 /**
@@ -756,6 +756,48 @@ function bwrapWrap(
   return { executable: "bwrap", args: wrapped };
 }
 
+/**
+ * Canonical form for SBPL matching: the kernel checks the resolved path,
+ * so a profile naming /var/folders/… (macOS tmpdir) never matches writes
+ * to /private/var/folders/… and the workspace allow silently denies every
+ * write inside the root (likewise /Users/… vs its firmlink target for the
+ * credential-read denies). Resolve symlinks on the deepest existing
+ * ancestor; the leaf (e.g. .jin/cache, a not-yet-created .ssh) may not
+ * exist yet.
+ */
+function canonicalForProfile(path: string): string {
+  const suffix: string[] = [];
+  let current = resolve(path);
+  for (;;) {
+    try {
+      return join(realpathSync(current), ...suffix);
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return resolve(path);
+      suffix.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
+ * Both spellings of a profile path, canonical first. Symlink aliases
+ * (/var -> /private/var) only match in canonical form, while firmlink
+ * roots (/Users, /home) may be presented to SBPL in either form
+ * depending on the macOS version; naming both spellings of the SAME
+ * directory widens nothing and keeps allow/deny correct under either
+ * matching semantics.
+ */
+function profilePaths(path: string): string[] {
+  return [...new Set([canonicalForProfile(path), resolve(path)])];
+}
+
+function profileMatchers(path: string, kind: "dir" | "file"): string[] {
+  return profilePaths(path).map((form) =>
+    kind === "dir" ? `(subpath ${sbplString(form)})` : `(literal ${sbplString(form)})`,
+  );
+}
+
 /** Escape a path for an SBPL string literal. */
 function sbplString(path: string): string {
   return `"${path.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
@@ -769,8 +811,8 @@ function sbplString(path: string): string {
  * matching rule, so rule order is the enforcement.
  */
 function macosSensitiveReadDeny(root: string, home?: string): string {
-  const targets = sensitiveReadPaths(root, home).map(({ path, kind }) =>
-    kind === "dir" ? `(subpath ${sbplString(path)})` : `(literal ${sbplString(path)})`,
+  const targets = sensitiveReadPaths(root, home).flatMap(({ path, kind }) =>
+    profileMatchers(path, kind),
   );
   return targets.length > 0 ? `(deny file-read* ${targets.join(" ")})` : "";
 }
@@ -781,16 +823,15 @@ export function macosSandboxProfile(
   options: { allowNetwork?: boolean } = {},
 ): string {
   const { nodeModulesTargets } = bindExceptions(root);
-  const allows = [`(subpath ${sbplString(resolve(root))})`];
+  const rootForms = profilePaths(root);
+  const allows = rootForms.map((form) => `(subpath ${sbplString(form)})`);
   allows.push('(literal "/dev/null")', '(literal "/dev/tty")', '(subpath "/dev/fd")');
   // SBPL applies the last matching rule: protected paths and read-only
   // node_modules targets are denied AFTER the root allow, then the
   // sandbox cache under .jin/cache is allowed back.
   const denies = [
-    ...protectedWritePaths(root).map(({ path, kind }) =>
-      kind === "dir" ? `(subpath ${sbplString(path)})` : `(literal ${sbplString(path)})`,
-    ),
-    ...nodeModulesTargets.map((target) => `(subpath ${sbplString(target)})`),
+    ...protectedWritePaths(root).flatMap(({ path, kind }) => profileMatchers(path, kind)),
+    ...nodeModulesTargets.flatMap((target) => profileMatchers(target, "dir")),
   ];
   return (
     "(version 1)(allow default)" +
@@ -798,7 +839,9 @@ export function macosSandboxProfile(
     "(deny file-write*)" +
     `(allow file-write* ${allows.join(" ")})` +
     (denies.length > 0 ? `(deny file-write* ${denies.join(" ")})` : "") +
-    `(allow file-write* (subpath ${sbplString(join(resolve(root), ".jin", "cache"))}))` +
+    `(allow file-write* ${rootForms
+      .map((form) => `(subpath ${sbplString(join(form, ".jin", "cache"))})`)
+      .join(" ")})` +
     macosSensitiveReadDeny(root, home)
   );
 }

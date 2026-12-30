@@ -113,8 +113,11 @@ export function buildFileTree(root: string, options: TreeOptions = {}): FileNode
 }
 
 function safeProjectPath(root: string, relativePath: string): string {
-  const absolute = resolve(root, relativePath);
+  // Resolve against the canonical root: on macOS a lexical root under
+  // /var/folders differs from its /private/var realpath, and comparing the
+  // two spellings false-rejects every file in the project.
   const rootReal = realpathSync(root);
+  const absolute = resolve(rootReal, relativePath);
   const prefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`;
   if (absolute !== rootReal && !absolute.startsWith(prefix)) {
     throw new Error("Path escapes the project root");
@@ -176,7 +179,9 @@ export function readProjectFile(
   let content = slice.toString("utf8");
   if (truncated) content += "\n\n// … file truncated by Jin's read-only viewer …";
   return {
-    path: normalizedRelative(root, absolute),
+    // absolute is canonical; relativize against the canonical root or a
+    // symlinked root (/var -> /private/var) yields a ../.. path.
+    path: normalizedRelative(realpathSync(root), absolute),
     content,
     language: languageForFile(relativePath),
     size: stats.size,

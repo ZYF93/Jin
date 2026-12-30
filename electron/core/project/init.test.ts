@@ -44,7 +44,7 @@ describe("project init", () => {
       expect(config.project.languages).toEqual(["typescript", "react"]);
       expect(config.approval.mode).toBe("single");
       expect(locateProject(join(root, "src"))).toEqual({
-        root,
+        root: realpathSync(root),
         initialized: true,
       });
     } finally {
@@ -76,7 +76,7 @@ describe("project init", () => {
       mkdirSync(join(root, ".jin"), { recursive: true });
       writeFileSync(walPath(root), "sentinel\n", "utf8");
 
-      expect(locateProject(root)).toEqual({ root, initialized: false });
+      expect(locateProject(root)).toEqual({ root: realpathSync(root), initialized: false });
       expect(() => readConfig(root)).toThrow(/Reopen the project in Jin/);
       expect(() => readConfig(root)).not.toThrow(/jin init/);
 
@@ -86,7 +86,7 @@ describe("project init", () => {
       expect(readConfig(root)).toEqual(config);
       // Healing must not touch history.
       expect(readFileSync(walPath(root), "utf8")).toBe("sentinel\n");
-      expect(locateProject(root)).toEqual({ root, initialized: true });
+      expect(locateProject(root)).toEqual({ root: realpathSync(root), initialized: true });
 
       // initProject on the same partial state also completes the scaffold.
       rmSync(configPath(root));
@@ -105,7 +105,7 @@ describe("project init", () => {
       // The reported state: .jin/ exists and is empty (no config, no WAL).
       mkdirSync(join(root, ".jin"), { recursive: true });
 
-      expect(locateProject(root)).toEqual({ root, initialized: false });
+      expect(locateProject(root)).toEqual({ root: realpathSync(root), initialized: false });
 
       const result = initProject(root);
       expect(result.created).toBe(true);
@@ -114,7 +114,7 @@ describe("project init", () => {
       expect(existsSync(join(root, ".jin", "cache"))).toBe(true);
       expect(readFileSync(join(root, ".jin", ".gitignore"), "utf8")).toContain("cache/");
       expect(readConfig(root).project.name).toBeTruthy();
-      expect(locateProject(root)).toEqual({ root, initialized: true });
+      expect(locateProject(root)).toEqual({ root: realpathSync(root), initialized: true });
 
       // Reopening the healed project is a no-op, not a re-init.
       expect(initProject(root).created).toBe(false);

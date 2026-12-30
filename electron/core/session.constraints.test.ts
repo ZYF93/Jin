@@ -1,16 +1,18 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 import type { AppSettings } from "../../shared/ipc";
 import { evaluateConstraints } from "./constraints/evaluate";
 import { ProjectSession, type SessionDeps } from "./session";
+import { removeTempDir, TeardownTracker } from "./session-test-teardown";
 import { foldWal } from "./wal/fold";
 import { loadWal } from "./wal/io";
 
 process.env.JIN_QUIET = "1";
 
 let root: string;
+const teardown = new TeardownTracker();
 
 function deps(): SessionDeps {
   const provider: AppSettings["provider"] = {
@@ -48,12 +50,13 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  teardown.closeAll();
+  removeTempDir(root);
 });
 
 describe("ProjectSession constraints", () => {
   it("a proposal is not enforced until approved; approval enables and audits it", async () => {
-    const session = ProjectSession.lightweight(deps(), root);
+    const session = teardown.track(ProjectSession.lightweight(deps(), root));
     const proposed = await session.proposeConstraint("不要用 lodash");
     expect(proposed.constraints.rules).toEqual([]);
     expect(proposed.constraints.proposals).toHaveLength(1);
@@ -81,7 +84,7 @@ describe("ProjectSession constraints", () => {
   });
 
   it("reject, toggle, and delete round-trip through the store with audit records", async () => {
-    const session = ProjectSession.lightweight(deps(), root);
+    const session = teardown.track(ProjectSession.lightweight(deps(), root));
     const proposed = await session.proposeConstraint("不要用 lodash");
     const rejected = await session.rejectConstraintProposal(
       proposed.constraints.proposals[0]?.id as string,
@@ -108,7 +111,7 @@ describe("ProjectSession constraints", () => {
   });
 
   it("duplicate corrections do not stack duplicate proposals", async () => {
-    const session = ProjectSession.lightweight(deps(), root);
+    const session = teardown.track(ProjectSession.lightweight(deps(), root));
     await session.proposeConstraint("不要用 lodash");
     const second = await session.proposeConstraint("不要用 lodash");
     expect(second.constraints.proposals).toHaveLength(1);
@@ -116,13 +119,13 @@ describe("ProjectSession constraints", () => {
   });
 
   it("drafting failure is explicit and writes nothing", async () => {
-    const session = ProjectSession.lightweight(deps(), root);
+    const session = teardown.track(ProjectSession.lightweight(deps(), root));
     await expect(session.proposeConstraint("be better please")).rejects.toThrow(/Could not draft/);
     expect(existsSync(join(root, ".jin", "constraints.json"))).toBe(false);
   });
 
   it("unknown proposal/rule ids throw", async () => {
-    const session = ProjectSession.lightweight(deps(), root);
+    const session = teardown.track(ProjectSession.lightweight(deps(), root));
     await expect(session.approveConstraintProposal("nope")).rejects.toThrow();
     await expect(session.toggleConstraint("nope", true)).rejects.toThrow();
     await expect(session.deleteConstraint("nope")).rejects.toThrow();
@@ -130,7 +133,7 @@ describe("ProjectSession constraints", () => {
 
   it("corrupt constraints file surfaces in state without crashing getState", () => {
     writeFileSync(join(root, ".jin", "constraints.json"), "{ broken", "utf8");
-    const session = ProjectSession.lightweight(deps(), root);
+    const session = teardown.track(ProjectSession.lightweight(deps(), root));
     const state = session.getState();
     expect(state.constraints.error).toContain("not valid JSON");
     expect(readFileSync(join(root, ".jin", "constraints.json"), "utf8")).toBe("{ broken");
@@ -139,7 +142,7 @@ describe("ProjectSession constraints", () => {
 
 describe("ProjectSession invariant property-test proposals", () => {
   it("drafts a pending proposal without writing the template file", async () => {
-    const session = ProjectSession.lightweight(deps(), root);
+    const session = teardown.track(ProjectSession.lightweight(deps(), root));
     const state = await session.proposeInvariantTest("ids are always unique");
     expect(state.constraints.rules).toEqual([]);
     expect(state.constraints.proposals).toHaveLength(1);
@@ -151,7 +154,7 @@ describe("ProjectSession invariant property-test proposals", () => {
   });
 
   it("approval writes the template and enables the command rule", async () => {
-    const session = ProjectSession.lightweight(deps(), root);
+    const session = teardown.track(ProjectSession.lightweight(deps(), root));
     const proposed = await session.proposeInvariantTest("ids are always unique");
     const proposal = proposed.constraints.proposals[0];
     const approved = await session.approveConstraintProposal(proposal?.id as string);
@@ -164,7 +167,7 @@ describe("ProjectSession invariant property-test proposals", () => {
   });
 
   it("rejection discards the draft without writing", async () => {
-    const session = ProjectSession.lightweight(deps(), root);
+    const session = teardown.track(ProjectSession.lightweight(deps(), root));
     const proposed = await session.proposeInvariantTest("ids are always unique");
     const proposal = proposed.constraints.proposals[0];
     const rejected = await session.rejectConstraintProposal(proposal?.id as string);
@@ -173,7 +176,7 @@ describe("ProjectSession invariant property-test proposals", () => {
   });
 
   it("approval refuses to overwrite a differing existing file and keeps the proposal", async () => {
-    const session = ProjectSession.lightweight(deps(), root);
+    const session = teardown.track(ProjectSession.lightweight(deps(), root));
     const proposed = await session.proposeInvariantTest("ids are always unique");
     const proposal = proposed.constraints.proposals[0];
     const file = join(root, proposal?.fileDraft?.path as string);
@@ -191,7 +194,7 @@ describe("ProjectSession invariant property-test proposals", () => {
 
 describe("constraint library management (settings page)", () => {
   it("manual add enables immediately with approver metadata and audit", async () => {
-    const session = ProjectSession.lightweight(deps(), root);
+    const session = teardown.track(ProjectSession.lightweight(deps(), root));
     const state = await session.addConstraintRule({
       kind: "forbidden-pattern",
       name: "no lodash",
@@ -206,7 +209,7 @@ describe("constraint library management (settings page)", () => {
   });
 
   it("edit-then-approve rewrites the pending rule before enabling", async () => {
-    const session = ProjectSession.lightweight(deps(), root);
+    const session = teardown.track(ProjectSession.lightweight(deps(), root));
     const proposed = await session.proposeConstraint("不要用 lodash");
     const proposalId = proposed.constraints.proposals[0]?.id as string;
     const edited = await session.updateConstraintProposal(proposalId, {
@@ -222,7 +225,7 @@ describe("constraint library management (settings page)", () => {
   });
 
   it("toggle off records reason; preview counts hits; cache clear keeps constraints", async () => {
-    const session = ProjectSession.lightweight(deps(), root);
+    const session = teardown.track(ProjectSession.lightweight(deps(), root));
     const added = await session.addConstraintRule({
       kind: "forbidden-pattern",
       name: "no lodash",
@@ -279,7 +282,7 @@ describe("constraint library management (settings page)", () => {
       }),
       "utf8",
     );
-    const session = ProjectSession.lightweight(deps(), root);
+    const session = teardown.track(ProjectSession.lightweight(deps(), root));
     expect(session.getState().metrics.usage.calls).toBe(1);
     expect(session.getState().metrics.delivery.undos).toBe(1);
     const cleared = session.clearProjectCache();

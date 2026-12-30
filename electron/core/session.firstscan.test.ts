@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { mkdirSync, rmSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ProjectSession } from "./session";
+import { removeTempDir, TeardownTracker } from "./session-test-teardown";
 import type { SessionDeps } from "./session";
 import { RagService } from "./rag/rag";
 import { inProcessRagClient } from "./worker/rag-worker";
@@ -95,6 +96,7 @@ function makeDesigner(
 }
 
 let tmpDir: string;
+const teardown = new TeardownTracker();
 
 beforeEach(() => {
   tmpDir = join(tmpdir(), `jin-first-scan-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -108,8 +110,11 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (existsSync(tmpDir))
-    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  // Close sessions before removing the tree: scan spawns an LSP child
+  // (cwd = tmpDir) and worker threads whose exit is not awaited, so on
+  // Windows the removal must also outlast those handles (removeTempDir).
+  teardown.closeAll();
+  if (existsSync(tmpDir)) removeTempDir(tmpDir);
   vi.restoreAllMocks();
 });
 
@@ -124,7 +129,7 @@ function makeSession(
     marketplace: { specs: () => [] },
     designArchitecture: designer,
   } as unknown as SessionDeps;
-  const session = ProjectSession.lightweight(deps, tmpDir);
+  const session = teardown.track(ProjectSession.lightweight(deps, tmpDir));
   (session as unknown as { marketplace: unknown }).marketplace = { specs: () => [] };
   (session as unknown as { rag: unknown }).rag = inProcessRagClient(new RagService(null));
   return session;

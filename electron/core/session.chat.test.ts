@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { tmpdir } from "node:os";
-import { rmSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   ProjectSession,
@@ -9,6 +9,7 @@ import {
   stoppedMessage,
 } from "./session";
 import type { SessionDeps } from "./session";
+import { removeTempDir, TeardownTracker } from "./session-test-teardown";
 import { translate } from "../../shared/i18n";
 import type { AppSettings, JinEvent } from "../../shared/ipc";
 import type { ProviderConfig } from "./agent/provider";
@@ -135,6 +136,12 @@ function internals(session: ProjectSession): SessionInternals {
 }
 
 let tmpDir: string;
+const teardown = new TeardownTracker();
+
+/** Lightweight session tracked for close-before-remove teardown. */
+function lightweightSession(deps: SessionDeps, root: string): ProjectSession {
+  return teardown.track(ProjectSession.lightweight(deps, root));
+}
 
 beforeEach(() => {
   tmpDir = join(tmpdir(), `jin-session-test-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -142,13 +149,14 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  teardown.closeAll();
+  removeTempDir(tmpDir);
 });
 
 describe("ProjectSession.deleteMessage (recall)", () => {
   it("rewinds the conversation to before the recalled user turn", () => {
     const { deps } = mockDeps(mockSettings());
-    const session = ProjectSession.lightweight(deps, tmpDir);
+    const session = lightweightSession(deps, tmpDir);
     internals(session).addMessage("user", "text", "First question");
     internals(session).addMessage("assistant", "text", "First answer.");
     const userMessage = internals(session).addMessage("user", "text", "Do the thing");
@@ -167,7 +175,7 @@ describe("ProjectSession.deleteMessage (recall)", () => {
 
   it("removes an assistant message and everything after it", () => {
     const { deps, events } = mockDeps(mockSettings());
-    const session = ProjectSession.lightweight(deps, tmpDir);
+    const session = lightweightSession(deps, tmpDir);
     internals(session).addMessage("user", "text", "Do the thing");
     const answer = internals(session).addMessage("assistant", "text", "Done.");
     internals(session).addMessage("user", "text", "More");
@@ -189,7 +197,7 @@ describe("ProjectSession.deleteMessage (recall)", () => {
 
   it("clears the agent error phase when the recall cuts the error row", () => {
     const { deps } = mockDeps(mockSettings());
-    const session = ProjectSession.lightweight(deps, tmpDir);
+    const session = lightweightSession(deps, tmpDir);
     const sessionInternals = internals(session);
     const userMessage = sessionInternals.addMessage("user", "text", "Do the thing");
     sessionInternals.addMessage("assistant", "error", "The provider failed: 500");
@@ -207,7 +215,7 @@ describe("ProjectSession.deleteMessage (recall)", () => {
 
   it("throws for an unknown message id", () => {
     const { deps } = mockDeps(mockSettings());
-    const session = ProjectSession.lightweight(deps, tmpDir);
+    const session = lightweightSession(deps, tmpDir);
     internals(session).addMessage("user", "text", "Hello");
     expect(() => session.deleteMessage("01nope")).toThrow(
       translate("en", "error.messageNotFound", { id: "01nope" }),
@@ -239,7 +247,7 @@ describe("stoppedMessage", () => {
 describe("ProjectSession.undoLastImplementation", () => {
   it("is a silent no-op when no checkpoint exists", async () => {
     const { deps } = mockDeps(mockSettings());
-    const session = ProjectSession.lightweight(deps, tmpDir);
+    const session = lightweightSession(deps, tmpDir);
     const state = await session.undoLastImplementation();
     expect(state.agent.phase).toBe("idle");
     expect(internals(session).checkpoints.size).toBe(0);
@@ -247,7 +255,7 @@ describe("ProjectSession.undoLastImplementation", () => {
 
   it("says code was not rolled back when the requested version has no checkpoint", async () => {
     const { deps } = mockDeps(mockSettings());
-    const session = ProjectSession.lightweight(deps, tmpDir);
+    const session = lightweightSession(deps, tmpDir);
     const state = await session.undoLastImplementation("v-missing");
     expect(state.agent.phase).toBe("idle");
     const notice = state.messages.find((message) => message.role === "system");
@@ -256,7 +264,7 @@ describe("ProjectSession.undoLastImplementation", () => {
 
   it("restores the checkpoint when one exists for the version", async () => {
     const { deps } = mockDeps(mockSettings());
-    const session = ProjectSession.lightweight(deps, tmpDir);
+    const session = lightweightSession(deps, tmpDir);
     internals(session).checkpoints.set("v1", {
       hash: "abc12345deadbeef",
       createdAt: "2026-01-01T00:00:00.000Z",
@@ -276,14 +284,14 @@ describe("ProjectSession.undoLastImplementation", () => {
 describe("ProjectSession.reacceptImplementation guard", () => {
   it("refuses an acceptance-only re-run without retained staging", async () => {
     const { deps } = mockDeps(mockSettings());
-    const session = ProjectSession.lightweight(deps, tmpDir);
+    const session = lightweightSession(deps, tmpDir);
     internals(session).proposal = { id: "v1", status: "approved" };
     await expect(session.reacceptImplementation("v1")).rejects.toThrow(/No retained staged edits/);
   });
 
   it("refuses when the retained failure was not an acceptance-call failure", async () => {
     const { deps } = mockDeps(mockSettings());
-    const session = ProjectSession.lightweight(deps, tmpDir);
+    const session = lightweightSession(deps, tmpDir);
     internals(session).proposal = { id: "v1", status: "approved" };
     internals(session).retainedImplementations.set("v1", {
       versionId: "v1",
@@ -304,7 +312,7 @@ describe("ProjectSession.reacceptImplementation guard", () => {
 describe("ProjectSession operation mutual exclusion (mid-change 14)", () => {
   it("refuses conflicting entries while an implementation runs, leaving it untouched", async () => {
     const { deps } = mockDeps(mockSettings());
-    const session = ProjectSession.lightweight(deps, tmpDir);
+    const session = lightweightSession(deps, tmpDir);
     const inner = internals(session);
     inner.scanStatus.firstScanComplete = true;
     const message = inner.addMessage("user", "text", "Do the thing");
@@ -340,7 +348,7 @@ describe("ProjectSession operation mutual exclusion (mid-change 14)", () => {
 
   it("cancelAgent exposes a cancelling state and repeat presses are no-ops", () => {
     const { deps, events } = mockDeps(mockSettings());
-    const session = ProjectSession.lightweight(deps, tmpDir);
+    const session = lightweightSession(deps, tmpDir);
     const inner = internals(session);
     const running = inner.operations.tryAcquire("implement");
     inner.agentStatus = { phase: "implementing", message: "working" };
@@ -359,7 +367,7 @@ describe("ProjectSession operation mutual exclusion (mid-change 14)", () => {
 
   it("close() seals emit: no events leave a closed session", () => {
     const { deps, events } = mockDeps(mockSettings());
-    const session = ProjectSession.lightweight(deps, tmpDir);
+    const session = lightweightSession(deps, tmpDir);
     const inner = internals(session);
     inner.emitState();
     expect(events.length).toBeGreaterThan(0);
@@ -400,7 +408,7 @@ describe("compaction + proposal persistence (mid-change 15/16)", () => {
       ...providerOverrides,
     } as AppSettings["provider"];
     const { deps } = mockDeps(mockSettings(provider));
-    const session = ProjectSession.lightweight(deps, tmpDir);
+    const session = lightweightSession(deps, tmpDir);
     const inner = internals(session);
     inner.scanStatus.firstScanComplete = true;
     inner.scanResult = {};
@@ -1225,7 +1233,7 @@ describe("chat images, corrupt cache, truncation (mid-change 18)", () => {
       compactionMode: "trim",
     } as AppSettings["provider"];
     const { deps } = mockDeps(mockSettings(provider));
-    const session = ProjectSession.lightweight(deps, tmpDir);
+    const session = lightweightSession(deps, tmpDir);
     const inner = internals(session);
     inner.scanStatus.firstScanComplete = true;
     inner.scanResult = {};
@@ -1329,7 +1337,7 @@ describe("chat images, corrupt cache, truncation (mid-change 18)", () => {
     mkdirSync(cacheDir, { recursive: true });
     writeFileSync(join(cacheDir, "chat.json"), "{not json!!", "utf8");
     const { deps } = mockDeps(mockSettings());
-    const session = ProjectSession.lightweight(deps, tmpDir);
+    const session = lightweightSession(deps, tmpDir);
     internals(session).applyLoadedChat(internals(session).loadChat());
     const state = session.getState();
     expect(state.messages.some((m) => /corrupt|损坏/.test(m.content))).toBe(true);
@@ -1362,7 +1370,7 @@ describe("chat images, corrupt cache, truncation (mid-change 18)", () => {
       "utf8",
     );
     const { deps } = mockDeps(mockSettings());
-    const session = ProjectSession.lightweight(deps, tmpDir);
+    const session = lightweightSession(deps, tmpDir);
     internals(session).applyLoadedChat(internals(session).loadChat());
     const user = session.getState().messages.find((message) => message.role === "user");
     expect(user?.images?.[0]).toMatch(/^\.jin\/cache\/images\//);
@@ -1373,7 +1381,7 @@ describe("chat images, corrupt cache, truncation (mid-change 18)", () => {
 
   it("history truncation is counted and exposed for the banner", () => {
     const { deps } = mockDeps(mockSettings());
-    const session = ProjectSession.lightweight(deps, tmpDir);
+    const session = lightweightSession(deps, tmpDir);
     const inner = internals(session);
     for (let index = 0; index < 245; index += 1) {
       inner.addMessage("user", "text", `m${index}`);

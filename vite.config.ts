@@ -23,6 +23,16 @@ export default defineConfig({
     ignorePatterns: ["dist/**", "dist-electron/**", "release/**", ".jin/**"],
     jsPlugins: [{ name: "vite-plus", specifier: "vite-plus/oxlint-plugin" }],
     rules: { "vite-plus/prefer-vite-plus-imports": "error" },
+    overrides: [
+      {
+        // Plain-Node .mjs scripts get no type checking, so an unimported
+        // identifier (dirname in smoke-packaged.mjs) only failed at CI
+        // runtime. no-undef with the node env catches that class here.
+        files: ["scripts/**/*.mjs"],
+        env: { node: true },
+        rules: { "no-undef": "error" },
+      },
+    ],
     options: { typeAware: true, typeCheck: true },
   },
   plugins: lazyPlugins(() => [

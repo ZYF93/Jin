@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { tmpdir } from "node:os";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ProjectSession, parseChatCache } from "./session";
+import { removeTempDir, TeardownTracker } from "./session-test-teardown";
 import type { SessionDeps } from "./session";
 import type { AppSettings, JinEvent } from "../../shared/ipc";
 import type { ProviderConfig } from "./agent/provider";
@@ -64,6 +65,7 @@ function internals(session: ProjectSession): SessionInternals {
 }
 
 let tmpDir: string;
+const teardown = new TeardownTracker();
 
 beforeEach(() => {
   tmpDir = join(tmpdir(), `jin-readonly-test-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -75,7 +77,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  teardown.closeAll();
+  removeTempDir(tmpDir);
 });
 
 function readySession(): ProjectSession {
@@ -85,7 +88,7 @@ function readySession(): ProjectSession {
     recentProjects: () => [],
     emit: (event: JinEvent) => events.push(event),
   } as unknown as SessionDeps;
-  const session = ProjectSession.lightweight(deps, tmpDir);
+  const session = teardown.track(ProjectSession.lightweight(deps, tmpDir));
   const inner = internals(session);
   inner.scanStatus.firstScanComplete = true;
   inner.scanResult = {};

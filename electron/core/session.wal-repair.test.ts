@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { tmpdir } from "node:os";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ProjectSession } from "./session";
 import type { SessionDeps } from "./session";
+import { removeTempDir, TeardownTracker } from "./session-test-teardown";
 import { makeIntentRecord, serializeRecord } from "./wal/record";
 import { ulid } from "./ids/ulid";
 import { formatHlc } from "./time/hlc";
@@ -11,6 +12,7 @@ import { formatHlc } from "./time/hlc";
 process.env.JIN_QUIET = "1";
 
 let tmpDir: string;
+const teardown = new TeardownTracker();
 let designer: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
@@ -24,8 +26,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (existsSync(tmpDir))
-    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  teardown.closeAll();
+  if (existsSync(tmpDir)) removeTempDir(tmpDir);
   vi.restoreAllMocks();
 });
 
@@ -61,7 +63,7 @@ function makeSession(): ProjectSession {
     marketplace: { specs: () => [] },
     designArchitecture: designer,
   } as unknown as SessionDeps;
-  return new ProjectSession(tmpDir, deps);
+  return teardown.track(new ProjectSession(tmpDir, deps));
 }
 
 function walFile(): string {

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
@@ -299,7 +299,7 @@ describe("wrapSandboxedCommand filesystem isolation", () => {
     // macOS profile denies reading them.
     const profile = macosSandboxProfile(root, home);
     expect(profile).toContain("(deny file-read*");
-    expect(profile).toContain(join(home, ".ssh"));
+    expect(profile).toContain(join(realpathSync(home), ".ssh"));
   });
 
   it("builds a macOS write-whitelist profile scoped to the root", async () => {
@@ -308,7 +308,7 @@ describe("wrapSandboxedCommand filesystem isolation", () => {
     const profile = macosSandboxProfile(root);
     expect(profile).toContain("(deny network*)");
     expect(profile).toContain("(deny file-write*)");
-    expect(profile).toContain(`(allow file-write* (subpath "${root}")`);
+    expect(profile).toContain(`(allow file-write* (subpath "${realpathSync(root)}")`);
     const wrapped = wrapSandboxedCommand("/bin/sh", ["-c", "ls"], root, {
       platform: "darwin",
       runProbe: () => true,
@@ -316,6 +316,23 @@ describe("wrapSandboxedCommand filesystem isolation", () => {
     expect(wrapped.executable).toBe("sandbox-exec");
     expect(wrapped.filesystemIsolation).toBe("sandbox-exec");
     expect(wrapped.networkIsolation).toBe("sandbox-exec");
+  });
+
+  it("macOS profile names canonical paths, not symlink aliases of the root", async () => {
+    // The kernel matches SBPL subpaths against the resolved path: an allow
+    // for /var/folders/… never matches writes to /private/var/folders/…,
+    // which denied every in-workspace write on macOS.
+    if (process.platform === "win32") return;
+    const { macosSandboxProfile } = await import("./sandbox");
+    const root = fixture();
+    const alias = `${root}-alias`;
+    symlinkSync(root, alias, "dir");
+    roots.push(alias);
+    const profile = macosSandboxProfile(alias);
+    expect(profile).toContain(`(allow file-write* (subpath "${realpathSync(root)}")`);
+    expect(profile).toContain(
+      `(allow file-write* (subpath "${join(realpathSync(root), ".jin", "cache")}")`,
+    );
   });
 
   it("actually blocks writes outside the root on Linux when unshare works", async () => {
@@ -393,16 +410,22 @@ describe("sandbox hardening (19/20)", () => {
       },
     });
     const joined = bwrap.args.join(" ");
-    expect(joined).toContain(`--ro-bind ${outside} ${outside}`);
-    expect(joined).not.toContain(`--bind ${outside} ${outside}`);
+    // The bind target is canonicalized (realpath of the symlink target):
+    // on macOS `outside` is /var/folders/… but the target binds as
+    // /private/var/folders/….
+    const outsideReal = realpathSync(outside);
+    expect(joined).toContain(`--ro-bind ${outsideReal} ${outsideReal}`);
+    expect(joined).not.toContain(`--bind ${outsideReal} ${outsideReal}`);
     expect(joined).toContain(`--ro-bind ${join(root, ".git", "hooks")}`);
     // macOS: deny after allow for hooks + node_modules target.
     const profile = macosSandboxProfile(root, outside);
-    expect(profile.indexOf(join(root, ".git", "hooks"))).toBeGreaterThan(
+    expect(profile.indexOf(join(realpathSync(root), ".git", "hooks"))).toBeGreaterThan(
       profile.indexOf("(allow file-write*"),
     );
     expect(profile).toContain(`(deny file-write*`);
-    expect(profile).not.toContain(`(allow file-write* (subpath "${root}") (subpath "${outside}")`);
+    expect(profile).not.toContain(
+      `(allow file-write* (subpath "${realpathSync(root)}") (subpath "${outsideReal}")`,
+    );
   });
 
   it("allowNetwork keeps filesystem isolation and reports network none", async () => {

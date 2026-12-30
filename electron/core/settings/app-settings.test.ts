@@ -1,22 +1,25 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
-import { openAppDatabase, setSetting } from "../db/app-db";
+import { closeAppDatabase, openAppDatabase, setSetting } from "../db/app-db";
+import { removeTempDir, TeardownTracker } from "../session-test-teardown";
 import { SettingsStore } from "./app-settings";
 
 const roots: string[] = [];
+const teardown = new TeardownTracker();
 
 function store(): { settings: SettingsStore; app: ReturnType<typeof openAppDatabase> } {
   const root = mkdtempSync(join(tmpdir(), "jin-settings-"));
   roots.push(root);
   const app = openAppDatabase(join(root, "jin.db"));
+  teardown.trackClose(() => closeAppDatabase(app));
   return { settings: new SettingsStore(app), app };
 }
 
 afterEach(() => {
-  for (const root of roots.splice(0))
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  teardown.closeAll();
+  for (const root of roots.splice(0)) removeTempDir(root);
 });
 
 describe("agent smokeTest/sandbox settings", () => {

@@ -1,18 +1,20 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import type { ArchNode, ArchSnapshot } from "../../shared/arch/types";
 import { stableIds } from "./ids/stable";
 import { ProjectSession, type SessionDeps } from "./session";
+import { removeTempDir, TeardownTracker } from "./session-test-teardown";
 import { UserProfileStore } from "./user-profile/profile";
 
 process.env.JIN_QUIET = "1";
 
 const roots: string[] = [];
+const teardown = new TeardownTracker();
 afterEach(() => {
-  for (const root of roots.splice(0))
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  teardown.closeAll();
+  for (const root of roots.splice(0)) removeTempDir(root);
 });
 
 function deps(profile: UserProfileStore): SessionDeps {
@@ -74,7 +76,7 @@ describe("C group session wiring", () => {
     writeFileSync(join(root, ".jin", "wal.jsonl"), "", "utf8");
 
     const profile = new UserProfileStore(profileDir);
-    const session = ProjectSession.lightweight(deps(profile), root);
+    const session = teardown.track(ProjectSession.lightweight(deps(profile), root));
     const sys = stableIds.node("system", "sys");
     const core = stableIds.node("domain", "core");
     const ui = stableIds.node("domain", "ui");
