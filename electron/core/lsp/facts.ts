@@ -85,7 +85,7 @@ export async function collectLspFacts(
     } catch (startError) {
       error = startError instanceof Error ? startError.message : String(startError);
     } finally {
-      client?.close();
+      await client?.close();
     }
     servers.push({
       id: status.id,

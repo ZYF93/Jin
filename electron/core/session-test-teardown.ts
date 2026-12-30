@@ -25,8 +25,8 @@ export function removeTempDir(path: string): void {
   rmSync(path, {
     recursive: true,
     force: true,
-    maxRetries: process.platform === "win32" ? 15 : 5,
-    retryDelay: 100,
+    maxRetries: process.platform === "win32" ? 30 : 5,
+    retryDelay: process.platform === "win32" ? 200 : 100,
   });
 }
 

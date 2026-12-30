@@ -8427,7 +8427,7 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
         contents: plan.files.map((path) => ({ path, content: plan.contents.get(path)! })),
       };
     } finally {
-      client.close();
+      await client.close();
     }
   }
 

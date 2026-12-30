@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import {
   configureRtkRuntime,
@@ -61,8 +61,9 @@ describe("rewriteWithRtk", () => {
 
 describe("rtkPathEnv", () => {
   it("prepends the binary directory to PATH", () => {
-    const env = rtkPathEnv("/opt/rtk/rtk");
-    const [first] = env.split(":");
-    expect(first).toBe("/opt/rtk");
+    const binary = join("opt", "rtk", "rtk");
+    const env = rtkPathEnv(binary);
+    const [first] = env.split(delimiter);
+    expect(first).toBe(dirname(binary));
   });
 });

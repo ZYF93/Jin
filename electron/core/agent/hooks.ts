@@ -13,6 +13,8 @@ export interface HookRule {
   /** Regex matched against the tool name; empty means every tool. */
   matcher: string;
   command: string;
+  /** Arguments passed without a shell, so `node` + `["script.js"]` works on Windows too. */
+  args?: string[];
   /** Blocks the tool when the command exits non-zero (preToolUse only). */
   blockOnError?: boolean;
 }
@@ -81,11 +83,20 @@ export function parseHooksConfigDetailed(text: string): HooksConfigState {
       dropped += 1;
       continue;
     }
+    const args =
+      Array.isArray(record.args) && record.args.every((arg) => typeof arg === "string")
+        ? (record.args as string[]).slice(0, 64).map((arg) => arg.slice(0, 4_000))
+        : undefined;
+    if (record.args !== undefined && args === undefined) {
+      dropped += 1;
+      continue;
+    }
     hooks.push({
       event: event as HookEvent,
       matcher: typeof record.matcher === "string" ? record.matcher : "",
       command: command.slice(0, 4_000),
-      ...(record.blockOnError === true ? { blockOnError: true } : {}),
+      ...(args ? { args } : {}),
+      ...(typeof record.blockOnError === "boolean" ? { blockOnError: record.blockOnError } : {}),
     });
   }
   return {
@@ -210,7 +221,7 @@ export async function runHooks(options: HookRunOptions): Promise<HookRunResult> 
     }
     const args = JSON.stringify(options.args ?? {}).slice(0, 4_000);
     try {
-      await execFileAsync(hook.command, {
+      await execFileAsync(hook.command, hook.args ?? [], {
         cwd: options.root,
         timeout: options.timeoutMs ?? 10_000,
         maxBuffer: 1024 * 1024,

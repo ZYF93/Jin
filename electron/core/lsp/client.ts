@@ -293,7 +293,7 @@ export class LspClient {
       client.notify("initialized", {});
       return client;
     } catch (error) {
-      client.close();
+      await client.close();
       throw error;
     }
   }
@@ -608,18 +608,44 @@ export class LspClient {
     await new Promise((resolve) => setTimeout(resolve, timeoutMs));
   }
 
-  close(): void {
+  /**
+   * Shut the server down and wait until it has actually exited.
+   * Fire-and-forget close leaked the server on Windows: spawn uses
+   * shell:true there, so child.kill() only killed cmd.exe and the real
+   * server (grandchild, cwd = project root) kept the directory locked.
+   * Graceful shutdown/exit first, then a process-tree kill, waiting for
+   * the exit event in both cases (bounded, never hangs the caller).
+   */
+  async close(): Promise<void> {
     if (this.closed) return;
+    this.closed = true;
+    const exited = new Promise<void>((resolve) => {
+      if (this.child.exitCode !== null || this.child.signalCode !== null) resolve();
+      else this.child.once("exit", () => resolve());
+    });
     const id = this.nextId++;
     this.write({ jsonrpc: "2.0", id, method: "shutdown", params: {} });
     this.notify("exit", {});
-    setTimeout(() => {
-      try {
-        this.child.kill();
-      } catch {
-        // already gone
+    const graceful = await Promise.race([
+      exited.then(() => true),
+      new Promise<false>((resolve) => setTimeout(() => resolve(false), 1_000).unref()),
+    ]);
+    if (graceful) return;
+    try {
+      if (process.platform === "win32" && this.child.pid) {
+        spawn("taskkill", ["/pid", String(this.child.pid), "/t", "/f"], {
+          stdio: "ignore",
+          windowsHide: true,
+        });
+      } else {
+        this.child.kill("SIGKILL");
       }
-    }, 250).unref();
-    this.closed = true;
+    } catch {
+      // already gone
+    }
+    await Promise.race([
+      exited,
+      new Promise<void>((resolve) => setTimeout(resolve, 2_000).unref()),
+    ]);
   }
 }

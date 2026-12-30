@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
@@ -84,13 +84,12 @@ describe("runHooks cancellation", () => {
     const root = mkdtempSync(join(tmpdir(), "jin-hooks-cancel-"));
     try {
       mkdirSync(join(root, ".jin"), { recursive: true });
-      const script = join(root, "slow-hook.sh");
-      writeFileSync(script, "#!/bin/sh\nsleep 5\n", "utf8");
-      chmodSync(script, 0o755);
+      const script = join(root, "slow-hook.js");
+      writeFileSync(script, "setTimeout(() => {}, 5000);\n", "utf8");
       writeFileSync(
         join(root, ".jin", "hooks.json"),
         JSON.stringify({
-          hooks: [{ event: "preToolUse", matcher: "", command: script }],
+          hooks: [{ event: "preToolUse", matcher: "", command: process.execPath, args: [script] }],
         }),
         "utf8",
       );
