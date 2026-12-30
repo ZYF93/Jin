@@ -6,7 +6,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import type { BrowserAssertion, ImplementationCheck } from "../../../shared/ledger/types";
-import { validateShellCommand } from "../agent/shell";
+import { shellInvocation, validateShellCommand } from "../agent/shell";
 import { buildSandboxEnv, isDangerousEnvName, wrapSandboxedCommand } from "../agent/sandbox";
 import {
   runBrowserVerify,
@@ -190,12 +190,6 @@ function killTree(child: ChildProcess): void {
   }
 }
 
-function shellInvocation(command: string): { executable: string; args: string[] } {
-  return process.platform === "win32"
-    ? { executable: "cmd.exe", args: ["/d", "/s", "/c", command] }
-    : { executable: "/bin/sh", args: ["-c", command] };
-}
-
 function freePort(): Promise<number> {
   return new Promise((resolvePort) => {
     const server = createServer();
@@ -358,6 +352,8 @@ async function runConfiguredCommand(input: {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       detached: process.platform !== "win32",
+      windowsVerbatimArguments:
+        invocation.windowsVerbatimArguments && executable === invocation.executable,
     });
     const tail = (): string => output.trim().slice(-2_000);
     const cleanup = (): void => {
@@ -486,6 +482,8 @@ async function startConfiguredServer(input: {
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
     detached: process.platform !== "win32",
+    windowsVerbatimArguments:
+      invocation.windowsVerbatimArguments && executable === invocation.executable,
   });
   let output = "";
   let exitCode: number | null | undefined;

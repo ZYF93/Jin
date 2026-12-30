@@ -287,6 +287,40 @@ function shellEnv(rtk: RtkRewrite | null, sandboxRoot: string | null = null): No
   return env;
 }
 
+export interface ShellInvocation {
+  executable: string;
+  args: string[];
+  /**
+   * True only for the Windows cmd.exe form: the command is pre-quoted for
+   * `cmd /s /c "..."` and Node must pass the argument list verbatim.
+   * Node's default CreateProcess quoting escapes embedded double quotes
+   * with backslashes (`node -e \"...\"`), which cmd.exe does not
+   * understand — the command then runs mangled (no output, wrong exit
+   * code, writes never happen) instead of failing loudly. With /s, cmd
+   * strips exactly the outer quote pair and preserves inner quotes.
+   * Callers must apply this only when spawning `executable` directly;
+   * a sandbox helper receiving the invocation as argv needs normal
+   * quoting.
+   */
+  windowsVerbatimArguments: boolean;
+}
+
+/** Platform shell invocation for one command string. */
+export function shellInvocation(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+  comSpec: string | undefined = process.env.ComSpec,
+): ShellInvocation {
+  if (platform === "win32") {
+    return {
+      executable: comSpec ?? "cmd.exe",
+      args: ["/d", "/s", "/c", `"${command}"`],
+      windowsVerbatimArguments: true,
+    };
+  }
+  return { executable: "/bin/sh", args: ["-c", command], windowsVerbatimArguments: false };
+}
+
 /**
  * Run one bounded command inside the project. Output is capped, timeouts kill
  * the whole process group, and every call is appended to
@@ -319,8 +353,9 @@ export async function runShell(input: ShellRunInput): Promise<ShellRunResult> {
   const rtkRewrite = input.rtk === true ? approvedRtkRewrite(input.root, original, cwd) : null;
   const command = rtkRewrite?.command ?? original;
   const isWindows = process.platform === "win32";
-  const baseExecutable = isWindows ? (process.env.ComSpec ?? "cmd.exe") : "/bin/sh";
-  const baseArgs = isWindows ? ["/d", "/s", "/c", command] : ["-c", command];
+  const invocation = shellInvocation(command);
+  const baseExecutable = invocation.executable;
+  const baseArgs = invocation.args;
   const sandboxOptions: SandboxOptions | null =
     input.sandbox === true ? {} : input.sandbox ? input.sandbox : null;
   const wrapped = sandboxOptions
@@ -349,6 +384,10 @@ export async function runShell(input: ShellRunInput): Promise<ShellRunResult> {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       detached: !isWindows,
+      // Verbatim only when cmd.exe is spawned directly; a sandbox helper
+      // receiving the invocation as argv needs Node's normal quoting.
+      windowsVerbatimArguments:
+        invocation.windowsVerbatimArguments && wrapped.executable === baseExecutable,
     });
     const finish = async (exitCode: number | null): Promise<void> => {
       if (settled) return;

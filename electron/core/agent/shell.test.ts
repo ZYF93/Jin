@@ -14,6 +14,7 @@ import {
   DEFAULT_SHELL_TIMEOUT_MS,
   MAX_SHELL_OUTPUT_BYTES,
   runShell,
+  shellInvocation,
   validateShellCommand,
 } from "./shell";
 
@@ -98,6 +99,27 @@ describe("validateShellCommand", () => {
   });
 });
 
+describe("shellInvocation", () => {
+  it("pre-quotes the Windows command for cmd /s /c and demands verbatim args", () => {
+    // Regression (Package smoke windows-latest, 2026-12-30): passing the
+    // raw command as one argv element let Node escape embedded quotes as
+    // \" for CreateProcess, which cmd.exe mangles — node -e "..." ran
+    // with no output and exit 0 regardless of process.exit(n).
+    const command = `node -e "process.exit(3)"`;
+    expect(shellInvocation(command, "win32", "C:\\Windows\\System32\\cmd.exe")).toEqual({
+      executable: "C:\\Windows\\System32\\cmd.exe",
+      args: ["/d", "/s", "/c", `"${command}"`],
+      windowsVerbatimArguments: true,
+    });
+    expect(shellInvocation(command, "win32", undefined).executable).toBe("cmd.exe");
+    expect(shellInvocation(command, "linux")).toEqual({
+      executable: "/bin/sh",
+      args: ["-c", command],
+      windowsVerbatimArguments: false,
+    });
+  });
+});
+
 describe("runShell", () => {
   it("runs in the requested directory and writes an audit entry", async () => {
     const root = fixture();
@@ -159,7 +181,7 @@ describe("runShell RTK compression", () => {
     const root = fixture();
     const result = await runShell({
       root,
-      command: "cat src/marker.txt",
+      command: `node -e "console.log(require('fs').readFileSync('src/marker.txt','utf8').trim())"`,
       rtk: false,
     });
     expect(result.exitCode).toBe(0);
@@ -172,7 +194,7 @@ describe("runShell RTK compression", () => {
     const root = fixture();
     const result = await runShell({
       root,
-      command: "cat src/marker.txt",
+      command: `node -e "console.log(require('fs').readFileSync('src/marker.txt','utf8').trim())"`,
       rtk: true,
     });
     expect(result.exitCode).toBe(0);

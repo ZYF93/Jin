@@ -496,6 +496,7 @@ const TOOLCHAIN_PREFIXES = [
   "/Library/Developer",
   "/System/Library",
   "C:\\Program Files",
+  "C:\\Program Files (x86)",
   "C:\\Windows",
 ];
 
@@ -508,13 +509,21 @@ export function classifyReadTier(root: string, path: string, home: string = home
     if (resolved === target || resolved.startsWith(`${target}${sep}`)) return "sensitive";
   }
   if (resolved === rootResolved || resolved.startsWith(`${rootResolved}${sep}`)) return "workspace";
+  // Windows paths are case-insensitive and the drive letter's case is not
+  // stable (c:\program files\… vs C:\Program Files\…), so compare the
+  // Windows prefixes case-insensitively; POSIX prefixes stay exact.
+  const windowsPath = /^[A-Za-z]:[\\/]/.test(resolved);
+  const comparable = windowsPath ? resolved.toLowerCase() : resolved;
   if (
-    TOOLCHAIN_PREFIXES.some(
-      (prefix) =>
-        resolved === prefix ||
-        resolved.startsWith(`${prefix}${sep}`) ||
-        resolved.startsWith(`${prefix}/`),
-    )
+    TOOLCHAIN_PREFIXES.some((prefix) => {
+      const candidate = windowsPath ? prefix.toLowerCase() : prefix;
+      return (
+        comparable === candidate ||
+        comparable.startsWith(`${candidate}${sep}`) ||
+        comparable.startsWith(`${candidate}/`) ||
+        comparable.startsWith(`${candidate}\\`)
+      );
+    })
   ) {
     return "toolchain";
   }

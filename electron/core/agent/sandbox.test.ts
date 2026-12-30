@@ -13,6 +13,16 @@ import {
 
 const roots: string[] = [];
 
+/**
+ * A path as it appears inside an SBPL string literal: backslashes and
+ * quotes are escaped. On POSIX tmpdirs this is the identity, but a
+ * Windows root (C:\Users\…) appears doubled in the profile — asserting
+ * the raw path there fails even though the profile is correct.
+ */
+function sbplPath(path: string): string {
+  return path.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
 function fixture(): string {
   const root = mkdtempSync(join(tmpdir(), "jin-sandbox-"));
   roots.push(root);
@@ -285,7 +295,13 @@ describe("wrapSandboxedCommand filesystem isolation", () => {
     expect(sensitive).toContain(join(home, ".npmrc"));
     expect(classifyReadTier(root, join(root, "src", "a.ts"), home)).toBe("workspace");
     expect(classifyReadTier(root, join(home, ".ssh", "id_rsa"), home)).toBe("sensitive");
-    expect(classifyReadTier(root, "/usr/bin/node", home)).toBe("toolchain");
+    // Toolchain roots are platform paths: /usr on POSIX, Program Files on
+    // Windows (resolve("/usr/bin/node") there is C:\\usr\\bin\\node).
+    const toolchainNode =
+      process.platform === "win32"
+        ? join(process.env.ProgramFiles ?? "C:\\Program Files", "nodejs", "node.exe")
+        : "/usr/bin/node";
+    expect(classifyReadTier(root, toolchainNode, home)).toBe("toolchain");
     expect(classifyReadTier(root, join(home, "notes.txt"), home)).toBe("outside");
     // Linux unshare wrap passes existing sensitive paths to the mount script.
     const linux = wrapSandboxedCommand("/bin/sh", ["-c", "ls"], root, {
@@ -299,7 +315,7 @@ describe("wrapSandboxedCommand filesystem isolation", () => {
     // macOS profile denies reading them.
     const profile = macosSandboxProfile(root, home);
     expect(profile).toContain("(deny file-read*");
-    expect(profile).toContain(join(realpathSync(home), ".ssh"));
+    expect(profile).toContain(sbplPath(join(realpathSync(home), ".ssh")));
   });
 
   it("builds a macOS write-whitelist profile scoped to the root", async () => {
@@ -308,7 +324,7 @@ describe("wrapSandboxedCommand filesystem isolation", () => {
     const profile = macosSandboxProfile(root);
     expect(profile).toContain("(deny network*)");
     expect(profile).toContain("(deny file-write*)");
-    expect(profile).toContain(`(allow file-write* (subpath "${realpathSync(root)}")`);
+    expect(profile).toContain(`(allow file-write* (subpath "${sbplPath(realpathSync(root))}")`);
     const wrapped = wrapSandboxedCommand("/bin/sh", ["-c", "ls"], root, {
       platform: "darwin",
       runProbe: () => true,
@@ -329,9 +345,9 @@ describe("wrapSandboxedCommand filesystem isolation", () => {
     symlinkSync(root, alias, "dir");
     roots.push(alias);
     const profile = macosSandboxProfile(alias);
-    expect(profile).toContain(`(allow file-write* (subpath "${realpathSync(root)}")`);
+    expect(profile).toContain(`(allow file-write* (subpath "${sbplPath(realpathSync(root))}")`);
     expect(profile).toContain(
-      `(allow file-write* (subpath "${join(realpathSync(root), ".jin", "cache")}")`,
+      `(allow file-write* (subpath "${sbplPath(join(realpathSync(root), ".jin", "cache"))}")`,
     );
   });
 
@@ -419,12 +435,12 @@ describe("sandbox hardening (19/20)", () => {
     expect(joined).toContain(`--ro-bind ${join(root, ".git", "hooks")}`);
     // macOS: deny after allow for hooks + node_modules target.
     const profile = macosSandboxProfile(root, outside);
-    expect(profile.indexOf(join(realpathSync(root), ".git", "hooks"))).toBeGreaterThan(
+    expect(profile.indexOf(sbplPath(join(realpathSync(root), ".git", "hooks")))).toBeGreaterThan(
       profile.indexOf("(allow file-write*"),
     );
     expect(profile).toContain(`(deny file-write*`);
     expect(profile).not.toContain(
-      `(allow file-write* (subpath "${realpathSync(root)}") (subpath "${outsideReal}")`,
+      `(allow file-write* (subpath "${sbplPath(realpathSync(root))}") (subpath "${sbplPath(outsideReal)}")`,
     );
   });
 
