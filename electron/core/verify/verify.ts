@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type {
@@ -9,7 +9,7 @@ import type {
 } from "../../../shared/ledger/types";
 import type { ScanResult } from "../scan/scanner";
 import { buildSandboxEnv, wrapSandboxedCommand } from "../agent/sandbox";
-import { commandInvocation } from "../agent/shell";
+import { commandInvocation, killProcessTree } from "../agent/shell";
 import {
   backendAcceptanceChecksForProject,
   runBackendAcceptanceChecks,
@@ -568,6 +568,104 @@ export function affectedPackages(
     .filter((entry): entry is AffectedPackage => Boolean(entry));
 }
 
+interface CheckExecOutcome {
+  error: (Error & { code?: string; killed?: boolean }) | null;
+  stdout: string;
+  stderr: string;
+}
+
+/**
+ * Run one check command, killing the whole process tree on abort or
+ * timeout and waiting for that kill before settling. execFile's
+ * signal/timeout options kill only the direct child: on Windows the
+ * child is cmd.exe wrapping npm wrapping node, so an aborted check
+ * left node alive holding the project directory (EPERM on cleanup,
+ * run 52750651583) and leaking a process per cancelled run.
+ */
+function execCheck(
+  command: string,
+  args: string[],
+  options: {
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    timeoutMs: number;
+    signal?: AbortSignal;
+    windowsVerbatimArguments?: boolean;
+  },
+): Promise<CheckExecOutcome> {
+  return new Promise((resolveOutcome) => {
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      detached: process.platform !== "win32",
+      windowsVerbatimArguments: options.windowsVerbatimArguments,
+    });
+    const cap = 2 * 1024 * 1024;
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let killReason: "abort" | "timeout" | "maxBuffer" | null = null;
+    const finish = (error: CheckExecOutcome["error"]): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      resolveOutcome({ error, stdout, stderr });
+    };
+    const killAndFinish = (reason: NonNullable<typeof killReason>): void => {
+      if (killReason) return;
+      killReason = reason;
+      void killProcessTree(child).then(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          /* already gone */
+        }
+        const error = new Error(
+          reason === "timeout"
+            ? `Command timed out: ${command} ${args.join(" ")}`
+            : reason === "maxBuffer"
+              ? `Command output exceeded ${cap} bytes: ${command}`
+              : "Project checks cancelled",
+        ) as Error & { killed?: boolean };
+        error.killed = reason !== "abort";
+        // Grandchildren are dead once the tree kill returns; do not
+        // wait indefinitely for a wrapper that may never close.
+        setTimeout(() => finish(error), 250).unref?.();
+        child.once("close", () => finish(error));
+      });
+    };
+    const onAbort = (): void => killAndFinish("abort");
+    const timer = setTimeout(() => killAndFinish("timeout"), options.timeoutMs);
+    timer.unref?.();
+    if (options.signal?.aborted) onAbort();
+    else options.signal?.addEventListener("abort", onAbort, { once: true });
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+      if (stdout.length > cap) killAndFinish("maxBuffer");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+      if (stderr.length > cap) killAndFinish("maxBuffer");
+    });
+    child.on("error", (error) => {
+      if (!killReason) finish(error as Error & { code?: string });
+    });
+    child.on("close", (code) => {
+      if (killReason) return; // killAndFinish settles with its error
+      finish(
+        code === 0
+          ? null
+          : Object.assign(new Error(`Command failed: ${command} ${args.join(" ")}`), {
+              code: String(code),
+            }),
+      );
+    });
+  });
+}
+
 function packageManager(root: string): string {
   if (existsSync(join(root, "pnpm-lock.yaml"))) return "pnpm";
   if (existsSync(join(root, "yarn.lock"))) return "yarn";
@@ -621,64 +719,35 @@ function runScript(
         ? " (writes outside the workspace detected, not prevented on this platform)."
         : " (writes outside the workspace blocked read-only).")
     : "";
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(abortError());
-      return;
-    }
-    const child = execFile(
-      command,
-      args,
-      {
-        cwd: options.cwd ?? root,
-        windowsVerbatimArguments:
-          invocation.windowsVerbatimArguments && command === invocation.executable,
-        timeout: timeoutMs,
-        maxBuffer: 2 * 1024 * 1024,
-        // Stop kills the check process instead of letting it run to the
-        // 180s timeout and then writing results for a cancelled run.
-        signal,
-        env: sandbox
-          ? buildSandboxEnv(root, process.env, { CI: "1", FORCE_COLOR: "0" })
-          : {
-              ...process.env,
-              CI: "1",
-              FORCE_COLOR: "0",
-            },
-      },
-      (error, stdout, stderr) => {
-        if (signal?.aborted) {
-          reject(abortError());
-          return;
-        }
-        const output = `${stdout}\n${stderr}`.trim();
-        if (error) {
-          const timeout = (error as NodeJS.ErrnoException & { killed?: boolean }).killed;
-          resolve({
-            name: label,
-            status: "fail",
-            detail:
-              `${timeout ? "Timed out" : error.message}\n${output.slice(-2000)}${sandboxNote}`.trim(),
-          });
-          return;
-        }
-        resolve({
-          name: label,
-          status: "pass",
-          detail: `${output.slice(-2000) || "Passed"}${sandboxNote}`,
-        });
-      },
-    );
-    child.on("error", (error) => {
-      if (signal?.aborted) {
-        reject(abortError());
-        return;
-      }
-      resolve({ name: label, status: "fail", detail: error.message });
+  return (async (): Promise<ImplementationCheck> => {
+    if (signal?.aborted) throw abortError();
+    const { error, stdout, stderr } = await execCheck(command, args, {
+      cwd: options.cwd ?? root,
+      windowsVerbatimArguments:
+        invocation.windowsVerbatimArguments && command === invocation.executable,
+      timeoutMs,
+      signal,
+      env: sandbox
+        ? buildSandboxEnv(root, process.env, { CI: "1", FORCE_COLOR: "0" })
+        : { ...process.env, CI: "1", FORCE_COLOR: "0" },
     });
-  });
+    if (signal?.aborted) throw abortError();
+    const output = `${stdout}\n${stderr}`.trim();
+    if (error) {
+      return {
+        name: label,
+        status: "fail",
+        detail:
+          `${error.killed ? "Timed out" : error.message}\n${output.slice(-2000)}${sandboxNote}`.trim(),
+      };
+    }
+    return {
+      name: label,
+      status: "pass",
+      detail: `${output.slice(-2000) || "Passed"}${sandboxNote}`,
+    };
+  })();
 }
-
 function abortError(): Error {
   const error = new Error("Project checks cancelled");
   error.name = "AbortError";
@@ -886,40 +955,34 @@ function runBackendCommand(
         ? wrapSandboxedCommand(invocation.executable, invocation.args, root)
         : null;
       const executable = wrapped?.executable ?? invocation.executable;
-      execFile(
-        executable,
-        wrapped?.args ?? invocation.args,
-        {
-          cwd,
-          windowsVerbatimArguments:
-            invocation.windowsVerbatimArguments && executable === invocation.executable,
-          timeout: timeoutMs,
-          maxBuffer: 2 * 1024 * 1024,
-          signal,
-          env: sandbox
-            ? buildSandboxEnv(root, process.env, { CI: "1", FORCE_COLOR: "0" })
-            : { ...process.env, CI: "1", FORCE_COLOR: "0" },
-        },
-        (error, stdout, stderr) => {
-          if (signal?.aborted) {
-            rejectStep(abortError());
-            return;
-          }
-          const output = `${stdout}\n${stderr}`.trim();
-          if (error) {
-            const missing = (error as NodeJS.ErrnoException).code === "ENOENT";
-            rejectStep(
-              new Error(
-                missing
-                  ? `${step.command} not found on PATH; ${command.marker} project cannot be verified without its toolchain`
-                  : `${step.command} ${step.args.join(" ")} failed: ${error.message}\n${output.slice(-2000)}`,
-              ),
-            );
-            return;
-          }
-          resolveStep(output);
-        },
-      );
+      void execCheck(executable, wrapped?.args ?? invocation.args, {
+        cwd,
+        windowsVerbatimArguments:
+          invocation.windowsVerbatimArguments && executable === invocation.executable,
+        timeoutMs,
+        signal,
+        env: sandbox
+          ? buildSandboxEnv(root, process.env, { CI: "1", FORCE_COLOR: "0" })
+          : { ...process.env, CI: "1", FORCE_COLOR: "0" },
+      }).then(({ error, stdout, stderr }) => {
+        if (signal?.aborted) {
+          rejectStep(abortError());
+          return;
+        }
+        const output = `${stdout}\n${stderr}`.trim();
+        if (error) {
+          const missing = error.code === "ENOENT";
+          rejectStep(
+            new Error(
+              missing
+                ? `${step.command} not found on PATH; ${command.marker} project cannot be verified without its toolchain`
+                : `${step.command} ${step.args.join(" ")} failed: ${error.message}\n${output.slice(-2000)}`,
+            ),
+          );
+          return;
+        }
+        resolveStep(output);
+      });
     });
   return (async (): Promise<ImplementationCheck> => {
     try {

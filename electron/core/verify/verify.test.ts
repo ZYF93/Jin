@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import { affectedPackages, runProjectChecks, selectVerifyScripts } from "./verify";
 
@@ -401,11 +401,24 @@ describe("non-JS checks + no-checks verdict (H7)", () => {
     const bin = mkdtempSync(join(tmpdir(), "jin-fakebin-"));
     const oldPath = process.env.PATH;
     try {
-      writeFileSync(join(root, "Cargo.toml"), "[package]\nname='x'\n");
-      writeFileSync(join(bin, "cargo"), "#!/bin/sh\necho 'test result: ok. 3 passed'\n", {
-        mode: 0o755,
-      });
-      process.env.PATH = `${bin}:${oldPath ?? ""}`;
+      writeFileSync(
+        join(root, "Cargo.toml"),
+        "[package]\nname = 'x'\nversion = '0.1.0'\nedition = '2021'\n",
+      );
+      mkdirSync(join(root, "src"), { recursive: true });
+      writeFileSync(join(root, "src", "lib.rs"), "");
+      // Fake cargo must be discoverable on Windows too: a bare
+      // extensionless shim joined to PATH with ":" was invisible
+      // there, so the runner's real cargo.exe ran against the
+      // fixture and failed on its missing target (run 52750651583).
+      if (process.platform === "win32") {
+        writeFileSync(join(bin, "cargo.cmd"), "@echo test result: ok. 3 passed\r\n");
+      } else {
+        writeFileSync(join(bin, "cargo"), "#!/bin/sh\necho 'test result: ok. 3 passed'\n", {
+          mode: 0o755,
+        });
+      }
+      process.env.PATH = `${bin}${delimiter}${oldPath ?? ""}`;
       const checks = await runProjectChecks(root);
       expect(checks).toEqual([expect.objectContaining({ name: "cargo test", status: "pass" })]);
     } finally {

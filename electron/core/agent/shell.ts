@@ -231,23 +231,47 @@ function appendCapped(current: { text: string; truncated: boolean }, chunk: stri
   current.truncated = true;
 }
 
-function killTree(child: ChildProcess): void {
-  try {
-    if (process.platform === "win32") {
-      spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-    } else if (child.pid) {
-      process.kill(-child.pid, "SIGKILL");
-    }
-  } catch {
+/**
+ * Kill a child and its whole tree, resolving when the kill has been
+ * delivered (taskkill exited on Windows). Killing only the direct
+ * child leaves grandchildren alive: on Windows a check script runs
+ * cmd.exe -> npm -> node, and aborting used to kill cmd alone while
+ * node kept the project directory locked (run 52750651583 EPERM).
+ * POSIX callers must spawn detached so the child leads its own group.
+ */
+export function killProcessTree(child: ChildProcess): Promise<void> {
+  return new Promise((resolveKill) => {
     try {
-      child.kill("SIGKILL");
+      if (process.platform === "win32") {
+        if (!child.pid) {
+          resolveKill();
+          return;
+        }
+        const killer = spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], {
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        killer.on("error", () => resolveKill());
+        killer.on("close", () => resolveKill());
+      } else if (child.pid) {
+        process.kill(-child.pid, "SIGKILL");
+        resolveKill();
+      } else {
+        resolveKill();
+      }
     } catch {
-      // already gone
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* already gone */
+      }
+      resolveKill();
     }
-  }
+  });
+}
+
+function killTree(child: ChildProcess): void {
+  void killProcessTree(child);
 }
 
 /**

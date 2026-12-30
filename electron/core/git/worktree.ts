@@ -174,9 +174,13 @@ function canonicalPath(path: string): string {
   let current = absolute;
   for (;;) {
     try {
-      // Windows realpath may return a \\?\ long-path prefix git does
+      // .native expands 8.3 short names (RUNNER~1 -> runneradmin):
+      // plain realpathSync keeps the short form, git registers the
+      // long form, and samePath then missed a registered worktree so
+      // remove() reported not-found while git still listed it
+      // (run 52750651583). Windows realpath may also return a \\?\ long-path prefix git does
       // not recognise as the registered worktree path.
-      const real = realpathSync(current).replace(/^\\\\\?\\/, "");
+      const real = realpathSync.native(current).replace(/^\\\\\?\\/, "");
       return join(real, ...suffix);
     } catch {
       const parent = dirname(current);
