@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { extname, join, resolve, sep } from "node:path";
 import type * as Electron from "electron";
@@ -1129,6 +1129,18 @@ export async function serveStaticDirectory(
         if (filePath !== rootPath && !filePath.startsWith(rootPath + sep)) {
           res.writeHead(403).end("forbidden");
           return;
+        }
+        // A symlink whose target is missing or outside root is an
+        // escape attempt, not a 404: stat() alone follows the link,
+        // fails on a dangling target, and the request fell through
+        // to not-found (macOS /etc/hostname, run 52693528820).
+        const linkInfo = await lstat(filePath).catch(() => null);
+        if (linkInfo?.isSymbolicLink()) {
+          const targetReal = await realpath(filePath).catch(() => null);
+          if (!targetReal || (targetReal !== rootReal && !targetReal.startsWith(rootReal + sep))) {
+            res.writeHead(403).end("forbidden");
+            return;
+          }
         }
         let info = await stat(filePath).catch(() => null);
         if (info?.isDirectory()) {

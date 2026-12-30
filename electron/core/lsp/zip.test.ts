@@ -102,9 +102,15 @@ describe("extractZip", () => {
     expect(readFileSync(join(destination, "extension", "package.json"), "utf8")).toBe(
       '{"name":"demo"}',
     );
-    expect(statSync(join(destination, "extension", "server", "rust-analyzer")).mode & 0o777).toBe(
-      0o755,
-    );
+    // The recorded mode is preserved everywhere; the on-disk mode
+    // only where the filesystem has POSIX permissions (Windows
+    // reports 0o666 and ignores chmod).
+    expect(entries[1]?.mode).toBe(0o755);
+    if (process.platform !== "win32") {
+      expect(statSync(join(destination, "extension", "server", "rust-analyzer")).mode & 0o777).toBe(
+        0o755,
+      );
+    }
   });
 
   it("skips traversal paths and symlink entries", () => {

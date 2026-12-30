@@ -319,11 +319,23 @@ export function writeConfig(root: string, config: JinConfig): void {
  * not two "different" projects.
  */
 export function locateProject(start: string): ProjectLocation | null {
+  // Canonicalize the deepest EXISTING ancestor and re-append the
+  // missing suffix: a non-existent start under a symlinked root
+  // (/var/folders/…/src on macOS, real root /private/var/…) otherwise
+  // walks up lexical parents and reports a root that does not match
+  // the real project root (run 52693528820).
   let current = resolve(start);
-  try {
-    current = realpathSync(current);
-  } catch {
-    // Non-existent start: keep the resolved path; callers check existence.
+  const suffix: string[] = [];
+  for (;;) {
+    try {
+      current = join(realpathSync(current), ...suffix);
+      break;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) break;
+      suffix.unshift(basename(current));
+      current = parent;
+    }
   }
   for (;;) {
     if (existsSync(jinDir(current))) {

@@ -9,6 +9,7 @@ import type {
 } from "../../../shared/ledger/types";
 import type { ScanResult } from "../scan/scanner";
 import { buildSandboxEnv, wrapSandboxedCommand } from "../agent/sandbox";
+import { commandInvocation } from "../agent/shell";
 import {
   backendAcceptanceChecksForProject,
   runBackendAcceptanceChecks,
@@ -596,9 +597,14 @@ function runScript(
   // provider keys from the environment, phone home, or write outside the
   // workspace where the platform can prevent it. The achieved levels are
   // appended to the check detail, never assumed.
-  const wrapped = sandbox ? wrapSandboxedCommand(baseCommand, baseArgs, root) : null;
-  const command = wrapped?.executable ?? baseCommand;
-  const args = wrapped?.args ?? baseArgs;
+  // .cmd shims (npm.cmd…) cannot be execFile'd directly on Windows
+  // (EINVAL); commandInvocation routes them through cmd.exe.
+  const invocation = commandInvocation(baseCommand, baseArgs);
+  const wrapped = sandbox
+    ? wrapSandboxedCommand(invocation.executable, invocation.args, root)
+    : null;
+  const command = wrapped?.executable ?? invocation.executable;
+  const args = wrapped?.args ?? invocation.args;
   const sandboxNote = wrapped
     ? `\nSandbox: network isolation ${wrapped.networkIsolation}, filesystem isolation ${wrapped.filesystemIsolation}` +
       (wrapped.filesystemIsolation === "none"
@@ -615,6 +621,8 @@ function runScript(
       args,
       {
         cwd: options.cwd ?? root,
+        windowsVerbatimArguments:
+          invocation.windowsVerbatimArguments && command === invocation.executable,
         timeout: timeoutMs,
         maxBuffer: 2 * 1024 * 1024,
         // Stop kills the check process instead of letting it run to the
@@ -853,12 +861,18 @@ function runBackendCommand(
         rejectStep(abortError());
         return;
       }
-      const wrapped = sandbox ? wrapSandboxedCommand(step.command, step.args, root) : null;
+      const invocation = commandInvocation(step.command, step.args);
+      const wrapped = sandbox
+        ? wrapSandboxedCommand(invocation.executable, invocation.args, root)
+        : null;
+      const executable = wrapped?.executable ?? invocation.executable;
       execFile(
-        wrapped?.executable ?? step.command,
-        wrapped?.args ?? step.args,
+        executable,
+        wrapped?.args ?? invocation.args,
         {
           cwd,
+          windowsVerbatimArguments:
+            invocation.windowsVerbatimArguments && executable === invocation.executable,
           timeout: timeoutMs,
           maxBuffer: 2 * 1024 * 1024,
           signal,

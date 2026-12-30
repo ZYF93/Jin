@@ -11,6 +11,7 @@ import {
   type FilesystemIsolation,
   type NetworkIsolation,
 } from "../agent/sandbox";
+import { commandInvocation } from "../agent/shell";
 import { packageManagerFor } from "./verify";
 
 /**
@@ -198,17 +199,21 @@ export async function runSmokeCheck(
   const baseCommand = isWindows ? `${manager}.cmd` : manager;
   let isolation: NetworkIsolation = "none";
   let filesystemIsolation: FilesystemIsolation = "none";
+  // Windows package managers are .cmd shims: spawning one directly
+  // throws EINVAL, so route through cmd.exe first, then sandbox-wrap
+  // that invocation (a helper then spawns cmd.exe, never the shim).
+  const invocation = commandInvocation(baseCommand, ["run", script]);
   let wrapped: { executable: string; args: string[] };
   if (options.sandbox && options.networkIsolation === undefined) {
-    const result = wrapSandboxedCommand(baseCommand, ["run", script], root);
+    const result = wrapSandboxedCommand(invocation.executable, invocation.args, root);
     wrapped = result;
     isolation = result.networkIsolation;
     filesystemIsolation = result.filesystemIsolation;
   } else if (options.sandbox) {
     isolation = options.networkIsolation ?? "none";
-    wrapped = wrapWithNetworkIsolation(baseCommand, ["run", script], isolation);
+    wrapped = wrapWithNetworkIsolation(invocation.executable, invocation.args, isolation);
   } else {
-    wrapped = { executable: baseCommand, args: ["run", script] };
+    wrapped = { executable: invocation.executable, args: invocation.args };
   }
   const httpMode = options.http ?? "auto";
   const httpPath = options.httpPath?.startsWith("/") ? options.httpPath : "/";
@@ -243,6 +248,8 @@ export async function runSmokeCheck(
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       detached: !isWindows,
+      windowsVerbatimArguments:
+        invocation.windowsVerbatimArguments && wrapped.executable === invocation.executable,
     });
     const tail = (): string => output.trim().slice(-2_000);
     const seconds = (): number => Math.round((Date.now() - started) / 100) / 10;

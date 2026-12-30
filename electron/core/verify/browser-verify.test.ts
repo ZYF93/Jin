@@ -503,10 +503,20 @@ describe("serveStaticDirectory", () => {
         });
       // Encoded slash: decodes to /../secret.txt after URL parsing.
       expect(await rawStatus("/%2e%2e%2fsecret.txt")).toBe(403);
-      // Symlink inside root pointing outside it.
+      // Link inside root pointing outside it. A directory junction
+      // works unprivileged on Windows (file symlinks need privilege)
+      // and as a plain symlink elsewhere; the target must exist on
+      // every platform (/etc/hostname does not exist on macOS).
       const { symlink } = await import("node:fs/promises");
-      await symlink("/etc/hostname", join(dir, "escape.txt")).catch(() => undefined);
-      expect(await rawStatus("/escape.txt")).toBe(403);
+      const outside = await mkdtemp(join(tmpdir(), "jin-outside-"));
+      await writeFile(join(outside, "secret.txt"), "secret");
+      await symlink(outside, join(dir, "escape"), "junction");
+      expect(await rawStatus("/escape/secret.txt")).toBe(403);
+      // Dangling symlink: refused, not a 404 fall-through.
+      const dangling = await symlink(join(outside, "missing.txt"), join(dir, "dangling.txt"))
+        .then(() => true)
+        .catch(() => false);
+      if (dangling) expect(await rawStatus("/dangling.txt")).toBe(403);
     } finally {
       await server.close();
     }

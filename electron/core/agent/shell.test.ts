@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 import {
   DEFAULT_SHELL_TIMEOUT_MS,
   MAX_SHELL_OUTPUT_BYTES,
+  commandInvocation,
   runShell,
   shellInvocation,
   validateShellCommand,
@@ -111,10 +112,34 @@ describe("shellInvocation", () => {
       args: ["/d", "/s", "/c", `"${command}"`],
       windowsVerbatimArguments: true,
     });
-    expect(shellInvocation(command, "win32", undefined).executable).toBe("cmd.exe");
+    expect(shellInvocation(command, "win32", null).executable).toBe("cmd.exe");
     expect(shellInvocation(command, "linux")).toEqual({
       executable: "/bin/sh",
       args: ["-c", command],
+      windowsVerbatimArguments: false,
+    });
+  });
+
+  it("routes Windows .cmd shims through cmd instead of spawning them (EINVAL)", () => {
+    // Regression (run 52693528820): spawn("npm.cmd") without a shell
+    // throws EINVAL on modern Node, so every smoke check failed on
+    // Windows before the script ever ran.
+    expect(commandInvocation("npm.cmd", ["run", "start"], "win32", null)).toEqual({
+      executable: "cmd.exe",
+      args: ["/d", "/s", "/c", '""npm.cmd" "run" "start""'],
+      windowsVerbatimArguments: true,
+    });
+    expect(
+      commandInvocation("pnpm.cmd", ["run", "test", "--", "a b.test.ts"], "win32", null).args[3],
+    ).toBe('""pnpm.cmd" "run" "test" "--" "a b.test.ts""');
+    expect(commandInvocation("git.exe", ["status"], "win32", null)).toEqual({
+      executable: "git.exe",
+      args: ["status"],
+      windowsVerbatimArguments: false,
+    });
+    expect(commandInvocation("npm", ["run", "start"], "linux")).toEqual({
+      executable: "npm",
+      args: ["run", "start"],
       windowsVerbatimArguments: false,
     });
   });

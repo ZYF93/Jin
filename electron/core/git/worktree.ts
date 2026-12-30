@@ -174,7 +174,10 @@ function canonicalPath(path: string): string {
   let current = absolute;
   for (;;) {
     try {
-      return join(realpathSync(current), ...suffix);
+      // Windows realpath may return a \\?\ long-path prefix git does
+      // not recognise as the registered worktree path.
+      const real = realpathSync(current).replace(/^\\\\\?\\/, "");
+      return join(real, ...suffix);
     } catch {
       const parent = dirname(current);
       if (parent === current) return absolute;
@@ -190,7 +193,13 @@ function isInside(parent: string, child: string): boolean {
 }
 
 function samePath(a: string, b: string): boolean {
-  return canonicalPath(a) === canonicalPath(b);
+  const left = canonicalPath(a);
+  const right = canonicalPath(b);
+  // Windows paths are case-insensitive and git reports them with
+  // forward slashes; a case/separator mismatch made remove() report
+  // not-found for a registered worktree, which settle counted as
+  // removed while git still listed it (run 52693528820).
+  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
 
 /**
@@ -425,7 +434,17 @@ export class WorktreeService {
         );
       }
     }
-    await this.git(["worktree", "remove", ...(options.force ? ["--force"] : []), path]);
+    await this.git(["worktree", "remove", ...(options.force ? ["--force"] : []), entry.path]);
+    // Never report removal git did not perform: if the worktree is
+    // still registered, surface it instead of letting callers count
+    // a phantom removal.
+    const remaining = (await this.list()).find((item) => samePath(item.path, path));
+    if (remaining) {
+      throw new WorktreeError(
+        `git worktree remove reported success but ${path} is still registered.`,
+        "git-failed",
+      );
+    }
   }
 
   /** Drop registrations whose directories were deleted by hand. */

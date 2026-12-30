@@ -21,10 +21,24 @@ const WORKTREES = join(dirname(ROOT), "repo-jin-worktrees");
 
 function fakeGit(handlers: Record<string, string>): { run: GitRunner; calls: string[][] } {
   const calls: string[][] = [];
+  let listOverride: string | null = null;
   const run: GitRunner = async (_root, args) => {
     calls.push(args);
     const key = args.slice(0, 2).join(" ");
-    const stdout = handlers[key] ?? handlers[args[0]] ?? "";
+    if (key === "worktree remove") {
+      // Stateful: a removed worktree leaves subsequent listings, like
+      // real git — remove() now verifies the registration is gone.
+      const target = args[args.length - 1];
+      const current = listOverride ?? handlers["worktree list"] ?? "";
+      listOverride = current
+        .split("\n\n")
+        .filter((block) => !block.startsWith(`worktree ${target}`))
+        .join("\n\n");
+    }
+    const stdout =
+      key === "worktree list" && listOverride !== null
+        ? listOverride
+        : (handlers[key] ?? handlers[args[0]] ?? "");
     // show-ref --verify fails (code 1) when the branch does not exist;
     // a handler entry for it means "branch exists".
     if (args[0] === "show-ref" && handlers[key] === undefined && handlers[args[0]] === undefined) {

@@ -39,11 +39,13 @@ describe("runSmokeCheck", () => {
     const root = fixture({
       start: "node -e \"console.log('listening on port'); setTimeout(() => {}, 30000)\"",
     });
-    const check = await runSmokeCheck(root, { probeMs: 900 });
+    // 10s: the window starts at spawn and npm startup under
+    // full-suite load can eat a sub-second window before any output.
+    const check = await runSmokeCheck(root, { probeMs: 10_000 });
     expect(check.status).toBe("pass");
     expect(check.detail).toContain("ready/listening");
     expect(check.detail).toContain("No HTTP answer");
-  });
+  }, 20_000);
 
   it("fails when ready output is followed by a crash inside the window", async () => {
     const root = fixture({
@@ -125,10 +127,10 @@ describe("runSmokeCheck HTTP probe", () => {
 
   it("fails when the server only answers 5xx", async () => {
     const root = fixture({ start: serverScript(500) });
-    const check = await runSmokeCheck(root, { probeMs: 2_500 });
+    const check = await runSmokeCheck(root, { probeMs: 10_000 });
     expect(check.status).toBe("fail");
     expect(check.detail).toContain("answered 500");
-  });
+  }, 20_000);
 
   it("passes on liveness without HTTP in auto mode, saying so", async () => {
     const root = fixture({ start: 'node -e "setTimeout(() => {}, 30000)"' });
@@ -139,23 +141,25 @@ describe("runSmokeCheck HTTP probe", () => {
 
   it("fails without HTTP when http is required", async () => {
     const root = fixture({ start: 'node -e "setTimeout(() => {}, 30000)"' });
-    const check = await runSmokeCheck(root, { probeMs: 2_500, http: "require" });
+    const check = await runSmokeCheck(root, { probeMs: 10_000, http: "require" });
     expect(check.status).toBe("fail");
     expect(check.detail).toContain("requires an HTTP response");
-  });
+  }, 20_000);
 
   it("does not probe or credit a port discovered from output (unattributed)", async () => {
     const root = fixture({
       start:
         "node -e \"const s=require('http').createServer((req,res)=>{res.writeHead(204);res.end()});s.listen(0,'127.0.0.1',()=>console.log('ready at http://localhost:'+s.address().port))\"",
     });
-    const check = await runSmokeCheck(root, { probeMs: 2_500, http: "require" });
+    // 10s window: under full-suite load npm+node startup alone can
+    // exceed 2.5s, and the assertion needs the ready line captured.
+    const check = await runSmokeCheck(root, { probeMs: 10_000, http: "require" });
     // The printed port may belong to another server; only the injected
     // PORT earns HTTP credit, so require-mode fails here.
     expect(check.status).toBe("fail");
     expect(check.detail).toContain("not probed or credited");
     expect(check.detail).not.toContain("answered 204");
-  });
+  }, 20_000);
 
   // L7: non-Linux reports a real skip, not a fake pass.
   it.skipIf(process.platform !== "linux")(

@@ -24,7 +24,7 @@ import {
 // and each service call spawns more). Under full-suite parallel load the
 // 5s default timeout flakes, so tier the per-test timeout by spawn count:
 // local-only flows vs. remote flows (~20 spawns).
-const GIT_TEST_TIMEOUT_MS = 15_000;
+const GIT_TEST_TIMEOUT_MS = 30_000;
 const GIT_REMOTE_TEST_TIMEOUT_MS = 30_000;
 
 const roots: string[] = [];

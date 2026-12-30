@@ -309,16 +309,48 @@ export interface ShellInvocation {
 export function shellInvocation(
   command: string,
   platform: NodeJS.Platform = process.platform,
-  comSpec: string | undefined = process.env.ComSpec,
+  comSpec: string | null | undefined = process.env.ComSpec,
 ): ShellInvocation {
   if (platform === "win32") {
     return {
-      executable: comSpec ?? "cmd.exe",
+      executable: comSpec || "cmd.exe",
       args: ["/d", "/s", "/c", `"${command}"`],
       windowsVerbatimArguments: true,
     };
   }
   return { executable: "/bin/sh", args: ["-c", command], windowsVerbatimArguments: false };
+}
+
+function quoteCmdToken(token: string): string {
+  const escaped = token.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1");
+  return `"${escaped}"`;
+}
+
+/**
+ * Invocation for one executable + argv. On Windows a `.cmd`/`.bat`
+ * shim (npm.cmd, pnpm.cmd, mvn.cmd…) cannot be spawned directly:
+ * Node refuses batch files without a shell since the CVE-2024-27980
+ * hardening (`spawn EINVAL`), so package-manager checks and the
+ * startup smoke check silently never ran on Windows. Route batch
+ * shims through `cmd /d /s /c` with every token pre-quoted and
+ * verbatim argv, exactly like {@link shellInvocation}; real
+ * executables and other platforms pass through unchanged.
+ */
+export function commandInvocation(
+  executable: string,
+  args: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+  comSpec: string | null | undefined = process.env.ComSpec,
+): ShellInvocation {
+  if (platform === "win32" && /\.(?:cmd|bat)$/i.test(executable)) {
+    const command = [executable, ...args].map(quoteCmdToken).join(" ");
+    return {
+      executable: comSpec || "cmd.exe",
+      args: ["/d", "/s", "/c", `"${command}"`],
+      windowsVerbatimArguments: true,
+    };
+  }
+  return { executable, args: [...args], windowsVerbatimArguments: false };
 }
 
 /**
