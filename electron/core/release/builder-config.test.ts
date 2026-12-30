@@ -152,7 +152,8 @@ describe("check-native-arch guard (M25)", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
-  });
+    // Spawns node subprocesses; under full-suite load 5s default timed out.
+  }, 30_000);
 
   it("fails on a binding whose header arch contradicts its directory", () => {
     const dir = mkdtempSync(join(tmpdir(), "jin-arch-"));
@@ -175,7 +176,8 @@ describe("check-native-arch guard (M25)", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
-  });
+    // Spawns node subprocesses; under full-suite load 5s default timed out.
+  }, 30_000);
 
   it("reports darwin/x64 as explicit degradation, failing only under --strict", () => {
     const dir = mkdtempSync(join(tmpdir(), "jin-arch-"));
@@ -218,5 +220,6 @@ describe("check-native-arch guard (M25)", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
-  });
+    // Spawns node subprocesses; under full-suite load 5s default timed out.
+  }, 30_000);
 });

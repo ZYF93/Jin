@@ -196,13 +196,22 @@ export async function runSmokeCheck(
   if (options.signal?.aborted) throw abortError();
   const manager = packageManagerFor(root);
   const isWindows = process.platform === "win32";
-  const baseCommand = isWindows ? `${manager}.cmd` : manager;
+  // bun ships bun.exe; npm/pnpm/yarn are .cmd shims on Windows.
+  const baseCommand = isWindows ? (manager === "bun" ? "bun.exe" : `${manager}.cmd`) : manager;
   let isolation: NetworkIsolation = "none";
   let filesystemIsolation: FilesystemIsolation = "none";
   // Windows package managers are .cmd shims: spawning one directly
   // throws EINVAL, so route through cmd.exe first, then sandbox-wrap
   // that invocation (a helper then spawns cmd.exe, never the shim).
-  const invocation = commandInvocation(baseCommand, ["run", script]);
+  const invocation = commandInvocation(
+    baseCommand,
+    ["run", script],
+    process.platform,
+    process.env.ComSpec,
+    process.env,
+    undefined,
+    root,
+  );
   let wrapped: { executable: string; args: string[] };
   if (options.sandbox && options.networkIsolation === undefined) {
     const result = wrapSandboxedCommand(invocation.executable, invocation.args, root);

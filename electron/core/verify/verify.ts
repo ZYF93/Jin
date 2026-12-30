@@ -591,7 +591,9 @@ function runScript(
   const baseArgs = options.extraArgs?.length
     ? ["run", script, "--", ...options.extraArgs]
     : ["run", script];
-  const baseCommand = process.platform === "win32" ? `${manager}.cmd` : manager;
+  // bun ships bun.exe; npm/pnpm/yarn are .cmd shims on Windows.
+  const baseCommand =
+    process.platform === "win32" ? (manager === "bun" ? "bun.exe" : `${manager}.cmd`) : manager;
   // Sandbox mode: same env whitelist + best-effort network/filesystem
   // isolation as agent shell commands, so a test script cannot read
   // provider keys from the environment, phone home, or write outside the
@@ -599,7 +601,15 @@ function runScript(
   // appended to the check detail, never assumed.
   // .cmd shims (npm.cmd…) cannot be execFile'd directly on Windows
   // (EINVAL); commandInvocation routes them through cmd.exe.
-  const invocation = commandInvocation(baseCommand, baseArgs);
+  const invocation = commandInvocation(
+    baseCommand,
+    baseArgs,
+    process.platform,
+    process.env.ComSpec,
+    process.env,
+    undefined,
+    options.cwd ?? root,
+  );
   const wrapped = sandbox
     ? wrapSandboxedCommand(invocation.executable, invocation.args, root)
     : null;
@@ -757,7 +767,9 @@ function backendCommandsInDir(root: string, dir: string): BackendCheckCommand[] 
         {
           command: wrapper
             ? join(abs, process.platform === "win32" ? "gradlew.bat" : "gradlew")
-            : winExe("gradle"),
+            : process.platform === "win32"
+              ? "gradle.bat"
+              : "gradle",
           args: ["test"],
         },
       ],
@@ -783,7 +795,7 @@ function backendCommandsInDir(root: string, dir: string): BackendCheckCommand[] 
       name: `${prefix}mix test`,
       marker: marker("mix.exs"),
       dir,
-      steps: [{ command: winExe("mix"), args: ["test"] }],
+      steps: [{ command: process.platform === "win32" ? "mix.bat" : "mix", args: ["test"] }],
     });
   }
   try {
@@ -861,7 +873,15 @@ function runBackendCommand(
         rejectStep(abortError());
         return;
       }
-      const invocation = commandInvocation(step.command, step.args);
+      const invocation = commandInvocation(
+        step.command,
+        step.args,
+        process.platform,
+        process.env.ComSpec,
+        process.env,
+        undefined,
+        cwd,
+      );
       const wrapped = sandbox
         ? wrapSandboxedCommand(invocation.executable, invocation.args, root)
         : null;

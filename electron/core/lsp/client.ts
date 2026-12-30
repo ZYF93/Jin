@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { extname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { commandInvocation } from "../agent/shell";
 import type { ScanMember } from "../scan/scanner";
 import type { LanguageServerSpec } from "./registry";
 import {
@@ -260,11 +261,26 @@ export class LspClient {
     command: string,
     timeoutMs = 10_000,
   ): Promise<LspClient> {
-    const child = spawn(command, serverArgs(spec, command), {
+    const childEnv = { ...process.env, ...spec.env };
+    // No shell:true string joining: a packaged process.execPath under
+    // C:\\Program Files contains spaces and the joined command broke.
+    // commandInvocation resolves bare/.cmd servers via PATHEXT and
+    // passes real executables (with argv) through untouched.
+    const invocation = commandInvocation(
+      command,
+      serverArgs(spec, command),
+      process.platform,
+      process.env.ComSpec,
+      childEnv,
+      undefined,
+      root,
+    );
+    const child = spawn(invocation.executable, invocation.args, {
       cwd: root,
-      env: { ...process.env, ...spec.env },
+      env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
-      shell: process.platform === "win32",
+      windowsHide: true,
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
     }) as ChildProcessWithoutNullStreams;
     const client = new LspClient(child, root);
     try {

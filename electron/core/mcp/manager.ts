@@ -12,6 +12,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { McpCallResult, McpServerInfo } from "../../../shared/ipc";
 import { isSecretEnvName } from "../agent/sandbox";
+import { commandInvocation } from "../agent/shell";
 import { backupCorruptFileOnce } from "../corrupt-backup";
 import type { McpOAuthConfig } from "./oauth";
 
@@ -667,14 +668,28 @@ async function stdioRequest(
 ): Promise<unknown> {
   if (!config.command) throw new Error("stdio server requires a command");
   if (signal?.aborted) throw mcpAbortError();
+  const childEnv = mcpChildEnv(config.env);
+  // Bare names (npx) and .cmd shims cannot spawn directly on Windows
+  // (ENOENT / EINVAL); resolve against the child's own PATH+PATHEXT.
+  const invocation = commandInvocation(
+    config.command as string,
+    config.args ?? [],
+    process.platform,
+    childEnv.ComSpec ?? childEnv.COMSPEC,
+    childEnv,
+    undefined,
+    root,
+  );
   return new Promise<unknown>((resolve, reject) => {
-    const child = spawn(config.command as string, config.args ?? [], {
+    const child = spawn(invocation.executable, invocation.args, {
       cwd: root,
       // Never inherit the full process environment: provider keys and cloud
       // credentials in Jin's env must not reach an MCP child (audit H1).
       // Only a toolchain whitelist plus the server's own authored env.
-      env: mcpChildEnv(config.env),
+      env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
     });
     let buffer = "";
     let stderr = "";

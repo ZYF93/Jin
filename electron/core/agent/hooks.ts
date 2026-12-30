@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { backupCorruptFileOnce } from "../corrupt-backup";
+import { commandInvocation } from "./shell";
 
 const execFileAsync = promisify(execFile);
 
@@ -221,19 +222,34 @@ export async function runHooks(options: HookRunOptions): Promise<HookRunResult> 
     }
     const args = JSON.stringify(options.args ?? {}).slice(0, 4_000);
     try {
-      await execFileAsync(hook.command, hook.args ?? [], {
+      const hookEnv = {
+        ...process.env,
+        JIN_HOOK_EVENT: options.event,
+        JIN_TOOL: options.tool ?? "",
+        JIN_TOOL_ARGS: args,
+      };
+      // npm.cmd/npx/pnpm hooks cannot execFile directly on Windows
+      // (EINVAL/ENOENT) and a preToolUse hook would then block every
+      // tool; route through the same PATHEXT/batch resolution.
+      const invocation = commandInvocation(
+        hook.command,
+        hook.args ?? [],
+        process.platform,
+        process.env.ComSpec,
+        hookEnv,
+        undefined,
+        options.root,
+      );
+      await execFileAsync(invocation.executable, invocation.args, {
         cwd: options.root,
         timeout: options.timeoutMs ?? 10_000,
         maxBuffer: 1024 * 1024,
         // Killing the hook process on abort is the whole point: without the
         // signal the serial pre/post wait ran to its timeout after Stop.
         signal: options.signal,
-        env: {
-          ...process.env,
-          JIN_HOOK_EVENT: options.event,
-          JIN_TOOL: options.tool ?? "",
-          JIN_TOOL_ARGS: args,
-        },
+        env: hookEnv,
+        windowsHide: true,
+        windowsVerbatimArguments: invocation.windowsVerbatimArguments,
       });
       ran.push(hook.command);
     } catch (error) {

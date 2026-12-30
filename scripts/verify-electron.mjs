@@ -23,6 +23,7 @@
  * never a silent skip.
  */
 import { spawn, spawnSync } from "node:child_process";
+import { buildSync } from "esbuild";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -54,7 +55,9 @@ function hasXvfb() {
 
 function preflight() {
   const electron = electronBinary();
-  const esbuild = join(repoRoot, "node_modules", ".bin", "esbuild");
+  // The JS API, not node_modules/.bin/esbuild: that shim is a shell
+  // script with no extension and cannot spawn on Windows at all.
+  const esbuild = join(repoRoot, "node_modules", "esbuild", "lib", "main.js");
   const needsXvfb = process.platform === "linux" && !process.env.DISPLAY;
   const checks = [
     ["electron binary", electron, electron !== null],
@@ -91,20 +94,18 @@ async function main() {
   const workDir = mkdtempSync(join(tmpdir(), "jin-verify-electron-bundle-"));
   const bundle = join(workDir, "verify-electron-entry.cjs");
   try {
-    const build = spawnSync(
-      join(repoRoot, "node_modules", ".bin", "esbuild"),
-      [
-        join(repoRoot, "scripts", "verify-electron-entry.ts"),
-        "--bundle",
-        "--platform=node",
-        "--format=cjs",
-        "--target=node20",
-        "--external:electron",
-        `--outfile=${bundle}`,
-      ],
-      { cwd: repoRoot, stdio: "inherit" },
-    );
-    if (build.status !== 0) {
+    try {
+      buildSync({
+        entryPoints: [join(repoRoot, "scripts", "verify-electron-entry.ts")],
+        bundle: true,
+        platform: "node",
+        format: "cjs",
+        target: "node20",
+        external: ["electron"],
+        outfile: bundle,
+        absWorkingDir: repoRoot,
+      });
+    } catch {
       console.error("esbuild bundling of verify-electron-entry failed");
       return 1;
     }

@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { normalizeProjectPath } from "./path-safety";
 import { rewriteWithRtk, rtkPathEnv, type RtkRewrite } from "./rtk";
 import {
@@ -330,27 +330,122 @@ function quoteCmdToken(token: string): string {
  * Invocation for one executable + argv. On Windows a `.cmd`/`.bat`
  * shim (npm.cmd, pnpm.cmd, mvn.cmd…) cannot be spawned directly:
  * Node refuses batch files without a shell since the CVE-2024-27980
- * hardening (`spawn EINVAL`), so package-manager checks and the
- * startup smoke check silently never ran on Windows. Route batch
- * shims through `cmd /d /s /c` with every token pre-quoted and
- * verbatim argv, exactly like {@link shellInvocation}; real
- * executables and other platforms pass through unchanged.
+ * hardening (`spawn EINVAL`), and a bare name (`npx`, the typical
+ * MCP config) is not resolved through PATHEXT by CreateProcess, so
+ * it dies ENOENT. This resolves bare names and extensionless paths
+ * against PATH+PATHEXT (relative PATH entries against `cwd`, the
+ * directory the child will actually run in), routes batch shims
+ * through `cmd /d /s /c` with every token pre-quoted and verbatim
+ * argv exactly like {@link shellInvocation}, and passes real
+ * executables and other platforms through unchanged.
+ *
+ * Batch routing fails closed on arguments cmd.exe cannot quote
+ * safely: a `"` flips cmd's quote state and `%VAR%` expands even
+ * inside double quotes, so an argument containing `"`, `%`, or a
+ * newline (e.g. a hostile package.json script key) is rejected
+ * instead of being "escaped" with CRT rules cmd does not honour.
  */
 export function commandInvocation(
   executable: string,
   args: readonly string[],
   platform: NodeJS.Platform = process.platform,
   comSpec: string | null | undefined = process.env.ComSpec,
+  env: Record<string, string | undefined> = process.env,
+  exists: (path: string) => boolean = (path) => {
+    try {
+      return statSync(path).isFile();
+    } catch {
+      return false;
+    }
+  },
+  cwd?: string,
 ): ShellInvocation {
-  if (platform === "win32" && /\.(?:cmd|bat)$/i.test(executable)) {
-    const command = [executable, ...args].map(quoteCmdToken).join(" ");
-    return {
-      executable: comSpec || "cmd.exe",
-      args: ["/d", "/s", "/c", `"${command}"`],
-      windowsVerbatimArguments: true,
-    };
+  if (platform !== "win32") {
+    return { executable, args: [...args], windowsVerbatimArguments: false };
   }
-  return { executable, args: [...args], windowsVerbatimArguments: false };
+  const envValue = (name: string): string => {
+    for (const [key, value] of Object.entries(env)) {
+      if (key.toLowerCase() === name && value !== undefined) return value;
+    }
+    return "";
+  };
+  const pathExts = (envValue("pathext") || ".COM;.EXE;.BAT;.CMD")
+    .split(";")
+    .map((ext) => ext.trim().toLowerCase())
+    .filter((ext) => /^\.[a-z0-9]+$/.test(ext));
+  const isBatch = (name: string): boolean => /\.(?:cmd|bat)$/i.test(name);
+  // A quoted command name ("C:\\Program Files\\npm.cmd") is config
+  // spelling, not part of the path.
+  const clean = executable.trim().replace(/^"([^"]*)"$/, "$1");
+  const hasPath = /[\\/]/.test(clean);
+  const hasExt = /\.[^\\/.]+$/.test(clean);
+
+  let resolved: string | null = null;
+  if (hasPath && !hasExt) {
+    // Extensionless path: probe PATHEXT siblings (C:\\tools\\npm -> npm.cmd).
+    for (const ext of pathExts) {
+      if (exists(`${clean}${ext}`)) {
+        resolved = `${clean}${ext}`;
+        break;
+      }
+    }
+  } else if (!hasPath && !hasExt) {
+    // Bare name: PATH order wins, PATHEXT order within a directory,
+    // matching cmd's own search. Relative entries (including ".")
+    // resolve against the child's cwd, never Jin's process cwd —
+    // resolving "." against the wrong directory collapses back to a
+    // bare shim name and cmd sets %~dp0 to the caller's cwd, which
+    // is the MODULE_NOT_FOUND of run 52727888730.
+    outer: for (const dir of envValue("path").split(";")) {
+      const entry = dir.trim().replace(/^"([^"]*)"$/, "$1");
+      if (!entry) continue;
+      const base = win32.isAbsolute(entry) ? entry : cwd ? win32.resolve(cwd, entry) : null;
+      if (!base) continue;
+      for (const ext of pathExts) {
+        const candidate = win32.join(base, `${clean}${ext}`);
+        if (exists(candidate)) {
+          resolved = candidate;
+          break outer;
+        }
+      }
+    }
+  } else if (!hasPath && isBatch(clean)) {
+    // Explicit bare shim (npm.cmd): resolve to a full path so cmd
+    // sets %~dp0 to the shim's real install directory; quoting the
+    // bare name made %~dp0 the caller's cwd (run 52727888730).
+    for (const dir of envValue("path").split(";")) {
+      const entry = dir.trim().replace(/^"([^"]*)"$/, "$1");
+      if (!entry) continue;
+      const base = win32.isAbsolute(entry) ? entry : cwd ? win32.resolve(cwd, entry) : null;
+      if (!base) continue;
+      const candidate = win32.join(base, clean);
+      if (exists(candidate)) {
+        resolved = candidate;
+        break;
+      }
+    }
+  }
+
+  const target = resolved ?? clean;
+  if (!isBatch(target)) {
+    return { executable: target, args: [...args], windowsVerbatimArguments: false };
+  }
+  for (const token of [target, ...args]) {
+    if (/["%\r\n\0]/.test(token)) {
+      throw new Error(
+        `Refusing to run Windows batch shim ${clean}: argument contains a character cmd.exe cannot quote safely (" % or newline): ${JSON.stringify(token)}`,
+      );
+    }
+  }
+  // An unresolved bare shim stays unquoted so cmd's own PATH search
+  // sets %~dp0 correctly; a resolved/path shim is quoted in full.
+  const shimToken = /[\\/]/.test(target) ? quoteCmdToken(target) : target;
+  const command = [shimToken, ...args.map(quoteCmdToken)].join(" ");
+  return {
+    executable: comSpec || "cmd.exe",
+    args: ["/d", "/s", "/c", `"${command}"`],
+    windowsVerbatimArguments: true,
+  };
 }
 
 /**
