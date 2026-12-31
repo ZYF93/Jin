@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { canonicalPath } from "../canonical-path";
 import { backupCorruptFile } from "../corrupt-backup";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { preflightProjectPaths } from "./preflight";
 
@@ -324,19 +325,10 @@ export function locateProject(start: string): ProjectLocation | null {
   // (/var/folders/…/src on macOS, real root /private/var/…) otherwise
   // walks up lexical parents and reports a root that does not match
   // the real project root (run 52693528820).
-  let current = resolve(start);
-  const suffix: string[] = [];
-  for (;;) {
-    try {
-      current = join(realpathSync(current), ...suffix);
-      break;
-    } catch {
-      const parent = dirname(current);
-      if (parent === current) break;
-      suffix.unshift(basename(current));
-      current = parent;
-    }
-  }
+  // Native canonicalisation, not plain realpathSync: an 8.3-spelled
+  // start (RUNNER~1) must report the long-form root every other
+  // spelling of the same project reports, or one project is two.
+  let current = canonicalPath(start);
   for (;;) {
     if (existsSync(jinDir(current))) {
       return { root: current, initialized: existsSync(configPath(current)) };

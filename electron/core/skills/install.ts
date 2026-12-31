@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { canonicalExistingPath } from "../canonical-path";
 import { createHash, createPublicKey, verify as cryptoVerify } from "node:crypto";
 import {
   cpSync,
@@ -6,7 +7,6 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -332,8 +332,8 @@ export async function runSkillScript(input: {
   if (!existsSync(lexical) || !statSync(lexical).isFile())
     throw new Error(`skill script not found: ${input.script}`);
   // Realpath check: a symlinked script must not escape the skill dir.
-  const skillReal = realpathSync(input.skillDir);
-  const scriptPath = realpathSync(lexical);
+  const skillReal = canonicalExistingPath(input.skillDir);
+  const scriptPath = canonicalExistingPath(lexical);
   if (!scriptPath.startsWith(skillReal + sep))
     throw new Error("skill script escapes the skill directory (symlink)");
   // A manifested bundle must still verify at run time.

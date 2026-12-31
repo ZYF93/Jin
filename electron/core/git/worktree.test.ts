@@ -1,4 +1,5 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { canonicalExistingPath } from "../canonical-path";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
@@ -16,7 +17,11 @@ import {
 // Canonical tmp base: a literal "/home/dev/repo" is rewritten by the
 // service's realpath canonicalization on macOS (/home is a firmlink to
 // /System/Volumes/Data/home), so the fake root must start canonical.
-const ROOT = join(realpathSync(tmpdir()), "jin-dev", "repo");
+// Native, not plain realpathSync: plain keeps the Windows 8.3 spelling
+// (RUNNER~1) while the service canonicalises natively to the long form
+// git registers (runneradmin), so expectations built from the short
+// form missed the created path on the Windows runner.
+const ROOT = join(canonicalExistingPath(tmpdir()), "jin-dev", "repo");
 const WORKTREES = join(dirname(ROOT), "repo-jin-worktrees");
 
 function fakeGit(handlers: Record<string, string>): { run: GitRunner; calls: string[][] } {
@@ -100,6 +105,50 @@ describe("WorktreeService", () => {
       join(WORKTREES, "add-cache"),
       "HEAD",
     ]);
+  });
+
+  it("canonicalises a root spelled through a symlinked ancestor (8.3 class)", async () => {
+    // The Windows form of this is an 8.3 short name (RUNNER~1) for a
+    // root git registers in long form (runneradmin): the service must
+    // create, report and recognise the worktree in ONE canonical
+    // spelling whichever spelling the caller or git used.
+    const root = mkdtempSync(join(tmpdir(), "jin-worktree-alias-"));
+    try {
+      mkdirSync(join(root, "real", "repo"), { recursive: true });
+      symlinkSync(join(root, "real"), join(root, "alias"));
+      const canonicalBase = join(canonicalExistingPath(join(root, "real")), "repo-jin-worktrees");
+      const listViaAlias = [
+        `worktree ${join(root, "alias", "repo")}`,
+        "HEAD abcdef1234567890",
+        "branch refs/heads/main",
+        "",
+        `worktree ${join(root, "alias", "repo-jin-worktrees", "add-cache")}`,
+        "HEAD 1234567890abcdef",
+        "branch refs/heads/jin/add-cache",
+        "",
+      ].join("\n");
+      const { run, calls } = fakeGit({ "worktree list": listViaAlias });
+      const service = new WorktreeService(join(root, "alias", "repo"), run);
+      const entries = await service.list();
+      expect(entries[0]?.isMain).toBe(true);
+      const created = await service.create({ slug: "fresh-task" });
+      expect(created.path).toBe(join(canonicalBase, "fresh-task"));
+      expect(calls).toContainEqual([
+        "worktree",
+        "add",
+        "-b",
+        "jin/fresh-task",
+        join(canonicalBase, "fresh-task"),
+        "HEAD",
+      ]);
+      // A worktree git lists under the alias spelling is already
+      // registered, not a fresh path to create over.
+      await expect(service.create({ slug: "add-cache" })).rejects.toMatchObject({
+        code: "already-exists",
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
   });
 
   it("refuses a base directory inside the repository", async () => {

@@ -1,4 +1,5 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { canonicalExistingPath } from "../canonical-path";
 import { extname, join, relative, resolve, sep } from "node:path";
 import type { FileContent, FileNode } from "../../../shared/ipc";
 
@@ -116,14 +117,14 @@ function safeProjectPath(root: string, relativePath: string): string {
   // Resolve against the canonical root: on macOS a lexical root under
   // /var/folders differs from its /private/var realpath, and comparing the
   // two spellings false-rejects every file in the project.
-  const rootReal = realpathSync(root);
+  const rootReal = canonicalExistingPath(root);
   const absolute = resolve(rootReal, relativePath);
   const prefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`;
   if (absolute !== rootReal && !absolute.startsWith(prefix)) {
     throw new Error("Path escapes the project root");
   }
   if (!existsSync(absolute)) throw new Error(`File does not exist: ${relativePath}`);
-  const real = realpathSync(absolute);
+  const real = canonicalExistingPath(absolute);
   if (real !== rootReal && !real.startsWith(prefix)) {
     throw new Error("Path escapes the project root through a symlink");
   }
@@ -181,7 +182,7 @@ export function readProjectFile(
   return {
     // absolute is canonical; relativize against the canonical root or a
     // symlinked root (/var -> /private/var) yields a ../.. path.
-    path: normalizedRelative(realpathSync(root), absolute),
+    path: normalizedRelative(canonicalExistingPath(root), absolute),
     content,
     language: languageForFile(relativePath),
     size: stats.size,

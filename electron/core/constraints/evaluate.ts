@@ -1,4 +1,5 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { canonicalExistingPath } from "../canonical-path";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import {
   describeAssertion,
@@ -147,14 +148,14 @@ export function resolveInsideRoot(
   }
   const relPath = parts.join("/");
   const absolute = resolve(root, relPath);
-  const realRoot = realpathSync(root);
+  const realRoot = canonicalExistingPath(root);
   // Check the deepest existing ancestor so a symlinked directory cannot
   // smuggle the target outside, even when the leaf does not exist yet.
   let ancestor = absolute;
   while (!existsSync(ancestor) && ancestor !== dirname(ancestor)) {
     ancestor = dirname(ancestor);
   }
-  const realAncestor = existsSync(ancestor) ? realpathSync(ancestor) : ancestor;
+  const realAncestor = existsSync(ancestor) ? canonicalExistingPath(ancestor) : ancestor;
   const rel = relative(realRoot, realAncestor);
   if (rel.startsWith("..") || (rel && rel.split(sep).includes(".."))) {
     throw new Error(`Path escapes the workspace: ${relativePath}`);

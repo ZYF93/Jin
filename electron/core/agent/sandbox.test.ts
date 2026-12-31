@@ -1,7 +1,10 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
+// Native canonical form: plain realpathSync keeps Windows 8.3 spellings
+// (RUNNER~1) that the profile canonicalisation no longer emits.
+import { canonicalExistingPath } from "../canonical-path";
 import {
   buildSandboxEnv,
   detectNetworkIsolation,
@@ -315,7 +318,7 @@ describe("wrapSandboxedCommand filesystem isolation", () => {
     // macOS profile denies reading them.
     const profile = macosSandboxProfile(root, home);
     expect(profile).toContain("(deny file-read*");
-    expect(profile).toContain(sbplPath(join(realpathSync(home), ".ssh")));
+    expect(profile).toContain(sbplPath(join(canonicalExistingPath(home), ".ssh")));
   });
 
   it("builds a macOS write-whitelist profile scoped to the root", async () => {
@@ -324,7 +327,9 @@ describe("wrapSandboxedCommand filesystem isolation", () => {
     const profile = macosSandboxProfile(root);
     expect(profile).toContain("(deny network*)");
     expect(profile).toContain("(deny file-write*)");
-    expect(profile).toContain(`(allow file-write* (subpath "${sbplPath(realpathSync(root))}")`);
+    expect(profile).toContain(
+      `(allow file-write* (subpath "${sbplPath(canonicalExistingPath(root))}")`,
+    );
     const wrapped = wrapSandboxedCommand("/bin/sh", ["-c", "ls"], root, {
       platform: "darwin",
       runProbe: () => true,
@@ -345,9 +350,11 @@ describe("wrapSandboxedCommand filesystem isolation", () => {
     symlinkSync(root, alias, "dir");
     roots.push(alias);
     const profile = macosSandboxProfile(alias);
-    expect(profile).toContain(`(allow file-write* (subpath "${sbplPath(realpathSync(root))}")`);
     expect(profile).toContain(
-      `(allow file-write* (subpath "${sbplPath(join(realpathSync(root), ".jin", "cache"))}")`,
+      `(allow file-write* (subpath "${sbplPath(canonicalExistingPath(root))}")`,
+    );
+    expect(profile).toContain(
+      `(allow file-write* (subpath "${sbplPath(join(canonicalExistingPath(root), ".jin", "cache"))}")`,
     );
   });
 
@@ -429,18 +436,18 @@ describe("sandbox hardening (19/20)", () => {
     // The bind target is canonicalized (realpath of the symlink target):
     // on macOS `outside` is /var/folders/… but the target binds as
     // /private/var/folders/….
-    const outsideReal = realpathSync(outside);
+    const outsideReal = canonicalExistingPath(outside);
     expect(joined).toContain(`--ro-bind ${outsideReal} ${outsideReal}`);
     expect(joined).not.toContain(`--bind ${outsideReal} ${outsideReal}`);
     expect(joined).toContain(`--ro-bind ${join(root, ".git", "hooks")}`);
     // macOS: deny after allow for hooks + node_modules target.
     const profile = macosSandboxProfile(root, outside);
-    expect(profile.indexOf(sbplPath(join(realpathSync(root), ".git", "hooks")))).toBeGreaterThan(
-      profile.indexOf("(allow file-write*"),
-    );
+    expect(
+      profile.indexOf(sbplPath(join(canonicalExistingPath(root), ".git", "hooks"))),
+    ).toBeGreaterThan(profile.indexOf("(allow file-write*"));
     expect(profile).toContain(`(deny file-write*`);
     expect(profile).not.toContain(
-      `(allow file-write* (subpath "${sbplPath(realpathSync(root))}") (subpath "${sbplPath(outsideReal)}")`,
+      `(allow file-write* (subpath "${sbplPath(canonicalExistingPath(root))}") (subpath "${sbplPath(outsideReal)}")`,
     );
   });
 

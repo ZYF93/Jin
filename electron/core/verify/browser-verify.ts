@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { canonicalExistingPathAsync } from "../canonical-path";
 import { createServer, type Server } from "node:http";
 import { extname, join, resolve, sep } from "node:path";
 import type * as Electron from "electron";
@@ -1118,7 +1119,7 @@ export async function serveStaticDirectory(
   options: { spaFallback?: boolean } = {},
 ): Promise<StaticServer> {
   const rootPath = resolve(root);
-  const rootReal = await realpath(rootPath);
+  const rootReal = await canonicalExistingPathAsync(rootPath);
   const server: Server = createServer((req, res) => {
     void (async () => {
       try {
@@ -1136,7 +1137,7 @@ export async function serveStaticDirectory(
         // to not-found (macOS /etc/hostname, run 52693528820).
         const linkInfo = await lstat(filePath).catch(() => null);
         if (linkInfo?.isSymbolicLink()) {
-          const targetReal = await realpath(filePath).catch(() => null);
+          const targetReal = await canonicalExistingPathAsync(filePath).catch(() => null);
           if (!targetReal || (targetReal !== rootReal && !targetReal.startsWith(rootReal + sep))) {
             res.writeHead(403).end("forbidden");
             return;
@@ -1162,7 +1163,7 @@ export async function serveStaticDirectory(
         }
         // Symlink escape: the lexical check above cannot see a link inside
         // root pointing out of it.
-        const fileReal = await realpath(filePath).catch(() => null);
+        const fileReal = await canonicalExistingPathAsync(filePath).catch(() => null);
         if (!fileReal || (fileReal !== rootReal && !fileReal.startsWith(rootReal + sep))) {
           res.writeHead(403).end("forbidden");
           return;

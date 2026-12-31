@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+import { canonicalExistingPath } from "../canonical-path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isSensitiveProjectPath } from "./path-safety";
@@ -174,7 +175,7 @@ const ENV_WHITELIST = new Set([
  * fine. Throws on escape; the command does not run.
  */
 function ensureSandboxDir(root: string, dir: string): void {
-  const rootReal = existsSync(root) ? realpathSync(root) : resolve(root);
+  const rootReal = existsSync(root) ? canonicalExistingPath(root) : resolve(root);
   const segments = relative(resolve(root), dir).split(sep).filter(Boolean);
   let current = resolve(root);
   for (const segment of segments) {
@@ -189,7 +190,7 @@ function ensureSandboxDir(root: string, dir: string): void {
     if (stat.isSymbolicLink()) {
       let target: string;
       try {
-        target = realpathSync(current);
+        target = canonicalExistingPath(current);
       } catch {
         throw new Error(
           `Sandbox directory ${current} is a broken symlink; refusing to redirect ` +
@@ -646,14 +647,14 @@ function sandboxTmpDir(root: string): string {
  * unsandboxed runs.
  */
 function bindExceptions(root: string): { tmpBind: string; nodeModulesTargets: string[] } {
-  const rootReal = existsSync(root) ? realpathSync(root) : resolve(root);
+  const rootReal = existsSync(root) ? canonicalExistingPath(root) : resolve(root);
   const tmpBind = rootReal === "/tmp" || rootReal.startsWith("/tmp/") ? "" : sandboxTmpDir(root);
   const targets = new Set<string>();
   const consider = (dir: string): void => {
     const nodeModules = join(dir, "node_modules");
     try {
       if (lstatSync(nodeModules).isSymbolicLink()) {
-        const target = realpathSync(nodeModules);
+        const target = canonicalExistingPath(nodeModules);
         if (target !== rootReal && !target.startsWith(`${rootReal}${sep}`)) targets.add(target);
       }
     } catch {
@@ -779,7 +780,7 @@ function canonicalForProfile(path: string): string {
   let current = resolve(path);
   for (;;) {
     try {
-      return join(realpathSync(current), ...suffix);
+      return join(canonicalExistingPath(current), ...suffix);
     } catch {
       const parent = dirname(current);
       if (parent === current) return resolve(path);

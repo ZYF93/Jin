@@ -3,12 +3,12 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
-  realpathSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
+import { canonicalExistingPath } from "../canonical-path";
 import type { ArchOp, ArchSnapshot, Intent } from "../../../shared/ledger/types";
 import type { ReuseCandidate, ReusePlan } from "../../../shared/ipc";
 import {
@@ -792,7 +792,7 @@ export class StagedWorkspace {
    */
   async withMaterialized<T>(run: () => Promise<T>): Promise<T> {
     const snapshot = new Map<string, Buffer | null>();
-    const rootReal = realpathSync(this.root);
+    const rootReal = canonicalExistingPath(this.root);
     for (const [relative, value] of this.staged) {
       const absolute = join(this.root, relative);
       // A symlinked parent (or the file itself) pointing outside the
@@ -809,7 +809,7 @@ export class StagedWorkspace {
           break; // Missing tail: mkdir/write below creates real dirs.
         }
         if (stat.isSymbolicLink()) {
-          const real = realpathSync(cursor);
+          const real = canonicalExistingPath(cursor);
           if (real !== rootReal && !real.startsWith(`${rootReal}${sep}`)) {
             throw new Error(
               `Refusing to materialize ${relative}: ${segment} is a symlink escaping the workspace.`,
@@ -852,13 +852,13 @@ export class StagedWorkspace {
       if (pending.content === null) throw new Error(`File was deleted in this run: ${relative}`);
       return pending.content;
     }
-    const rootReal = realpathSync(this.root);
+    const rootReal = canonicalExistingPath(this.root);
     const absolute = resolve(rootReal, relative);
     if (absolute !== rootReal && !absolute.startsWith(`${rootReal}${sep}`)) {
       throw new Error(`File escapes the workspace: ${relative}`);
     }
     if (!existsSync(absolute)) throw new Error(`File does not exist: ${relative}`);
-    const real = realpathSync(absolute);
+    const real = canonicalExistingPath(absolute);
     if (real !== rootReal && !real.startsWith(`${rootReal}${sep}`)) {
       throw new Error(`File resolves outside the workspace: ${relative}`);
     }

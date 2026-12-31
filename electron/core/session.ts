@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
+import { canonicalExistingPath } from "./canonical-path";
 import {
   existsSync,
   mkdirSync,
   readFileSync,
-  realpathSync,
   renameSync,
   rmSync,
   unlinkSync,
@@ -5377,17 +5377,17 @@ export class ProjectSession {
       throw new Error(this.t("error.pathEscapesRoot", { path: relativePath }));
     }
     // Compare realpaths on BOTH sides: rootResolved is lexical (/var/… on
-    // macOS) while realpathSync(target) is canonical (/private/var/…), so
+    // macOS) while canonicalExistingPath(target) is canonical (/private/var/…), so
     // the old check branded every existing file under a symlinked root an
     // escape. Judge the deepest existing ancestor so a symlinked parent
     // directory cannot smuggle a not-yet-created leaf outside either.
-    const rootReal = existsSync(rootResolved) ? realpathSync(rootResolved) : rootResolved;
+    const rootReal = existsSync(rootResolved) ? canonicalExistingPath(rootResolved) : rootResolved;
     let ancestor = absolute;
     while (!existsSync(ancestor) && dirname(ancestor) !== ancestor) {
       ancestor = dirname(ancestor);
     }
     if (existsSync(ancestor)) {
-      const real = realpathSync(ancestor);
+      const real = canonicalExistingPath(ancestor);
       if (real !== rootReal && !real.startsWith(`${rootReal}${sep}`)) {
         throw new Error(this.t("error.pathEscapesSymlink", { path: relativePath }));
       }

@@ -1,4 +1,5 @@
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { canonicalExistingPath } from "../canonical-path";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import type { ArchEdgeDraft, ArchNodeDraft, L1Kind, NodeKind } from "../../../shared/ledger/types";
 import { stableIds } from "../ids/stable";
@@ -1292,7 +1293,7 @@ export function listSourceFiles(
 
 export function scanRootPath(root: string): string {
   try {
-    return realpathSync(root);
+    return canonicalExistingPath(root);
   } catch {
     return root;
   }

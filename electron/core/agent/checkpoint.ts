@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
-import { lstatSync, mkdtempSync, realpathSync, rmSync, rmdirSync } from "node:fs";
+import { lstatSync, mkdtempSync, rmSync, rmdirSync } from "node:fs";
+import { canonicalExistingPath, isPathInside } from "../canonical-path";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -318,9 +319,12 @@ function parentSymlinkEscapes(toplevel: string, path: string): boolean {
     }
     if (stat.isSymbolicLink()) {
       try {
-        const real = realpathSync(cursor);
-        const topReal = realpathSync(toplevel);
-        if (real !== topReal && !real.startsWith(`${topReal}${sep}`)) return true;
+        // Canonical both sides natively: toplevel comes from git in
+        // long form, a symlink target may be spelled 8.3 or in
+        // different case, and a spelling mismatch must not brand an
+        // in-repo link an escape (or miss a real one).
+        const real = canonicalExistingPath(cursor);
+        if (!isPathInside(toplevel, real)) return true;
       } catch {
         return true; // broken symlink parent: do not write through it
       }

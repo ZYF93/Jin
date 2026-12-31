@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { canonicalPath, isPathInside, sameCanonicalPath } from "../canonical-path";
 import { isValidBranchName } from "../../../shared/git";
 
 /**
@@ -164,49 +165,6 @@ export function defaultWorktreeBase(root: string): string {
 }
 
 /**
- * Canonical form for path comparison: resolve symlinks on the deepest
- * existing ancestor (the leaf may not exist yet), so a base directory
- * that is a symlink INTO the repo is recognised as inside it.
- */
-function canonicalPath(path: string): string {
-  const absolute = resolve(path);
-  const suffix: string[] = [];
-  let current = absolute;
-  for (;;) {
-    try {
-      // .native expands 8.3 short names (RUNNER~1 -> runneradmin):
-      // plain realpathSync keeps the short form, git registers the
-      // long form, and samePath then missed a registered worktree so
-      // remove() reported not-found while git still listed it
-      // (run 52750651583). Windows realpath may also return a \\?\ long-path prefix git does
-      // not recognise as the registered worktree path.
-      const real = realpathSync.native(current).replace(/^\\\\\?\\/, "");
-      return join(real, ...suffix);
-    } catch {
-      const parent = dirname(current);
-      if (parent === current) return absolute;
-      suffix.unshift(basename(current));
-      current = parent;
-    }
-  }
-}
-
-function isInside(parent: string, child: string): boolean {
-  const rel = relative(canonicalPath(parent), canonicalPath(child));
-  return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
-}
-
-function samePath(a: string, b: string): boolean {
-  const left = canonicalPath(a);
-  const right = canonicalPath(b);
-  // Windows paths are case-insensitive and git reports them with
-  // forward slashes; a case/separator mismatch made remove() report
-  // not-found for a registered worktree, which settle counted as
-  // removed while git still listed it (run 52693528820).
-  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
-}
-
-/**
  * Parse `git worktree list --porcelain`. Entries are blank-line separated
  * blocks of `worktree <path>`, `HEAD <sha>`, `branch refs/heads/<name>`,
  * plus flag lines (`bare`, `detached`, `locked`, `prunable`).
@@ -236,7 +194,7 @@ export function parseWorktreeList(porcelain: string, mainRoot: string): Worktree
         bare: false,
         detached: false,
         locked: false,
-        isMain: samePath(value, main),
+        isMain: sameCanonicalPath(value, main),
       };
     } else if (!current) {
       continue;
@@ -318,7 +276,7 @@ export class WorktreeService {
   pathFor(slug: string, baseDir?: string): string {
     assertWorktreeSlug(slug);
     const base = canonicalPath(baseDir ?? defaultWorktreeBase(this.root));
-    if (isInside(this.root, base)) {
+    if (isPathInside(this.root, base)) {
       throw new WorktreeError(
         `Worktree base ${base} is inside the repository; nested checkouts break scanning and git status.`,
         "inside-repo",
@@ -345,7 +303,7 @@ export class WorktreeService {
       throw new WorktreeError(`Invalid base ref: ${input.baseRef}`, "invalid-branch");
     }
     const existing = await this.list();
-    if (existing.some((entry) => samePath(entry.path, path))) {
+    if (existing.some((entry) => sameCanonicalPath(entry.path, path))) {
       throw new WorktreeError(`Worktree already registered: ${path}`, "already-exists");
     }
     if (existing.some((entry) => entry.branch === branch)) {
@@ -375,7 +333,7 @@ export class WorktreeService {
       ? ["worktree", "add", path, branch]
       : ["worktree", "add", "-b", branch, path, input.baseRef ?? "HEAD"];
     await this.git(args);
-    const created = (await this.list()).find((entry) => samePath(entry.path, path));
+    const created = (await this.list()).find((entry) => sameCanonicalPath(entry.path, path));
     return (
       created ?? {
         path,
@@ -401,10 +359,10 @@ export class WorktreeService {
     const path = SLUG_PATTERN.test(pathOrSlug)
       ? this.pathFor(pathOrSlug, options.baseDir)
       : canonicalPath(pathOrSlug);
-    if (samePath(path, this.root)) {
+    if (sameCanonicalPath(path, this.root)) {
       throw new WorktreeError("Refusing to remove the main worktree.", "is-main");
     }
-    const entry = (await this.list()).find((item) => samePath(item.path, path));
+    const entry = (await this.list()).find((item) => sameCanonicalPath(item.path, path));
     if (!entry) {
       throw new WorktreeError(`No worktree registered at ${path}.`, "not-found");
     }
@@ -442,7 +400,7 @@ export class WorktreeService {
     // Never report removal git did not perform: if the worktree is
     // still registered, surface it instead of letting callers count
     // a phantom removal.
-    const remaining = (await this.list()).find((item) => samePath(item.path, path));
+    const remaining = (await this.list()).find((item) => sameCanonicalPath(item.path, path));
     if (remaining) {
       throw new WorktreeError(
         `git worktree remove reported success but ${path} is still registered.`,

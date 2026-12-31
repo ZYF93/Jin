@@ -17,15 +17,7 @@ import {
   type OpenDialogOptions,
 } from "electron";
 import { AsyncLocalStorage } from "node:async_hooks";
-import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -79,6 +71,7 @@ import {
   type IntentDraft,
 } from "./core/git/import";
 import { redactMcpConfig } from "./core/mcp/manager";
+import { canonicalExistingPath, sameCanonicalPath } from "./core/canonical-path";
 import { uniqueWorktreeSlug, WorktreeService, worktreeSlug } from "./core/git/worktree";
 import { UserProfileStore } from "./core/user-profile/profile";
 import {
@@ -665,7 +658,10 @@ async function confirmInitialize(root: string): Promise<boolean> {
  */
 function canonicalProjectPath(path: string): string {
   try {
-    return realpathSync(path);
+    // Native: plain realpathSync keeps a Windows 8.3 spelling, so the
+    // same project opened via RUNNER~1 and via runneradmin would get
+    // two windows/sessions double-writing one WAL.
+    return canonicalExistingPath(path);
   } catch {
     return resolve(path);
   }
@@ -677,7 +673,7 @@ function windowForCanonicalRoot(root: string): number | null {
   if (direct !== null) return direct;
   for (const windowId of sessionRegistry.windowIds()) {
     const session = sessionRegistry.sessionForWindow(windowId);
-    if (session && canonicalProjectPath(session.root) === root) return windowId;
+    if (session && sameCanonicalPath(session.root, root)) return windowId;
   }
   return null;
 }

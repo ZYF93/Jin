@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { canonicalExistingPath } from "../canonical-path";
+import { appendFileSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { normalizeProjectPath } from "./path-safety";
 import { rewriteWithRtk, rtkPathEnv, type RtkRewrite } from "./rtk";
@@ -188,14 +189,17 @@ export function validateShellCommand(command: string, root: string, cwd?: string
   // that symlink actually points.
   const folder = cwd?.trim() && cwd.trim() !== "." ? normalizeProjectPath(cwd) : "";
   const absolute = folder ? resolve(root, folder) : resolve(root);
-  const realRoot = realpathSync(root);
+  const realRoot = canonicalExistingPath(root);
   const suffix: string[] = [];
   let ancestor = absolute;
   while (!existsSync(ancestor) && dirname(ancestor) !== ancestor) {
     suffix.unshift(basename(ancestor));
     ancestor = dirname(ancestor);
   }
-  const realFolder = join(existsSync(ancestor) ? realpathSync(ancestor) : ancestor, ...suffix);
+  const realFolder = join(
+    existsSync(ancestor) ? canonicalExistingPath(ancestor) : ancestor,
+    ...suffix,
+  );
   const rel = relative(realRoot, realFolder);
   if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new Error("Working directory must stay inside the project root");
