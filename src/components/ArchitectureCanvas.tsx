@@ -46,6 +46,7 @@ import {
   type GraphReplay,
 } from "../lib/graph";
 import { useT } from "../lib/i18n";
+import { canEditArchitecture, isScanning, showArchitectureToolbar } from "../lib/scan-gate";
 import {
   changeLabel,
   isReviewing,
@@ -1256,7 +1257,25 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
     : null;
   const toggleFocus = (id: string): void => setFocusNode(focusNodeId === id ? null : id);
   const liveSnapshot = app?.snapshot ?? null;
-  const canEdit = !compact && !demo && model.mode === "live" && Boolean(liveSnapshot) && !proposal;
+  const liveNodeCount = liveSnapshot ? Object.keys(liveSnapshot.nodes).length : 0;
+  const scanning = isScanning(app?.scan.phase);
+  const canEdit = canEditArchitecture({
+    compact,
+    demo: Boolean(demo),
+    liveMode: model.mode === "live",
+    hasSnapshot: Boolean(liveSnapshot),
+    nodeCount: liveNodeCount,
+    hasProposal: Boolean(proposal),
+    phase: app?.scan.phase,
+  });
+  // A scan replaces the snapshot pending edits were made against;
+  // keeping them would submit stale node ids after the scan settles.
+  useEffect(() => {
+    if (!scanning) return;
+    setEditMode(false);
+    setPendingEdits(EMPTY_ARCH_EDITS);
+    setEditError(null);
+  }, [scanning]);
   const searchHits = useMemo(
     () => (liveSnapshot && nodeQuery.trim() ? searchArchNodes(liveSnapshot, nodeQuery, 8) : []),
     [liveSnapshot, nodeQuery],
@@ -1599,7 +1618,12 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
           ) : null}
         </div>
 
-        {!compact && liveSnapshot ? (
+        {liveSnapshot &&
+        showArchitectureToolbar({
+          compact,
+          hasSnapshot: true,
+          nodeCount: liveNodeCount,
+        }) ? (
           <div className="absolute top-12 left-3 z-20 flex max-w-[min(560px,90%)] flex-col gap-2">
             <div className="glass-strong flex flex-wrap items-center gap-1.5 rounded-xl px-2 py-1.5">
               <input
@@ -1613,7 +1637,7 @@ function GraphInner({ compact = false }: { compact?: boolean }) {
                 className={`btn h-7 px-2 text-[11px] ${editMode ? "btn-primary" : ""}`}
                 disabled={!canEdit}
                 onClick={() => setEditMode((value) => !value)}
-                title={t("graph.editHint")}
+                title={scanning ? t("graph.scanning") : t("graph.editHint")}
               >
                 {t("graph.editMode")}
               </button>
