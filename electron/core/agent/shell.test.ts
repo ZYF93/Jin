@@ -55,6 +55,22 @@ describe("validateShellCommand", () => {
     );
   });
 
+  it("allows pure echo of path-shaped text, keeps guards on expansion/redirect", () => {
+    const root = fixture();
+    // Printing text is not accessing a path.
+    expect(validateShellCommand('echo "/tmp/x"', root)).toBe(".");
+    expect(validateShellCommand("echo '~/x'", root)).toBe(".");
+    expect(validateShellCommand("echo ../foo", root)).toBe(".");
+    expect(validateShellCommand("echo done && printf ok", root)).toBe(".");
+    // Expansion and redirection are real access/writes: still guarded.
+    expect(() => validateShellCommand("echo $HOME", root)).toThrow(/Home-directory/);
+    expect(() => validateShellCommand("echo ~", root)).toThrow(/Home-directory/);
+    expect(() => validateShellCommand("echo hi > /tmp/x", root)).toThrow(/Absolute paths/);
+    expect(() => validateShellCommand("echo $(cat /etc/passwd)", root)).toThrow(/Absolute paths/);
+    expect(() => validateShellCommand("ls /etc", root)).toThrow(/Absolute paths/);
+    expect(() => validateShellCommand("ls ../", root)).toThrow(/traversal/);
+  });
+
   it("rejects dangerous commands and multi-line input", () => {
     const root = fixture();
     expect(() => validateShellCommand("echo one\necho two", root)).toThrow(/single line/);

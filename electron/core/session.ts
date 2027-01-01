@@ -174,6 +174,7 @@ import {
   independentImplementationTasks,
   intentsForScope,
 } from "./agent/implementation-scope";
+import { formatMissingToolchains, missingToolchains } from "./agent/toolchain";
 import {
   createImplementationWorkspace,
   disposeImplementationWorkspace,
@@ -453,6 +454,8 @@ export class ProjectSession {
   private cacheServiceInstance: SessionCacheService | null = null;
   /** Persist-failure warnings already announced (per cache file). */
   private persistFailureNotices = new Set<string>();
+  /** LSP ids already prompted about this session (install-or-skip, once each). */
+  private readonly announcedMissingLsp = new Set<string>();
   /** Dedup for corrupt-store warnings (constraints/usage). */
   private readonly storeWarningNotices = new Set<string>();
   /** Config values replaced with defaults at open (announced in chat). */
@@ -897,7 +900,8 @@ export class ProjectSession {
       // since been added: the user already chose to grow the
       // architecture from chat, and no WAL version exists yet to prove
       // it. Without the marker a restart re-locked chat behind a scan.
-      if (isEmptyProjectRoot(this.root) || this.hasEmptyProjectMarker()) {
+      const trulyEmpty = isEmptyProjectRoot(this.root);
+      if (trulyEmpty || this.hasEmptyProjectMarker()) {
         this.persistEmptyProjectMarker();
         this.scanStatus = {
           ...this.scanStatus,
@@ -909,6 +913,9 @@ export class ProjectSession {
           message: this.t("session.emptyProjectReady"),
           firstScanComplete: true,
           semanticRetryPending: false,
+          // Marker + files added since: chat stays unlocked, but the
+          // scan-to-import entry returns (emptyProject false).
+          emptyProject: trulyEmpty,
         };
         if (this.messages.length === 0) {
           this.addMessage(
@@ -2478,6 +2485,36 @@ export class ProjectSession {
     return this.t("scan.lsp", { base, servers: lsp });
   }
 
+  /**
+   * Prompt once per missing language server (install or skip — LSP is
+   * optional, structural analysis continues either way). Called when
+   * entering a project (refreshFacts) and when an implementation's
+   * scope introduces a language whose server is missing, so a new
+   * Rust project hears about rust-analyzer mid-task instead of
+   * silently degrading.
+   */
+  private announceMissingLsp(files: readonly string[], proposalId?: string): void {
+    if (files.length === 0) return;
+    // Best-effort prompt: never let LSP detection break implementation.
+    let missing;
+    try {
+      missing = detectLanguageServers(files, this.marketplace.specs()).filter(
+        (server) => server.status === "missing" && !this.announcedMissingLsp.has(server.id),
+      );
+    } catch {
+      return;
+    }
+    if (missing.length === 0) return;
+    for (const server of missing) this.announcedMissingLsp.add(server.id);
+    const details = missing
+      .map((server) => `- ${server.language}: ${server.installHint}`)
+      .join("\n");
+    this.addMessage("assistant", "text", this.t("session.lspMissingPrompt", { details }), {
+      ...(proposalId ? { proposalId } : {}),
+      action: "open-lsp-settings",
+    });
+  }
+
   private async refreshFacts(signal?: AbortSignal): Promise<ScanResult> {
     this.setScanWait("scan-files", this.t("wait.scanFiles"), { fresh: !this.scanStatus.progress });
     this.emitState();
@@ -2489,6 +2526,7 @@ export class ProjectSession {
     });
     const specs = this.marketplace.specs();
     this.lsp = detectLanguageServers(listing.files, specs);
+    this.announceMissingLsp(listing.files);
     let lspFacts: LspFacts | null = null;
     if (!signal?.aborted && this.lsp.some((status) => status.status === "available")) {
       this.setScanWait("scan-lsp", this.t("wait.scanLsp"));
@@ -2612,6 +2650,7 @@ export class ProjectSession {
       updatedAt: scan.scannedAt,
       semanticRetryPending: this.scanStatus.semanticRetryPending,
       firstScanComplete: this.scanStatus.firstScanComplete,
+      emptyProject: scan.stats.files === 0,
       architectureIncomplete: this.scanStatus.architectureIncomplete,
       // Drift banner (item 5): minor drift is visible too now, with the
       // incremental scope; fresh clears it.
@@ -3905,6 +3944,7 @@ export class ProjectSession {
           updatedAt: scan.scannedAt,
           firstScanComplete: true,
           semanticRetryPending: false,
+          emptyProject: true,
         };
         this.addMessage("assistant", "scan", this.t("session.emptyScanGuide"));
         this.emitState();
@@ -4563,6 +4603,7 @@ export class ProjectSession {
         firstScanComplete: true,
         semanticRetryPending: false,
         architectureIncomplete: false,
+        emptyProject: true,
       };
       this.addMessage("assistant", "scan", this.t("session.emptyScanGuide"));
       this.emitState();
@@ -5446,6 +5487,53 @@ export class ProjectSession {
       this.emitState();
       return;
     }
+    // Toolchain preflight: a missing compiler pauses the task here —
+    // before any model spend — with an install prompt and a Continue
+    // button, instead of burning the step budget on "cargo: not found"
+    // retries and failing with nothing written. The approved proposal
+    // and any retained staging stay put; Continue re-enters this same
+    // implementation once the toolchain is installed.
+    if (!reacceptOnly) {
+      const scopeFiles = [
+        ...implementationScopePaths(
+          proposal.intent,
+          proposal.ops,
+          proposal.touches,
+          proposal.targetSnapshot,
+          proposal.baseSnapshot,
+        ),
+      ];
+      const missing = missingToolchains(this.root, scopeFiles);
+      if (missing.length > 0) {
+        operation.release();
+        const details = formatMissingToolchains(missing);
+        this.agentStatus = {
+          phase: "idle",
+          message: this.t("session.toolchainPaused", { details }),
+          versionId: proposal.id,
+        };
+        this.addMessage("assistant", "text", this.t("session.toolchainPaused", { details }), {
+          proposalId: proposal.id,
+          action: "continue-implementation",
+        });
+        this.emitState();
+        return;
+      }
+    }
+    if (!reacceptOnly) {
+      this.announceMissingLsp(
+        [
+          ...implementationScopePaths(
+            proposal.intent,
+            proposal.ops,
+            proposal.touches,
+            proposal.targetSnapshot,
+            proposal.baseSnapshot,
+          ),
+        ],
+        proposal.id,
+      );
+    }
     this.agentStatus = {
       phase: "implementing",
       message: this.t("session.implementing", { title: proposal.intent.title }),
@@ -5896,7 +5984,7 @@ ${TOOL_HIERARCHY_RULES}
 - Keep unified-diff hunk line counts exact. Never use placeholder hunk headers; if apply_patch rejects a patch, regenerate it from the current file contents.
 - Use write_file only for new files or when a patch cannot represent the change.
 - Use delete_file for approved removals. All edits are staged virtually; they are applied atomically after the run.
-- Use run_shell ONLY for bounded project checks/builds/tests — never for inspection or lookup (cat/head/tail/grep/rg/find/ls are rejected by the tool layer). Commands must stay inside the project, time out quickly, and are audited in .jin/cache/shell-audit.jsonl.
+- Use run_shell ONLY for bounded project checks/builds/tests — never for code inspection or lookup (cat/head/tail/grep/rg/find are rejected by the tool layer; ls/echo to verify generated output are fine). Commands must stay inside the project, time out quickly, and are audited in .jin/cache/shell-audit.jsonl.
 - Use fetch_url to read public documentation when unsure about an API; use web_search only if a search endpoint is configured. Never guess API signatures you can verify.
 - MCP tools (mcp__server__tool) are for external capabilities architecture/LSP cannot provide; they never substitute for tier 1-2 code facts and must not be used to explore the codebase.
 - Never modify .jin/, .git/, node_modules/, dist/, dist-electron/, or release/. The tools reject those paths.

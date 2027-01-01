@@ -18,6 +18,30 @@ export function isScanning(phase: ScanPhase | undefined): boolean {
 }
 
 /**
+ * Whether any scan entry point (top-bar button, empty-graph CTA,
+ * command palette, menu/shortcut) should be offered at all.
+ *
+ * Two states make scanning meaningless and the button misleading:
+ * a brand-new empty project (nothing on disk to scan — the
+ * architecture grows from the first chat requirement) and an
+ * architecture change awaiting review (the backend refuses rescan
+ * until the proposal is approved or rejected, so a disabled scan
+ * button next to the review only confuses). An established
+ * architecture (nodes > 0) always keeps rescan for external edits,
+ * and an unscanned existing project keeps its first-scan entry.
+ */
+export function showScanEntry(input: {
+  hasProject: boolean;
+  reviewing: boolean;
+  emptyProject: boolean | undefined;
+  nodeCount: number;
+}): boolean {
+  if (!input.hasProject || input.reviewing) return false;
+  if (input.emptyProject && input.nodeCount === 0) return false;
+  return true;
+}
+
+/**
  * The architecture toolbar (node search, edit mode, exports, timeline)
  * only means anything once the live snapshot has nodes. During the
  * first scan the snapshot exists but is empty, so the toolbar hid

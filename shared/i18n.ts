@@ -103,7 +103,6 @@ const en = {
   "topbar.scanFailed": "scan failed",
   "topbar.refresh.title": "Reload the WAL from disk",
   "topbar.scan.title": "Scan source and prepare an architecture sync",
-  "topbar.scan.blocked": "Approve or reject the current proposal before rescanning",
   "topbar.expandIntents": "Expand intent panel",
   "topbar.collapseIntents": "Collapse intent panel",
   "topbar.toggleIntents": "Toggle intent panel",
@@ -766,6 +765,10 @@ const en = {
   "graph.emptyOpen": "Open a project to see its architecture",
   "graph.emptyScanHint":
     "Scan the source tree to create the first reviewable L0/L1 import proposal.",
+  "graph.emptyNewProjectHint":
+    "This is a new, empty project — there is nothing to scan. Describe what you want to build in the chat and the architecture grows from that plan.",
+  "graph.emptyReviewHint":
+    "An architecture change is awaiting review. Approve or reject it first; scanning resumes once the review settles.",
   "graph.emptyOpenHint":
     "Jin turns a codebase into a reviewable architecture, then keeps code and architecture in sync.",
   "graph.scan": "Scan architecture",
@@ -1359,6 +1362,12 @@ const en = {
   "session.turnStopped": "Turn stopped — partial response kept.",
   "session.cancellationRequested": "Cancellation requested.",
   "session.noProvider": "No usable AI provider configured.",
+  "session.lspMissingPrompt":
+    "A language server is missing for this project. Install it for precise symbols/diagnostics, or skip — Jin continues with structural analysis either way:\n{details}",
+  "chat.installLsp": "Install LSP…",
+  "chat.skipLsp": "Skip",
+  "session.toolchainPaused":
+    "Paused: a required toolchain is missing, so implementation has not started and no model steps were spent. Install it, then click Continue to resume this task:\n{details}",
   "session.reuseFound": "ReusePlan: {paths}.",
   "session.reuseNoMatch":
     "ReusePlan: no close existing unit found; the implementation must justify new code.",
@@ -1713,7 +1722,6 @@ const zh: Record<MessageKey, string> = {
   "topbar.scanFailed": "扫描失败",
   "topbar.refresh.title": "从磁盘重新加载 WAL",
   "topbar.scan.title": "扫描源码并准备架构同步",
-  "topbar.scan.blocked": "重新扫描前请先批准或拒绝当前提案",
   "topbar.expandIntents": "展开意图面板",
   "topbar.collapseIntents": "收起意图面板",
   "topbar.toggleIntents": "切换意图面板",
@@ -2334,6 +2342,9 @@ const zh: Record<MessageKey, string> = {
   "graph.emptyNoNodes": "尚无架构节点",
   "graph.emptyOpen": "打开项目以查看架构",
   "graph.emptyScanHint": "扫描源码树以创建第一份可审阅的 L0/L1 导入提案。",
+  "graph.emptyNewProjectHint":
+    "这是新建的空项目，没有可扫描的内容。在聊天里描述你想做什么，架构会从需求规划中生长出来。",
+  "graph.emptyReviewHint": "有架构变更正在等待审阅。先批准或拒绝它，审阅结束后扫描入口恢复。",
   "graph.emptyOpenHint": "Jin 会把代码库变成可审阅的架构，并让代码与架构保持同步。",
   "graph.scan": "扫描架构",
   "graph.scanning": "扫描中…",
@@ -2893,6 +2904,12 @@ const zh: Record<MessageKey, string> = {
   "session.turnStopped": "本轮已停止——保留了部分响应。",
   "session.cancellationRequested": "已请求取消。",
   "session.noProvider": "未配置可用的 AI Provider。",
+  "session.lspMissingPrompt":
+    "这个项目缺少语言服务器。安装后符号/诊断更准；跳过也可以，Jin 会用结构化分析继续：\n{details}",
+  "chat.installLsp": "安装 LSP…",
+  "chat.skipLsp": "跳过",
+  "session.toolchainPaused":
+    "已暂停：缺少必需的工具链，实现尚未开始，也没有消耗模型步数。安装后点「继续」即可续跑这个任务：\n{details}",
   "session.reuseFound": "复用计划：{paths}。",
   "session.reuseNoMatch": "复用计划：未找到接近的现有单元；实现必须说明新增代码的理由。",
   "session.notes": "备注：{notes}",

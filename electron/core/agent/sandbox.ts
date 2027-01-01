@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { canonicalExistingPath } from "../canonical-path";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, symlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isSensitiveProjectPath } from "./path-safety";
 
 /**
@@ -125,7 +125,7 @@ export function isSecretEnvName(name: string): boolean {
  * attacker-chosen hooks.
  */
 const DANGEROUS_ENV_PATTERN =
-  /^(?:LD_|DYLD_|NODE_OPTIONS$|NODE_PATH$|PYTHON|RUBYOPT$|RUBYLIB$|PERL|BASH_ENV$|ENV$|ZDOTDIR$|SHELLOPTS$|IFS$|GIT_|npm_config_|YARN_|PNPM_|COREPACK_|PATH$|PATHEXT$|HOME$|USERPROFILE$|TMPDIR$|TMP$|TEMP$|SHELL$|COMSPEC$|SYSTEMROOT$|WINDIR$)/i;
+  /^(?:LD_|DYLD_|NODE_OPTIONS$|NODE_PATH$|PYTHON|RUBYOPT$|RUBYLIB$|PERL|BASH_ENV$|ENV$|ZDOTDIR$|SHELLOPTS$|IFS$|GIT_|npm_config_|YARN_|PNPM_|COREPACK_|PATH$|PATHEXT$|HOME$|USERPROFILE$|TMPDIR$|TMP$|TEMP$|SHELL$|COMSPEC$|SYSTEMROOT$|WINDIR$|CARGO_HOME$|RUSTUP_HOME$|GOPATH$|GOMODCACHE$)/i;
 
 export function isDangerousEnvName(name: string): boolean {
   return DANGEROUS_ENV_PATTERN.test(name);
@@ -156,10 +156,9 @@ const ENV_WHITELIST = new Set([
   "NUMBER_OF_PROCESSORS",
   "PROCESSOR_ARCHITECTURE",
   // Toolchain homes that are locations, not credentials. JAVA_HOME etc. let
-  // builds find their JDK. Homes that live under the real HOME and carry
-  // credential files (CARGO_HOME, PNPM_HOME, NVM_DIR, …) are deliberately
-  // NOT whitelisted: HOME is redirected, so tools derive fresh locations
-  // inside the workspace instead of reading the user's stores.
+  // builds find their JDK. CARGO_HOME/RUSTUP_HOME/GOPATH are pinned by
+  // buildSandboxEnv itself (see toolchain completion below), never taken
+  // from the inherited env.
   "JAVA_HOME",
   "ANDROID_HOME",
   "ANDROID_SDK_ROOT",
@@ -213,6 +212,89 @@ function ensureSandboxDir(root: string, dir: string): void {
 }
 
 /**
+ * Toolchain bin directories a login shell would have on PATH but a
+ * desktop-launched Jin often does not (Cutefish/GNOME/KDE sessions do
+ * not source shell profiles): rustup's ~/.cargo/bin, ~/.local/bin,
+ * bun/deno/go/volta/mise/asdf/fnm shims, Homebrew. Without these the
+ * sandbox is complete but useless — `unshare: exec cargo not found`
+ * failed every Rust check while the same command worked in the
+ * user's terminal. Only directories that exist are added, appended
+ * after the inherited PATH so system tools keep priority.
+ */
+export function toolchainBinDirs(realHome: string): string[] {
+  const candidates = [
+    join(realHome, ".cargo", "bin"),
+    join(realHome, ".local", "bin"),
+    join(realHome, ".bun", "bin"),
+    join(realHome, ".deno", "bin"),
+    join(realHome, "go", "bin"),
+    join(realHome, ".volta", "bin"),
+    join(realHome, ".asdf", "shims"),
+    join(realHome, ".local", "share", "mise", "shims"),
+    join(realHome, ".local", "share", "fnm", "aliases", "default", "bin"),
+    join(realHome, ".nvm", "current", "bin"),
+    join(realHome, ".npm-global", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+  ];
+  return candidates.filter((dir) => {
+    try {
+      return lstatSync(dir).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** PATH with existing user-toolchain bin dirs appended (deduped). */
+export function augmentToolchainPath(
+  pathValue: string | undefined,
+  realHome: string = homedir(),
+): string {
+  const parts = (pathValue ?? "").split(delimiter).filter(Boolean);
+  for (const dir of toolchainBinDirs(realHome)) {
+    if (!parts.includes(dir)) parts.push(dir);
+  }
+  return parts.join(delimiter);
+}
+
+/**
+ * Link a read-mostly toolchain cache (cargo registry, Go module cache,
+ * Gradle/Maven/pip caches) from the real HOME into the sandbox HOME.
+ * Network is blocked in the sandbox, so a fresh empty cache makes
+ * every dependency build fail; the user's already-downloaded cache is
+ * what makes offline builds work. Only cache directories are linked —
+ * never credential files (cargo credentials, .npmrc, … stay masked /
+ * absent). Where a mount mechanism exists the real cache is mounted
+ * read-only, so writes through the link are prevented; without one
+ * they are cache writes, detected as outside-workspace only by the
+ * honest limits already documented above.
+ */
+function linkToolchainCache(sandboxHome: string, realHome: string, rel: string): void {
+  const source = join(realHome, rel);
+  const target = join(sandboxHome, rel);
+  try {
+    if (!lstatSync(source).isDirectory()) return;
+    if (existsSync(target)) return;
+    mkdirSync(dirname(target), { recursive: true });
+    symlinkSync(source, target, process.platform === "win32" ? "junction" : "dir");
+  } catch {
+    // A missing/unlinkable cache degrades to a fresh cache, not a failure.
+  }
+}
+
+const TOOLCHAIN_CACHE_LINKS = [
+  join(".cargo", "registry"),
+  join(".cargo", "git"),
+  join("go", "pkg", "mod"),
+  join(".gradle", "caches"),
+  join(".gradle", "wrapper"),
+  join(".m2", "repository"),
+  join(".cache", "pip"),
+  join(".cache", "uv"),
+];
+
+/**
  * Build the sandboxed environment for a child running in `root`. Creates the
  * redirected HOME/TMPDIR under `.jin/cache/`. Creation failure is loud, and
  * a symlinked redirect directory escaping the workspace throws (see
@@ -236,6 +318,17 @@ export function buildSandboxEnv(
   ensureSandboxDir(root, home);
   ensureSandboxDir(root, tmp);
   ensureSandboxDir(root, join(cache, "sandbox-npm-cache"));
+  // Toolchain completion: a desktop-launched Jin inherits a PATH
+  // without ~/.cargo/bin & friends, and the HOME redirect below would
+  // strand the rustup shim without its toolchain. Complete the
+  // sandbox instead of letting checks fail with "cargo not found".
+  const realHome = base.HOME || base.USERPROFILE || homedir();
+  env.PATH = augmentToolchainPath(env.PATH ?? env.Path, realHome);
+  const rustupHome = base.RUSTUP_HOME || join(realHome, ".rustup");
+  if (existsSync(rustupHome)) env.RUSTUP_HOME = rustupHome;
+  env.CARGO_HOME = join(home, ".cargo");
+  env.GOPATH = join(home, "go");
+  for (const rel of TOOLCHAIN_CACHE_LINKS) linkToolchainCache(home, realHome, rel);
   env.HOME = home;
   env.USERPROFILE = home;
   env.TMPDIR = tmp;

@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { LspStatus } from "../../../shared/ipc";
+import { findOnToolchainPath } from "../agent/toolchain";
 
 /**
  * Locate a Node module inside Jin's packaged app. In development, `node_modules`
@@ -149,6 +150,9 @@ export const LANGUAGE_SERVERS: readonly LanguageServerSpec[] = [
 
 function commandExists(command: string): boolean {
   if (existsSync(command)) return true;
+  // Toolchain-completed PATH: a desktop-launched Jin misses
+  // ~/.cargo/bin (rust-analyzer) & friends in its inherited PATH.
+  if (findOnToolchainPath(command) !== null) return true;
   const finder = process.platform === "win32" ? "where" : "which";
   try {
     const result = spawnSync(finder, [command], {

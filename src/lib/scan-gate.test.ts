@@ -3,6 +3,7 @@ import {
   canEditArchitecture,
   isScanning,
   showArchitectureToolbar,
+  showScanEntry,
   workspaceToolsDisabled,
 } from "./scan-gate";
 
@@ -54,6 +55,25 @@ describe("scan gating", () => {
     // A failed scan leaves the settled snapshot editable again.
     expect(canEditArchitecture({ ...editable, phase: "failed" })).toBe(true);
     expect(canEditArchitecture({ ...editable, phase: undefined })).toBe(true);
+  });
+
+  it("hides scan entry for a new empty project and during architecture review", () => {
+    const base = { hasProject: true, reviewing: false, emptyProject: false, nodeCount: 12 };
+    expect(showScanEntry(base)).toBe(true);
+    // Brand-new empty project: nothing to scan, architecture grows from chat.
+    expect(showScanEntry({ ...base, emptyProject: true, nodeCount: 0 })).toBe(false);
+    // Architecture change awaiting review: rescan is refused until settled.
+    expect(showScanEntry({ ...base, reviewing: true })).toBe(false);
+    expect(showScanEntry({ ...base, reviewing: true, emptyProject: true, nodeCount: 0 })).toBe(
+      false,
+    );
+    // Established architecture keeps rescan even if the empty flag lingers.
+    expect(showScanEntry({ ...base, emptyProject: true, nodeCount: 12 })).toBe(true);
+    // Existing unscanned project keeps its first-scan entry.
+    expect(showScanEntry({ ...base, emptyProject: undefined, nodeCount: 0 })).toBe(true);
+    // Files added to a formerly empty project restore scan-to-import.
+    expect(showScanEntry({ ...base, emptyProject: false, nodeCount: 0 })).toBe(true);
+    expect(showScanEntry({ ...base, hasProject: false })).toBe(false);
   });
 
   it("disables workspace tools only while scanning", () => {

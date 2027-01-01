@@ -693,6 +693,7 @@ function ProjectHealth() {
   const retrySemantic = useJin((state) => state.retrySemantic);
   const scan = useJin((state) => state.scan);
   if (!app) return null;
+  const reviewing = isReviewing(app.proposal);
   const missing = app.lsp.filter((server) => server.status === "missing");
   const warnings = [...new Set([...app.wal.warnings, ...(app.fold?.warnings ?? [])])];
   const conflicts = app.wal.conflicts;
@@ -733,7 +734,7 @@ function ProjectHealth() {
         <ScanSearch size={12} />
         {app.scan.message}
       </div>
-      {app.scan.drift ? (
+      {app.scan.drift && !reviewing ? (
         <div className="rounded-lg border border-[var(--warning)]/30 bg-[var(--warning)]/[0.06] p-2.5">
           <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--warning)]">
             <AlertTriangle size={13} className="shrink-0" />
@@ -757,7 +758,7 @@ function ProjectHealth() {
           </button>
         </div>
       ) : null}
-      {app.scan.semanticRetryPending ? (
+      {app.scan.semanticRetryPending && !reviewing ? (
         <button
           className="flex w-full items-center gap-2 rounded-lg border border-[var(--warning)]/30 bg-[var(--warning)]/[0.06] px-2.5 py-2 text-left text-[11.5px] text-[var(--muted)] transition-colors hover:border-[var(--warning)]/50 hover:bg-[var(--warning)]/[0.1] disabled:opacity-50"
           onClick={() => void retrySemantic()}

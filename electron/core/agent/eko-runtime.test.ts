@@ -965,7 +965,13 @@ describe("implementation tool priority", () => {
     expect(shellLookupError("cat src/session.ts")).toContain("architecture");
     expect(shellLookupError("grep -rn count src")).toContain("rejected");
     expect(shellLookupError("git grep count")).toContain("rejected");
-    expect(shellLookupError("ls src && pnpm test")).toContain("rejected");
+    // ls lists names, reads no content: verifying generated output is
+    // legitimate implementation work, not code lookup.
+    expect(shellLookupError("ls src && pnpm test")).toBeNull();
+    expect(shellLookupError("ls -la")).toBeNull();
+    expect(shellLookupError("ls dist")).toBeNull();
+    expect(shellLookupError("echo done")).toBeNull();
+    expect(shellLookupError("find src -name '*.ts'")).toContain("rejected");
     expect(shellLookupError("pnpm test")).toBeNull();
     expect(shellLookupError("pnpm build:app")).toBeNull();
   });

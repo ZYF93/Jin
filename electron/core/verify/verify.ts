@@ -8,8 +8,9 @@ import type {
   ImplementationCheck,
 } from "../../../shared/ledger/types";
 import type { ScanResult } from "../scan/scanner";
-import { buildSandboxEnv, wrapSandboxedCommand } from "../agent/sandbox";
+import { augmentToolchainPath, buildSandboxEnv, wrapSandboxedCommand } from "../agent/sandbox";
 import { commandInvocation, killProcessTree } from "../agent/shell";
+import { toolchainInstallHint } from "../agent/toolchain";
 import {
   backendAcceptanceChecksForProject,
   runBackendAcceptanceChecks,
@@ -704,7 +705,7 @@ function runScript(
     baseArgs,
     process.platform,
     process.env.ComSpec,
-    process.env,
+    { ...process.env, PATH: augmentToolchainPath(process.env.PATH) },
     undefined,
     options.cwd ?? root,
   );
@@ -729,7 +730,12 @@ function runScript(
       signal,
       env: sandbox
         ? buildSandboxEnv(root, process.env, { CI: "1", FORCE_COLOR: "0" })
-        : { ...process.env, CI: "1", FORCE_COLOR: "0" },
+        : {
+            ...process.env,
+            PATH: augmentToolchainPath(process.env.PATH),
+            CI: "1",
+            FORCE_COLOR: "0",
+          },
     });
     if (signal?.aborted) throw abortError();
     const output = `${stdout}\n${stderr}`.trim();
@@ -947,7 +953,7 @@ function runBackendCommand(
         step.args,
         process.platform,
         process.env.ComSpec,
-        process.env,
+        { ...process.env, PATH: augmentToolchainPath(process.env.PATH) },
         undefined,
         cwd,
       );
@@ -963,7 +969,12 @@ function runBackendCommand(
         signal,
         env: sandbox
           ? buildSandboxEnv(root, process.env, { CI: "1", FORCE_COLOR: "0" })
-          : { ...process.env, CI: "1", FORCE_COLOR: "0" },
+          : {
+              ...process.env,
+              PATH: augmentToolchainPath(process.env.PATH),
+              CI: "1",
+              FORCE_COLOR: "0",
+            },
       }).then(({ error, stdout, stderr }) => {
         if (signal?.aborted) {
           rejectStep(abortError());
@@ -975,7 +986,7 @@ function runBackendCommand(
           rejectStep(
             new Error(
               missing
-                ? `${step.command} not found on PATH; ${command.marker} project cannot be verified without its toolchain`
+                ? `${step.command} not found on PATH; ${command.marker} project cannot be verified without its toolchain. ${toolchainInstallHint(step.command) ?? ""}`.trim()
                 : `${step.command} ${step.args.join(" ")} failed: ${error.message}\n${output.slice(-2000)}`,
             ),
           );

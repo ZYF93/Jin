@@ -503,6 +503,15 @@ export interface ScanStatus {
    * chat / proposals are blocked until it completes.
    */
   firstScanComplete: boolean;
+  /**
+   * True only while the project root is genuinely empty (nothing but
+   * Jin/VCS scaffolding): a brand-new project grows its architecture
+   * from the first chat requirement, so scan entry points stay hidden.
+   * Adding files and reopening clears it, restoring the scan-to-import
+   * entry; an established architecture (nodes > 0) also re-enables
+   * rescan regardless of this flag.
+   */
+  emptyProject?: boolean;
   /** Unified waiting model while scanning (stage + batch x/y + elapsed). */
   progress?: WaitProgress | null;
   /**
@@ -986,7 +995,8 @@ export interface ChatMessage {
     | "use-partial-scan"
     | "retry-implementation"
     | "continue-implementation"
-    | "reaccept-implementation";
+    | "reaccept-implementation"
+    | "open-lsp-settings";
 }
 
 /** One visible tool call or error row inside the streaming activity feed. */

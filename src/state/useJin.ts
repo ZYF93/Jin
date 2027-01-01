@@ -28,6 +28,7 @@ import type {
   VersionReplay,
 } from "../../shared/ipc";
 import { setLanguage, t } from "../lib/i18n";
+import { showScanEntry } from "../lib/scan-gate";
 import { applyAppStatePatch } from "../../shared/state-patch";
 import {
   draftForProject,
@@ -775,6 +776,20 @@ export const useJin = create<JinStore>((set, get) => {
     },
 
     scan: async (options) => {
+      const app = get().app;
+      // Menu/shortcut entries stay inert where the scan button is
+      // hidden: a brand-new empty project and architecture review.
+      if (
+        app &&
+        !showScanEntry({
+          hasProject: Boolean(app.project),
+          reviewing: isReviewing(app.proposal),
+          emptyProject: app.scan.emptyProject,
+          nodeCount: app.snapshot ? Object.keys(app.snapshot.nodes).length : 0,
+        })
+      ) {
+        return;
+      }
       await execute(t("busy.scanning"), () => window.jin.scan(options));
     },
 

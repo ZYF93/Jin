@@ -147,6 +147,8 @@ const ChatBubble = memo(function ChatBubble({
   const retrySemantic = useJin((state) => state.retrySemantic);
   const acceptPartialScan = useJin((state) => state.acceptPartialScan);
   const retryImplementation = useJin((state) => state.retryImplementation);
+  const openSettings = useJin((state) => state.openSettings);
+  const [lspSkipped, setLspSkipped] = useState(false);
   const reacceptImplementation = useJin((state) => state.reacceptImplementation);
   const scanPhase = useJin((state) => state.app?.scan.phase);
   const firstScanComplete = useJin((state) => state.app?.scan.firstScanComplete);
@@ -435,6 +437,19 @@ const ChatBubble = memo(function ChatBubble({
               <div className="mt-1 text-[10.5px] leading-relaxed text-[var(--faint)]">
                 {t("chat.reacceptHint")}
               </div>
+            </div>
+          ) : null}
+          {message.action === "open-lsp-settings" && !lspSkipped ? (
+            <div className="mt-2.5 flex gap-2">
+              <button
+                className="btn btn-primary h-8 flex-1 text-[11.5px]"
+                onClick={() => openSettings("tools")}
+              >
+                {t("chat.installLsp")}
+              </button>
+              <button className="btn h-8 flex-1 text-[11.5px]" onClick={() => setLspSkipped(true)}>
+                {t("chat.skipLsp")}
+              </button>
             </div>
           ) : null}
           {message.action === "continue-implementation" && actionCurrent && message.proposalId ? (

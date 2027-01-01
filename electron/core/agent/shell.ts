@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } fr
 import { normalizeProjectPath } from "./path-safety";
 import { rewriteWithRtk, rtkPathEnv, type RtkRewrite } from "./rtk";
 import {
+  augmentToolchainPath,
   buildSandboxEnv,
   diffWorkspaceWrites,
   snapshotWorkspaceWrites,
@@ -150,24 +151,43 @@ const DENIED_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
  * an OS sandbox: commands may only use project-relative paths, and obviously
  * destructive commands are rejected. Every attempt is audited.
  */
+/**
+ * Pure `echo`/`printf` output: every segment is echo/printf, with no
+ * redirection, substitution, or variable/home expansion. Its arguments
+ * are text being printed, not paths being accessed, so path-shaped
+ * text (`echo "/tmp/x"`, `echo ../foo`) must not trip the path guards
+ * below — that false positive failed implementation runs that were
+ * only printing a marker. `echo $HOME`, `echo ~`, `echo $(...)` and
+ * `echo hi > file` are not pure and keep every guard.
+ */
+function isPureEchoCommand(clean: string): boolean {
+  if (/[><`$()]/.test(clean)) return false;
+  if (/(^|\s)~(?=$|[/\s])/.test(clean)) return false;
+  return clean
+    .split(/\s*(?:&&|\|\||;|\|)\s*/)
+    .every((segment) => /^(?:echo|printf)(?:\s|$)/.test(segment.trim()));
+}
+
 export function validateShellCommand(command: string, root: string, cwd?: string): string {
   const clean = command.trim();
   if (!clean) throw new Error("Command is required");
   if (clean.includes("\0") || /[\r\n]/.test(clean)) {
     throw new Error("Commands must be a single line");
   }
-  if (/(^|[\s"'=:(/])\.\.($|[/\s"')])/.test(clean)) {
+  const pureEcho = isPureEchoCommand(clean);
+  if (!pureEcho && /(^|[\s"'=:(/])\.\.($|[/\s"')])/.test(clean)) {
     throw new Error("Parent-directory traversal is not allowed in shell commands");
   }
-  if (/(^|[\s"'=:(])\/(?!\/)/.test(clean)) {
+  if (!pureEcho && /(^|[\s"'=:(])\/(?!\/)/.test(clean)) {
     throw new Error("Absolute paths are not allowed in shell commands; use project-relative paths");
   }
-  if (/(^|[\s"'=:(])[A-Za-z]:[\\/]/.test(clean)) {
+  if (!pureEcho && /(^|[\s"'=:(])[A-Za-z]:[\\/]/.test(clean)) {
     throw new Error("Absolute paths are not allowed in shell commands; use project-relative paths");
   }
   if (
-    /(^|[\s"'=:(])~(?=$|[/\s"')])/.test(clean) ||
-    /\$(?:\{HOME\}|HOME\b)|%USERPROFILE%/i.test(clean)
+    !pureEcho &&
+    (/(^|[\s"'=:(])~(?=$|[/\s"')])/.test(clean) ||
+      /\$(?:\{HOME\}|HOME\b)|%USERPROFILE%/i.test(clean))
   ) {
     throw new Error("Home-directory shortcuts are not allowed in shell commands");
   }
@@ -176,7 +196,7 @@ export function validateShellCommand(command: string, root: string, cwd?: string
     throw new Error(`Command is not allowed: ${first}`);
   }
   for (const denied of DENIED_PATTERNS) {
-    if (denied.pattern.test(clean)) {
+    if (!pureEcho && denied.pattern.test(clean)) {
       throw new Error(`Command is not allowed: ${denied.reason}`);
     }
   }
@@ -306,7 +326,7 @@ function shellEnv(rtk: RtkRewrite | null, sandboxRoot: string | null = null): No
   };
   const env: NodeJS.ProcessEnv = sandboxRoot
     ? buildSandboxEnv(sandboxRoot, process.env, forced)
-    : { ...process.env, ...forced };
+    : { ...process.env, ...forced, PATH: augmentToolchainPath(process.env.PATH) };
   if (!rtk) return env;
   for (const key of Object.keys(env)) {
     if (key.toLowerCase() === "path") delete env[key];

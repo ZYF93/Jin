@@ -12,6 +12,7 @@ import {
 import { useJin } from "../state/useJin";
 import { useT } from "../lib/i18n";
 import { BrandMark, Spinner } from "./ui";
+import { showScanEntry } from "../lib/scan-gate";
 import { formatCount, isReviewing, nextOrdinal, ordinalLabel } from "../lib/utils";
 
 export function TopBar() {
@@ -34,6 +35,12 @@ export function TopBar() {
     ? Math.max(0, ...Object.values(app.snapshot.versions).map((v) => v.ordinal ?? 0))
     : 0;
   const scanBusy = busy === t("busy.scanning") || app.scan.phase === "scanning";
+  const scanEntry = showScanEntry({
+    hasProject: true,
+    reviewing,
+    emptyProject: app.scan.emptyProject,
+    nodeCount: nodes,
+  });
 
   return (
     <header className="glass z-30 flex h-[44px] shrink-0 items-center gap-3 border-x-0 border-t-0 px-3">
@@ -138,15 +145,17 @@ export function TopBar() {
         >
           <RefreshCw size={15} />
         </button>
-        <button
-          className="icon-btn"
-          onClick={() => void scan()}
-          disabled={Boolean(busy) || reviewing}
-          title={reviewing ? t("topbar.scan.blocked") : t("topbar.scan.title")}
-          aria-label={t("common.scan")}
-        >
-          {scanBusy ? <Spinner size={15} /> : <ScanSearch size={15} />}
-        </button>
+        {scanEntry ? (
+          <button
+            className="icon-btn"
+            onClick={() => void scan()}
+            disabled={Boolean(busy)}
+            title={t("topbar.scan.title")}
+            aria-label={t("common.scan")}
+          >
+            {scanBusy ? <Spinner size={15} /> : <ScanSearch size={15} />}
+          </button>
+        ) : null}
         <span className="mx-0.5 h-5 w-px bg-[var(--border)]" />
         <button
           className={`icon-btn ${intentsCollapsed ? "" : "active"}`}

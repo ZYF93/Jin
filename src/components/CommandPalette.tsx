@@ -30,6 +30,7 @@ import {
   type KeybindingCommand,
 } from "../../shared/keybindings";
 import { useLanguage, useT } from "../lib/i18n";
+import { showScanEntry } from "../lib/scan-gate";
 import { isImeComposing, isReviewing } from "../lib/utils";
 import { useJin } from "../state/useJin";
 
@@ -113,6 +114,12 @@ export function CommandPalette() {
   const agentBusy = Boolean(app && app.agent.phase !== "idle" && app.agent.phase !== "error");
   const proposal = app?.proposal ?? null;
   const reviewing = isReviewing(proposal);
+  const scanEntry = showScanEntry({
+    hasProject,
+    reviewing,
+    emptyProject: app?.scan.emptyProject,
+    nodeCount: app?.snapshot ? Object.keys(app.snapshot.nodes).length : 0,
+  });
   const l0Ids = useMemo(
     () =>
       Object.values(app?.snapshot?.nodes ?? {})
@@ -160,7 +167,7 @@ export function CommandPalette() {
         label: "command.scan",
         icon: ScanSearch,
         binding: "scan",
-        enabled: hasProject && !reviewing,
+        enabled: scanEntry,
         run: run(() => void scan()),
       },
       {
@@ -387,6 +394,7 @@ export function CommandPalette() {
     reviewing,
     saveSettings,
     scan,
+    scanEntry,
     setIntentsCollapsed,
     setLeftTab,
     setOpen,

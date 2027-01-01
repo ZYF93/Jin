@@ -46,7 +46,12 @@ import {
   type GraphReplay,
 } from "../lib/graph";
 import { useT } from "../lib/i18n";
-import { canEditArchitecture, isScanning, showArchitectureToolbar } from "../lib/scan-gate";
+import {
+  canEditArchitecture,
+  isScanning,
+  showArchitectureToolbar,
+  showScanEntry,
+} from "../lib/scan-gate";
 import {
   changeLabel,
   isReviewing,
@@ -941,7 +946,18 @@ function EmptyGraph() {
   const scan = useJin((state) => state.app?.scan);
   const busy = useJin((state) => state.busy);
   const project = useJin((state) => state.app?.project);
+  const proposal = useJin((state) => state.app?.proposal);
+  const nodeCount = useJin((state) =>
+    state.app?.snapshot ? Object.keys(state.app.snapshot.nodes).length : 0,
+  );
   const setDemoGraph = useJin((state) => state.setDemoGraph);
+  const reviewing = isReviewing(proposal);
+  const scanEntry = showScanEntry({
+    hasProject: Boolean(project),
+    reviewing,
+    emptyProject: scan?.emptyProject,
+    nodeCount,
+  });
   return (
     <div className="absolute inset-0 z-10 flex items-center justify-center p-6">
       <div className="inner-panel max-w-[420px] rounded-xl p-6 text-center">
@@ -952,9 +968,15 @@ function EmptyGraph() {
           {project ? t("graph.emptyNoNodes") : t("graph.emptyOpen")}
         </h3>
         <p className="mt-2 text-[12.5px] leading-relaxed text-[var(--muted)]">
-          {project ? t("graph.emptyScanHint") : t("graph.emptyOpenHint")}
+          {!project
+            ? t("graph.emptyOpenHint")
+            : reviewing
+              ? t("graph.emptyReviewHint")
+              : scan?.emptyProject
+                ? t("graph.emptyNewProjectHint")
+                : t("graph.emptyScanHint")}
         </p>
-        {project ? (
+        {project && scanEntry ? (
           <button
             className="btn btn-primary mt-5"
             disabled={Boolean(busy)}
@@ -963,7 +985,7 @@ function EmptyGraph() {
             <Crosshair size={14} />
             {scan?.phase === "scanning" ? t("graph.scanning") : t("graph.scan")}
           </button>
-        ) : (
+        ) : project ? null : (
           <button className="btn mt-5" onClick={() => setDemoGraph(true)}>
             <Sparkles size={14} />
             {t("graph.openDemo")}

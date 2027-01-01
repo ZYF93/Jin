@@ -338,11 +338,13 @@ describe("empty project (new-project flow)", () => {
       await session.initialize();
       expect(designerCalls).toBe(0);
       const state = session.getState() as {
-        scan: { firstScanComplete: boolean; phase: string };
+        scan: { firstScanComplete: boolean; phase: string; emptyProject?: boolean };
         messages: Array<{ content: string }>;
       };
       expect(state.scan.firstScanComplete).toBe(true);
       expect(state.scan.phase).toBe("ready");
+      // Renderer hides every scan entry while this is true.
+      expect(state.scan.emptyProject).toBe(true);
       const text = state.messages.map((m) => m.content).join("\n");
       expect(text).toMatch(/empty project/i);
       expect(text).toMatch(/no model tokens|nothing was scanned/i);
@@ -396,9 +398,12 @@ describe("empty project (new-project flow)", () => {
       });
       await session2.initialize();
       expect(designerCalls).toBe(0);
-      expect(
-        (session2.getState() as { scan: { firstScanComplete: boolean } }).scan.firstScanComplete,
-      ).toBe(true);
+      const state2 = session2.getState() as {
+        scan: { firstScanComplete: boolean; emptyProject?: boolean };
+      };
+      expect(state2.scan.firstScanComplete).toBe(true);
+      // Files now exist: the scan-to-import entry returns.
+      expect(state2.scan.emptyProject).toBe(false);
     },
     MULTI_SESSION_TEST_TIMEOUT_MS,
   );

@@ -22,6 +22,7 @@ import type { ProviderConfig } from "./provider";
 import { createResilientProviderFetch, resilientProviderFetch } from "./provider";
 import { formatSecretFindings, scanStagedContentForSecrets } from "./secret-scan";
 import { runShell, shellResultText } from "./shell";
+import { toolchainInstallHint } from "./toolchain";
 import { runProjectChecks } from "../verify/verify";
 import { readScanManifest } from "../scan/manifest";
 import { grepFiles, globFiles } from "./code-search";
@@ -53,7 +54,7 @@ export const TOOL_HIERARCHY_RULES = [
   "TIER 3 search_code: only for 'how is X already implemented / what can I reuse' after tiers 1-2.",
   "TIER 4 read_file: ONLY exact lines you are about to patch or quote, always with startLine/endLine around the line LSP gave you. Whole-file reads to explore are forbidden.",
   "TIER 5 grep/glob: LAST RESORT for exact strings or genuinely unmapped files tiers 1-4 cannot answer. Every grep/glob call must carry a why argument stating what tiers 1-4 failed to answer, and grep must be scoped with path or glob.",
-  "FORBIDDEN anti-patterns: starting with grep/glob/read_file to explore; reading a whole file to learn its structure; re-searching ownership, boundaries, symbol locations or relations the architecture facts already state; using run_shell (cat/head/tail/grep/rg/find/ls) as a lookup tool — shell is for checks/builds only. Piping check output through a filter without file operands (pnpm test 2>&1 | tail -n 50) is fine; giving that filter a file to read is not.",
+  "FORBIDDEN anti-patterns: starting with grep/glob/read_file to explore; reading a whole file to learn its structure; re-searching ownership, boundaries, symbol locations or relations the architecture facts already state; using run_shell (cat/head/tail/grep/rg/find) as a lookup tool — shell is for checks/builds and verifying generated output exists (ls dist is fine), not for reading code. Piping check output through a filter without file operands (pnpm test 2>&1 | tail -n 50) is fine; giving that filter a file to read is not.",
   "Correct example: need to change session handling -> architecture(query='session') -> lsp_symbols(path from tier 1) -> read_file(startLine/endLine around the symbol) -> patch. Wrong example: grep('session') across the repo, then read three whole files.",
   "The tool layer enforces this: search_code/read_file/grep/glob are rejected until architecture or an LSP tool has been called in this run, and grep/glob without a why are rejected. Do not fight the gate; call tier 1.",
 ].join("\n");
@@ -95,9 +96,13 @@ const SHELL_LOOKUP_COMMANDS: ReadonlySet<string> = new Set([
   "ag",
   "ack",
   "find",
-  "ls",
   "tree",
 ]);
+// `ls` is deliberately NOT a lookup command: listing a directory reads
+// no file content, and implementation runs legitimately verify that
+// generated/output files exist (`ls dist`, `ls -la`) — architecture
+// facts and glob cannot answer that for build artifacts. Path safety
+// still applies in validateShellCommand (no absolute/traversal ls).
 
 /** Commands allowed downstream of a pipe when they read only stdin. */
 const SHELL_FILTER_COMMANDS: ReadonlySet<string> = new Set([
@@ -2028,7 +2033,7 @@ export async function runEkoCoder(
     {
       name: "run_shell",
       description:
-        `Run one bounded shell command inside the project (timeout ${input.commandTimeoutSeconds ?? 120}s from settings, 32 KB output). Use ONLY for tests/builds/checks — never for code lookup (cat/head/tail/grep/rg/find/ls are rejected; use architecture/LSP/ranged read_file). Absolute paths, home shortcuts and destructive commands are rejected; every call is audited.` +
+        `Run one bounded shell command inside the project (timeout ${input.commandTimeoutSeconds ?? 120}s from settings, 32 KB output). Use ONLY for tests/builds/checks — never for code lookup (cat/head/tail/grep/rg/find are rejected; use architecture/LSP/ranged read_file). ls/echo for verifying output are fine. Absolute paths, home shortcuts and destructive commands are rejected; every call is audited.` +
         (input.sandbox
           ? " Sandbox mode is ON: the environment is whitelisted (secret-looking variables are stripped), HOME/TMPDIR point inside the workspace, network access is blocked where the platform supports it (the result reports the isolation level achieved), and any file the command writes outside the approved paths is detected and reported as an error — use write_file/apply_patch for edits, not shell redirection."
           : ""),
@@ -2073,8 +2078,15 @@ export async function runEkoCoder(
             }),
           );
           const writeViolation = (result.sandbox?.writeViolations.length ?? 0) > 0;
+          const head = command.trim().split(/\s+/)[0] ?? "";
+          const notFound =
+            result.exitCode === 127 || /not found|No such file or directory/i.test(result.stderr);
+          const installHint = notFound ? toolchainInstallHint(head) : null;
           return toolResult(
-            shellResultText(result),
+            shellResultText(result) +
+              (installHint
+                ? `\nSTOP: ${installHint} Do not retry this command or work around it; finish now and tell the user to install it, then Continue resumes the task.`
+                : ""),
             writeViolation || (result.exitCode !== 0 && !result.timedOut) ? true : false,
           );
         } catch (error) {

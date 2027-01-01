@@ -1,4 +1,12 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
@@ -53,7 +61,7 @@ describe("buildSandboxEnv", () => {
       SOME_RANDOM_VAR: "nope",
       HOME: "/home/real-user",
     } as unknown as NodeJS.ProcessEnv);
-    expect(env.PATH).toBe("/usr/bin");
+    expect(env.PATH?.startsWith("/usr/bin")).toBe(true);
     expect(env.LANG).toBe("en_US.UTF-8");
     expect(env.OPENAI_API_KEY).toBeUndefined();
     expect(env.GITHUB_TOKEN).toBeUndefined();
@@ -64,6 +72,31 @@ describe("buildSandboxEnv", () => {
     // HOME/TMPDIR are redirected inside the workspace, never the real home.
     expect(env.HOME).toBe(join(root, ".jin", "cache", "sandbox-home"));
     expect(env.TMPDIR).toBe(join(root, ".jin", "cache", "sandbox-tmp"));
+  });
+
+  it("completes the toolchain: cargo bin on PATH, rustup home, cache links", () => {
+    const root = fixture();
+    const realHome = mkdtempSync(join(tmpdir(), "jin-real-home-"));
+    roots.push(realHome);
+    mkdirSync(join(realHome, ".cargo", "bin"), { recursive: true });
+    writeFileSync(join(realHome, ".cargo", "bin", "cargo"), "#!/bin/sh\n", "utf8");
+    mkdirSync(join(realHome, ".cargo", "registry"), { recursive: true });
+    writeFileSync(join(realHome, ".cargo", "credentials.toml"), 'token = "x"\n', "utf8");
+    mkdirSync(join(realHome, ".rustup"), { recursive: true });
+    // Desktop-launched Jin: PATH has no ~/.cargo/bin (the cargo-not-found bug).
+    const env = buildSandboxEnv(root, {
+      PATH: "/usr/bin",
+      HOME: realHome,
+    } as unknown as NodeJS.ProcessEnv);
+    expect(env.PATH).toContain(join(realHome, ".cargo", "bin"));
+    expect(env.RUSTUP_HOME).toBe(join(realHome, ".rustup"));
+    const sandboxHome = join(root, ".jin", "cache", "sandbox-home");
+    expect(env.CARGO_HOME).toBe(join(sandboxHome, ".cargo"));
+    // Registry cache linked for offline builds; credentials never linked.
+    expect(readlinkSync(join(sandboxHome, ".cargo", "registry"))).toBe(
+      join(realHome, ".cargo", "registry"),
+    );
+    expect(existsSync(join(sandboxHome, ".cargo", "credentials.toml"))).toBe(false);
   });
 
   it("extra vars cannot smuggle secrets back in", () => {
@@ -397,7 +430,8 @@ describe("sandbox hardening (19/20)", () => {
     });
     expect(env.CI).toBe("1");
     expect(env.HOME).toBe(join(root, ".jin", "cache", "sandbox-home"));
-    expect(env.PATH).toBe("/usr/bin");
+    expect(env.PATH?.startsWith("/usr/bin")).toBe(true);
+    expect(env.PATH).not.toContain("/evil/bin");
     expect(env.LD_PRELOAD).toBeUndefined();
     expect(env.NODE_OPTIONS).toBeUndefined();
     expect(env.GIT_DIR).toBeUndefined();
