@@ -39,9 +39,12 @@ describe("toolchain preflight", () => {
     const root = fixture();
     const home = fixture();
     mkdirSync(join(home, ".cargo", "bin"), { recursive: true });
-    writeFileSync(join(home, ".cargo", "bin", "cargo"), "#!/bin/sh\n", { mode: 0o755 });
+    // Windows resolves bare commands through PATHEXT, so the fixture
+    // must carry the .exe a real rustup install ships there.
+    const cargoName = process.platform === "win32" ? "cargo.exe" : "cargo";
+    writeFileSync(join(home, ".cargo", "bin", cargoName), "#!/bin/sh\n", { mode: 0o755 });
     const env = { PATH: "/usr/bin", HOME: home } as unknown as NodeJS.ProcessEnv;
-    expect(findOnToolchainPath("cargo", env)).toBe(join(home, ".cargo", "bin", "cargo"));
+    expect(findOnToolchainPath("cargo", env)).toBe(join(home, ".cargo", "bin", cargoName));
     expect(missingToolchains(root, ["Cargo.toml"], env)).toEqual([]);
   });
 
