@@ -269,6 +269,19 @@ function isDirectoryPath(path: string): boolean {
     return false;
   }
 }
+/**
+ * True when an argv entry names Jin itself rather than a project: dev
+ * launches run `electron . --no-sandbox`, so argv[1] is "." (the repo
+ * root, which is also app.getAppPath() unpackaged). Packaged, the app
+ * path is the asar and a source-repo directory stays openable.
+ */
+function isAppOwnPath(path: string): boolean {
+  const resolved = resolve(path);
+  return (
+    sameCanonicalPath(resolved, app.getAppPath()) ||
+    sameCanonicalPath(resolved, process.env.APP_ROOT as string)
+  );
+}
 /** One project session per window; one window per project root. */
 const sessionRegistry = new WindowSessionRegistry<ProjectSession>();
 /**
@@ -619,6 +632,10 @@ function applyNativeTheme(theme: AppSettings["theme"]): void {
 
 function showMessage(options: MessageBoxOptions) {
   const win = currentWindow();
+  // A modal dialog parented to a not-yet-shown window (startup argv
+  // project, before ready-to-show) can flash and become unreachable,
+  // leaving the app apparently hung. Show the parent first.
+  if (win && !win.isDestroyed() && !win.isVisible()) win.show();
   return win ? dialog.showMessageBox(win, options) : dialog.showMessageBox(options);
 }
 
@@ -2644,9 +2661,11 @@ function initializeApplication(): void {
   rebuildApplicationMenu();
   const win = createWindow();
   // D15: `jin <dir>` opens that project in the first window.
-  const argvProject = projectPathFromArgv(process.argv, isDirectoryPath);
+  const argvProject = projectPathFromArgv(process.argv, isDirectoryPath, isAppOwnPath);
   if (argvProject && process.env.JIN_SMOKE_TEST !== "1") {
-    void runInWindow(win.id, () => openProjectPath(argvProject)).catch(() => undefined);
+    void runInWindow(win.id, () => openProjectPath(argvProject)).catch((error: unknown) =>
+      showMenuError(t("dialog.openError"), error),
+    );
   }
   applicationInitialized = true;
   if (appDatabase.schemaWarning) {
@@ -2721,7 +2740,9 @@ if (!hasLock) {
     target.show();
     target.focus();
     if (path) {
-      void runInWindow(target.id, () => openProjectPath(path)).catch(() => undefined);
+      void runInWindow(target.id, () => openProjectPath(path)).catch((error: unknown) =>
+        showMenuError(t("dialog.openError"), error),
+      );
     }
   };
   app.on("second-instance", (_event, argv) => {
@@ -2729,7 +2750,7 @@ if (!hasLock) {
       initializeApplicationOrReport();
       return;
     }
-    openExternalProjectPath(projectPathFromArgv(argv, isDirectoryPath));
+    openExternalProjectPath(projectPathFromArgv(argv, isDirectoryPath, isAppOwnPath));
   });
   // macOS: folder dropped on the Dock icon / opened with Jin.
   app.on("open-file", (event, path) => {

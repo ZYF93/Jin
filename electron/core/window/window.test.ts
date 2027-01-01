@@ -153,6 +153,27 @@ describe("D15 window bounds + argv", () => {
     expect(projectPathFromArgv(["jin", "--", "/home/u/proj"], isDir)).toBe("/home/u/proj");
     expect(projectPathFromArgv(["jin", "--", "/nope"], isDir)).toBeNull();
   });
+  it("never mistakes the app's own path for the project dir (dev `electron .`)", () => {
+    // vite-plugin-electron dev startup spawns `electron . --no-sandbox`;
+    // "." is the Jin repo itself. Treating it as `jin <dir>` popped the
+    // initialize-project dialog on every dev startup.
+    const isDir = (p: string) => p === "." || p === "/home/u/Jin" || p === "/home/u/proj";
+    const isAppPath = (p: string) => p === "." || p === "/home/u/Jin";
+    expect(projectPathFromArgv(["electron", ".", "--no-sandbox"], isDir, isAppPath)).toBeNull();
+    expect(
+      projectPathFromArgv(["electron", "/home/u/Jin", "--no-sandbox"], isDir, isAppPath),
+    ).toBeNull();
+    // A real project after the app path still opens.
+    expect(
+      projectPathFromArgv(["electron", ".", "--no-sandbox", "/home/u/proj"], isDir, isAppPath),
+    ).toBe("/home/u/proj");
+    // Explicit positional still opens the app directory on purpose.
+    expect(projectPathFromArgv(["electron", ".", "--", "."], isDir, isAppPath)).toBe(".");
+    // Packaged Jin opening its own source repo: app path is the asar,
+    // so the repo directory is a legitimate project.
+    const packagedAppPath = (p: string) => p.endsWith("app.asar");
+    expect(projectPathFromArgv(["jin", "/home/u/Jin"], isDir, packagedAppPath)).toBe("/home/u/Jin");
+  });
 });
 
 describe("CSP meta in index.html (audit H2)", () => {

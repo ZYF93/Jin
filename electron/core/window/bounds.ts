@@ -227,10 +227,19 @@ const FLAGS_WITH_VALUE = new Set([
  * directory wins. After a `--` terminator the next entry is positional
  * even if it starts with a dash. `isDirectory` is injected so the
  * parser is unit-testable and main decides the fs policy.
+ *
+ * `isAppPath` must recognise the app's own location: dev launches run
+ * `electron . --no-sandbox` (vite-plugin-electron startup), so argv[1]
+ * is "." — an existing directory that is the Jin repo itself, not a
+ * project the user asked to open. Without this check every dev startup
+ * tried to open the repo and popped the initialize-project dialog.
+ * An explicit `-- <dir>` still opens that directory even when it is
+ * the app path, because the user spelled it out as positional.
  */
 export function projectPathFromArgv(
   argv: readonly string[],
   isDirectory: (p: string) => boolean,
+  isAppPath: (p: string) => boolean = () => false,
 ): string | null {
   const args = argv.slice(1);
   for (let i = 0; i < args.length; i += 1) {
@@ -245,6 +254,7 @@ export function projectPathFromArgv(
       continue;
     }
     if (/\.(?:js|cjs|mjs|asar)$/i.test(arg)) continue;
+    if (isAppPath(arg)) continue;
     if (isDirectory(arg)) return arg;
   }
   return null;
