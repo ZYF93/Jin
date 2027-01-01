@@ -116,6 +116,7 @@ import {
   NoStandaloneServerError,
 } from "./core/lsp/marketplace";
 import { SettingsStore } from "./core/settings/app-settings";
+import { linuxPasswordStoreFlag } from "./core/settings/password-store";
 import { WindowSessionRegistry } from "./core/window-registry";
 import { isAppNavigation, rendererCsp, rendererWebPreferences } from "./core/window/security";
 import { WindowBoundsStore, projectPathFromArgv } from "./core/window/bounds";
@@ -160,6 +161,16 @@ try {
   crashReporter.start({ uploadToServer: false, compress: true });
 } catch {
   // Crash reporting must never block startup.
+}
+
+// Linux secret store: Chromium maps safeStorage's backend from the desktop
+// it recognises; Cutefish/Hyprland/sway etc. fall back to basic_text even
+// with gnome-keyring running, so secrets degraded to base64. Append
+// --password-store before app ready for unrecognised desktops (explicit
+// argv flag / JIN_PASSWORD_STORE wins). See core/settings/password-store.ts.
+const passwordStoreFlag = linuxPasswordStoreFlag(process.platform, process.env, process.argv);
+if (passwordStoreFlag) {
+  app.commandLine.appendSwitch("password-store", passwordStoreFlag);
 }
 
 // Opt-in CDP access for development and UI smoke tests. Never enabled by default.

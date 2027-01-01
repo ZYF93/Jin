@@ -471,6 +471,16 @@ export interface SecretStorageStatus {
   degradedSecretCount: number;
   /** UI-visible warning when degraded secrets exist, else null. */
   warning: string | null;
+  /** safeStorage backend on Linux (basic_text/gnome_libsecret/kwallet*), else null. */
+  backend: string | null;
+}
+
+export function secretStorageBackend(): string | null {
+  try {
+    return safeStorage?.getSelectedStorageBackend?.() ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export function secretEncryptionAvailable(): boolean {
@@ -576,10 +586,49 @@ export class SettingsStore {
    * encryption is unavailable (e.g. Linux without a keyring), secrets are
    * stored base64 — plaintext-equivalent. That must be visible, never
    * silent: `warning` is non-null once any degraded secret is on disk and
-   * is folded into `get().storageWarning` for the Settings UI.
+   * reaches the Settings UI via `get().secretStorage.warning` only.
+   * `get().storageWarning` is reserved for corrupt stored settings —
+   * folding the degraded-secret warning in there made the UI render the
+   * "settings are corrupt, saving is refused" banner for a healthy
+   * settings value (and duplicated the secret warning).
    */
+  /**
+   * Re-encrypt degraded b64 secrets in place once OS encryption is
+   * available again (keyring installed/unlocked, or the password-store
+   * fix reaching an unrecognised desktop like Cutefish). Only rows
+   * written by encodeSecret carry the `b64:` prefix. A row that fails
+   * to re-encrypt stays b64 and keeps the warning — never dropped.
+   * Returns how many rows were migrated.
+   */
+  migrateDegradedSecrets(): number {
+    if (!secretEncryptionAvailable()) return 0;
+    let rows: Array<{ key: string; value: string }> = [];
+    try {
+      rows = this.app.db
+        .prepare("SELECT key, value FROM settings WHERE value LIKE 'b64:%'")
+        .all() as Array<{ key: string; value: string }>;
+    } catch {
+      return 0;
+    }
+    let migrated = 0;
+    for (const row of rows) {
+      const plain = decodeSecret(row.value);
+      if (plain === null) continue;
+      try {
+        const encoded = encodeSecret(plain);
+        if (!encoded.startsWith("enc:")) continue;
+        setSetting(this.app, row.key, encoded);
+        migrated += 1;
+      } catch {
+        // Keyring locked mid-flight etc.: leave the b64 row, warning stays.
+      }
+    }
+    return migrated;
+  }
+
   secretStorageStatus(): SecretStorageStatus {
     const encryptionAvailable = secretEncryptionAvailable();
+    if (encryptionAvailable) this.migrateDegradedSecrets();
     let degradedSecretCount = 0;
     try {
       const row = this.app.db
@@ -590,16 +639,20 @@ export class SettingsStore {
       degradedSecretCount = 0;
     }
     const degraded = !encryptionAvailable || degradedSecretCount > 0;
+    const backend = secretStorageBackend();
     return {
       encryptionAvailable,
       degraded,
       degradedSecretCount,
+      backend,
       warning:
         degradedSecretCount > 0
-          ? `Secret storage is DEGRADED: OS encryption is unavailable, so ${degradedSecretCount} ` +
-            `stored secret(s) (provider/GitHub/MCP tokens) are kept base64-encoded in the local ` +
-            `database — readable by anyone with access to your user profile. Install/enable a ` +
-            `system keyring (or use a platform with DPAPI/Keychain), then re-save your keys.`
+          ? `Secret storage is DEGRADED: ${degradedSecretCount} stored secret(s) ` +
+            `(provider/GitHub/MCP tokens) are kept base64-encoded in the local database — ` +
+            `readable by anyone with access to your user profile` +
+            (backend ? ` (safeStorage backend: ${backend})` : "") +
+            `. Install/enable and unlock a system keyring (gnome-keyring/KWallet, or a ` +
+            `platform with DPAPI/Keychain); Jin then re-encrypts them automatically.`
           : null,
     };
   }
@@ -664,13 +717,12 @@ export class SettingsStore {
         autoCheck: raw.updates.autoCheck,
         feedUrl: raw.updates.feedUrl,
       },
-      storageWarning:
-        [this.corrupt?.warning, this.secretStorageStatus().warning].filter(Boolean).join(" ") ||
-        null,
+      storageWarning: this.corrupt?.warning ?? null,
       secretStorage: (() => {
         const s = this.secretStorageStatus();
         return {
           encrypted: s.encryptionAvailable && s.degradedSecretCount === 0,
+          backend: s.backend,
           warning: s.warning,
         };
       })(),

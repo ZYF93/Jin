@@ -304,6 +304,19 @@ describe("secret storage degradation warning (audit H3)", () => {
     expect(after.degraded).toBe(true);
     expect(after.degradedSecretCount).toBe(1);
     expect(after.warning).toMatch(/DEGRADED/);
-    expect(settings.get().storageWarning).toMatch(/DEGRADED/);
+    // Regression: the degraded-secret warning must not leak into
+    // storageWarning — the Settings UI renders that field with the
+    // "stored settings are corrupt, saving is refused" template, so a
+    // healthy settings value plus a b64 secret showed a false corrupt
+    // banner (and the secret warning twice). It travels only via
+    // secretStorage.warning.
+    const got = settings.get();
+    expect(got.storageWarning).toBeNull();
+    expect(got.secretStorage?.encrypted).toBe(false);
+    expect(got.secretStorage?.warning).toMatch(/DEGRADED/);
+    // No OS encryption in the test env: migration is a no-op and the b64
+    // row survives untouched (never dropped on a failed re-encrypt).
+    expect(settings.migrateDegradedSecrets()).toBe(0);
+    expect(settings.secretStorageStatus().degradedSecretCount).toBe(1);
   });
 });
