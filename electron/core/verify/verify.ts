@@ -780,7 +780,11 @@ export interface BackendCheckCommand {
   steps: Array<{ command: string; args: string[] }>;
 }
 
-const winExe = (name: string): string => (process.platform === "win32" ? `${name}.exe` : name);
+// Bare names on purpose: commandInvocation resolves them through
+// PATH+PATHEXT on Windows. Hardcoding `${name}.exe` skipped .cmd/.bat
+// shims entirely, so a fake cargo.cmd in tests was invisible and the
+// runner's real cargo.exe cold-compiled the fixture past the test
+// timeout (run 53243239929 windows Test).
 
 function backendCommandsInDir(root: string, dir: string): BackendCheckCommand[] {
   const abs = dir ? join(root, dir) : root;
@@ -793,7 +797,7 @@ function backendCommandsInDir(root: string, dir: string): BackendCheckCommand[] 
       name: `${prefix}cargo test`,
       marker: marker("Cargo.toml"),
       dir,
-      steps: [{ command: winExe("cargo"), args: ["test"] }],
+      steps: [{ command: "cargo", args: ["test"] }],
     });
   }
   if (has("go.mod")) {
@@ -802,8 +806,8 @@ function backendCommandsInDir(root: string, dir: string): BackendCheckCommand[] 
       marker: marker("go.mod"),
       dir,
       steps: [
-        { command: winExe("go"), args: ["vet", "./..."] },
-        { command: winExe("go"), args: ["test", "./..."] },
+        { command: "go", args: ["vet", "./..."] },
+        { command: "go", args: ["test", "./..."] },
       ],
     });
   }
@@ -856,10 +860,10 @@ function backendCommandsInDir(root: string, dir: string): BackendCheckCommand[] 
       marker: marker("CMakeLists.txt"),
       dir,
       steps: [
-        { command: winExe("cmake"), args: ["-S", ".", "-B", "build-jin-verify"] },
-        { command: winExe("cmake"), args: ["--build", "build-jin-verify"] },
+        { command: "cmake", args: ["-S", ".", "-B", "build-jin-verify"] },
+        { command: "cmake", args: ["--build", "build-jin-verify"] },
         {
-          command: winExe("ctest"),
+          command: "ctest",
           args: ["--test-dir", "build-jin-verify", "--output-on-failure"],
         },
       ],
@@ -881,7 +885,7 @@ function backendCommandsInDir(root: string, dir: string): BackendCheckCommand[] 
         name: `${prefix}dotnet test`,
         marker: marker(dotnet),
         dir,
-        steps: [{ command: winExe("dotnet"), args: ["test"] }],
+        steps: [{ command: "dotnet", args: ["test"] }],
       });
     }
   } catch {
@@ -894,7 +898,7 @@ function backendCommandsInDir(root: string, dir: string): BackendCheckCommand[] 
           name: `${prefix}make test`,
           marker: marker("Makefile"),
           dir,
-          steps: [{ command: winExe("make"), args: ["test"] }],
+          steps: [{ command: "make", args: ["test"] }],
         });
       }
     } catch {

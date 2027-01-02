@@ -381,6 +381,12 @@ describe("non-JS checks + no-checks verdict (H7)", () => {
       expect(commands.map((c) => c.name)).toEqual(
         expect.arrayContaining(["cargo test", "go test", "svc: pytest"]),
       );
+      // Bare command names: commandInvocation resolves PATH+PATHEXT on
+      // Windows. A hardcoded cargo.exe skipped .cmd shims and let the
+      // runner's real cargo cold-compile past the test timeout.
+      for (const command of commands) {
+        for (const step of command.steps) expect(step.command).not.toMatch(/\.exe$/);
+      }
       expect(projectChecksVerdict([{ name: "x", status: "skip", detail: "" }]).verified).toBe(
         false,
       );
