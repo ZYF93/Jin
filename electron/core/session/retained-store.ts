@@ -12,6 +12,7 @@ import type {
   RetainedImplementation,
   RetainedStagedEdit,
 } from "../agent/implementation-pipeline";
+import { parseCheckArtifacts } from "../../../shared/ledger/types";
 import { isProjectPath, normalizeProjectPath } from "../agent/path-safety";
 import { backupCorruptFile } from "../corrupt-backup";
 
@@ -75,6 +76,7 @@ const FAILURE_STAGES: readonly ImplementationFailureStage[] = [
   "acceptance",
   "acceptance-call",
   "integration",
+  "conformance",
   "no-changes",
 ];
 
@@ -139,7 +141,16 @@ function parseEntry(value: unknown): RetainedImplementation | null {
     if (check.status !== "pass" && check.status !== "fail" && check.status !== "skip") {
       return null;
     }
-    parsedChecks.push({ name: check.name, status: check.status, detail: check.detail });
+    // Evidence artifacts must survive the restart too: dropping them here
+    // left a restored retry with check text but no screenshot/DOM/log
+    // references the failure evidence promised.
+    const artifacts = parseCheckArtifacts(check.artifacts);
+    parsedChecks.push({
+      name: check.name,
+      status: check.status,
+      detail: check.detail,
+      ...(artifacts.length > 0 ? { artifacts } : {}),
+    });
   }
   const parsedEdits: RetainedStagedEdit[] = [];
   for (const edit of edits) {
@@ -272,7 +283,13 @@ export function pruneRetained(
   const alive: RetainedImplementation[] = [];
   for (const entry of entries) {
     const status = options.versionStatus(entry.versionId);
-    if (status !== "approved" && status !== "pending_implementation") {
+    // Post-commit conformance failure: the version is "implemented" (code
+    // landed, checks failed) and the entry is evidence-only. That retry
+    // is exactly what the evidence is for, so it survives; a verified
+    // version or an entry still carrying staged edits does not.
+    const postCommitEvidence =
+      status === "implemented" && entry.stage === "conformance" && entry.edits.length === 0;
+    if (status !== "approved" && status !== "pending_implementation" && !postCommitEvidence) {
       dropped.push({
         versionId: entry.versionId,
         reason: (status ?? "missing") as RetainedDropReason,
@@ -304,7 +321,11 @@ function editsBytes(entry: RetainedImplementation): number {
 
 function capText(text: string, limit: number): string {
   if (text.length <= limit) return text;
-  return `${text.slice(0, limit)}\n… [truncated for retained storage: ${text.length} characters total]`;
+  // Head + tail, matching truncateEvidence: assertion diffs live at the
+  // bottom of check output and must not be the part storage drops.
+  const head = Math.ceil(limit * 0.6);
+  const tail = limit - head;
+  return `${text.slice(0, head)}\n… [truncated for retained storage: ${text.length} characters total] …\n${text.slice(-tail)}`;
 }
 
 /**

@@ -184,6 +184,7 @@ import {
 import { applyUnifiedPatchFile, parseUnifiedPatch } from "./agent/patch";
 import {
   formatFailureEvidence,
+  formatRepairHistoryEntry,
   frontendEvidenceCheck,
   frontendEvidenceWaiver,
   frontendPaths,
@@ -5821,7 +5822,7 @@ export class ProjectSession {
         edits: retainedEdits,
         summary: attemptSummary || prior?.summary || "",
         notes: attemptNotes.length ? attemptNotes : (prior?.notes ?? []),
-        warnings: attemptWarnings,
+        warnings: attemptWarnings.length ? attemptWarnings : (prior?.warnings ?? []),
         reacceptOnly: false,
         retainedAt: nowIso(),
       });
@@ -6516,6 +6517,10 @@ ${TOOL_HIERARCHY_RULES}
       // code never lands first. An acceptance-only re-run skips straight to
       // acceptance with the retained edits (checks already passed then).
       failureStage = "project-checks";
+      // Each repair round is a fresh agent that only sees the latest
+      // failing checks; carry what earlier rounds already tried (and
+      // failed to clear) so round 2 does not repeat round 1's fix.
+      const repairHistory: string[] = [];
       const pipeline = await runVerificationPipeline(
         changed,
         {
@@ -6800,7 +6805,7 @@ ${TOOL_HIERARCHY_RULES}
                 onStagedSnapshot: persistIncrementalStaged,
                 onStagedSnapshotError,
                 system: systemPrompt,
-                task: `Your previous implementation of the approved architecture failed project checks. The staged implementation is materialized in this workspace, so the files you read already contain the new code. Fix the code so every check passes. Keep the change within these approved paths: ${[...allowedPaths].join(", ")}\n\nCheck failures:\n${repairFeedback}`,
+                task: `Your previous implementation of the approved architecture failed project checks. The staged implementation is materialized in this workspace, so the files you read already contain the new code. Fix the code so every check passes. Keep the change within these approved paths: ${[...allowedPaths].join(", ")}\n\nCheck failures:\n${repairFeedback}${repairHistory.length > 0 ? `\n\nEarlier repair rounds in this attempt (already tried, checks still failed):\n${repairHistory.join("\n")}` : ""}`,
                 temperature: settings.agent.temperature,
                 maxTokens: settings.agent.maxTokens,
                 signal,
@@ -6888,6 +6893,14 @@ ${TOOL_HIERARCHY_RULES}
             } finally {
               releaseRepairReservation?.();
             }
+            repairHistory.push(
+              formatRepairHistoryEntry({
+                round,
+                failingNames: failing.map((check) => check.name),
+                summary: repair.summary,
+                editCount: repair.edits.length,
+              }),
+            );
             return { edits: repair.edits, summary: repair.summary, warnings: repair.warnings };
           },
           mergeRepair: (edits) => {
@@ -7078,6 +7091,39 @@ ${TOOL_HIERARCHY_RULES}
         this.snapshot.versions[proposal.id]?.status === "verified" ||
         implementationVerified(implementation.checks, implementation.conformance);
       const skipped = skippedChecks(implementation.checks);
+      if (failed) {
+        // Post-commit failure (conformance / reuse / language): the code
+        // landed and the chat offers a retry, but no retained evidence was
+        // kept, so that retry re-ran blind. Keep evidence-only retention
+        // (no staged edits — the landed code is already on disk) with the
+        // failing checks and conformance evidence for the retry prompt.
+        const conformanceChecks: ImplementationCheck[] = verification.results
+          .filter((result) => result.status === "fail")
+          .map((result) => ({
+            name: `conformance (${result.kind})`,
+            status: "fail" as const,
+            detail: result.evidence.join("\n"),
+          }));
+        const postCommitChecks = [
+          ...implementation.checks.filter((check) => check.status === "fail"),
+          ...conformanceChecks,
+        ];
+        this.retainedImplementations.set(proposal.id, {
+          versionId: proposal.id,
+          stage: "conformance",
+          reason:
+            `Post-commit checks failed after the implementation landed: ` +
+            postCommitChecks.map((check) => check.name).join(", "),
+          projectChecks: postCommitChecks,
+          edits: [],
+          summary,
+          notes,
+          warnings,
+          reacceptOnly: false,
+          retainedAt: nowIso(),
+        });
+        this.announcePersistFailure("retained", this.persistRetained().ok);
+      }
       // Finish the stream now (after the repair pass, so its tool calls are
       // included) and capture the full activity log for the persistent message.
       const activityLog = (this.stream?.activity ?? [])
@@ -7232,7 +7278,18 @@ ${this.t("session.skippedChecks", { checks: skipped.map((check) => `${check.name
           edits: toRetainedEdits(stagedNow),
           summary: attemptSummary,
           notes: attemptNotes,
-          warnings: [...attemptWarnings, ...(pipelineError?.warnings ?? [])],
+          // Tool errors from this attempt (a shell command that could not
+          // spawn, a rejected patch…) ride into the retained warnings so
+          // the retry is told what already failed instead of repeating it;
+          // the failure reason alone often names none of them.
+          warnings: [
+            ...attemptWarnings,
+            ...(pipelineError?.warnings ?? []),
+            ...(this.stream?.activity ?? [])
+              .filter((entry) => entry.isError)
+              .slice(-20)
+              .map((entry) => `tool error: ${entry.tool} · ${entry.detail}`),
+          ],
           reacceptOnly: stage === "acceptance-call" && stagedNow.length > 0,
           retainedAt: nowIso(),
         };

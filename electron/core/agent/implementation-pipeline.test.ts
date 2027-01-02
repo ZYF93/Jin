@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 import type { ImplementationCheck } from "../../../shared/ledger/types";
 import {
   formatFailureEvidence,
+  formatRepairHistoryEntry,
   frontendEvidenceCheck,
   frontendEvidenceWaiver,
   hasFrontendRuntimeEvidence,
@@ -281,14 +282,44 @@ describe("failure evidence for retry", () => {
     expect(evidence).toContain("added reset");
   });
 
-  it("labels truncated evidence instead of cutting silently", () => {
-    const long = "x".repeat(20_000);
+  it("labels truncated evidence instead of cutting silently, keeping head and tail", () => {
+    const long = `HEAD-ERROR ${"x".repeat(20_000)} TAIL-ASSERTION expected 1 got 2`;
     const cut = truncateEvidence(long, 12_000);
     expect(cut.truncated).toBe(true);
-    expect(cut.originalLength).toBe(20_000);
-    expect(cut.text).toContain("[truncated: showing first 12000 of 20000 characters]");
+    expect(cut.originalLength).toBe(long.length);
+    expect(cut.text).toContain("truncated: showing first");
+    // The assertion diff at the bottom of check output must survive.
+    expect(cut.text).toContain("HEAD-ERROR");
+    expect(cut.text).toContain("TAIL-ASSERTION expected 1 got 2");
     const short = truncateEvidence("short", 12_000);
     expect(short).toEqual({ text: "short", truncated: false, originalLength: 5 });
+  });
+
+  it("injects warnings/tool errors, notes and the landed-code note for conformance", () => {
+    const evidence = formatFailureEvidence({
+      ...retained,
+      stage: "conformance",
+      edits: [],
+      warnings: ["tool error: run_shell · cargo: not found"],
+      notes: ["kept the old parser as fallback"],
+    });
+    expect(evidence).toContain("already landed on disk");
+    expect(evidence).toContain("cargo: not found");
+    expect(evidence).toContain("do not repeat what already failed");
+    expect(evidence).toContain("kept the old parser as fallback");
+  });
+
+  it("repair history names the round, still-failing checks and prior approach", () => {
+    const entry = formatRepairHistoryEntry({
+      round: 1,
+      failingNames: ["test", "assertion: $ cargo test"],
+      summary: "bumped the timeout",
+      editCount: 2,
+    });
+    expect(entry).toContain("Repair round 1");
+    expect(entry).toContain("assertion: $ cargo test");
+    expect(entry).toContain("bumped the timeout");
+    expect(entry).toContain("Do not repeat");
   });
 });
 

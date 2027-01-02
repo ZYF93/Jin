@@ -58,6 +58,26 @@ describe("retained-store persistence", () => {
     expect(loaded.entries[0]?.reacceptOnly).toBe(true);
   });
 
+  it("round-trips check evidence artifacts through disk", () => {
+    const hash = "a".repeat(64);
+    writeRetained(cacheDir, [
+      entry({
+        projectChecks: [
+          {
+            name: "browser: /",
+            status: "fail",
+            detail: "console error: boom",
+            artifacts: [{ kind: "screenshot", path: ".jin/cache/shot.png", hash }],
+          },
+        ],
+      }),
+    ]);
+    const loaded = loadRetained(cacheDir);
+    expect(loaded.entries[0]?.projectChecks[0]?.artifacts).toEqual([
+      { kind: "screenshot", path: ".jin/cache/shot.png", hash },
+    ]);
+  });
+
   it("writing an empty set removes only Jin's retained file", () => {
     writeRetained(cacheDir, [entry()]);
     writeFileSync(join(cacheDir, "chat.json"), "{}", "utf8");
@@ -127,6 +147,32 @@ describe("pruneRetained (WAL alignment + expiry + count cap)", () => {
       "done:verified",
       "gone:missing",
     ]);
+  });
+
+  it("keeps post-commit conformance evidence for an implemented version, drops verified", () => {
+    const evidenceOnly = entry({
+      versionId: "landed",
+      stage: "conformance",
+      edits: [],
+      reacceptOnly: false,
+    });
+    const withEdits = entry({ versionId: "staged", stage: "conformance" });
+    const verified = entry({
+      versionId: "done",
+      stage: "conformance",
+      edits: [],
+      reacceptOnly: false,
+    });
+    const { kept, dropped } = pruneRetained([evidenceOnly, withEdits, verified], {
+      now,
+      versionStatus: statusOf({
+        landed: "implemented",
+        staged: "implemented",
+        done: "verified",
+      }),
+    });
+    expect(kept.map((e) => e.versionId)).toEqual(["landed"]);
+    expect(dropped.map((d) => d.versionId).sort()).toEqual(["done", "staged"]);
   });
 
   it("expires entries older than the retention window", () => {

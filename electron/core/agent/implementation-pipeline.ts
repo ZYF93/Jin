@@ -23,6 +23,7 @@ export type ImplementationFailureStage =
   | "acceptance"
   | "acceptance-call"
   | "integration"
+  | "conformance"
   | "no-changes";
 
 /** One staged file kept after a failed attempt, with its original baseline. */
@@ -226,7 +227,13 @@ export function toRetainedEdits(edits: readonly StagedFileEdit[]): RetainedStage
   }));
 }
 
-/** Cap one evidence blob, saying so when it was cut — silent truncation misleads reviewers. */
+/**
+ * Cap one evidence blob, saying so when it was cut — silent truncation
+ * misleads reviewers. Head AND tail survive: the first error usually sits
+ * at the top of check output while the assertion diff / summary that
+ * names the actual failure sits at the bottom, so a head-only cut could
+ * drop exactly the line the repair agent needed.
+ */
 export function truncateEvidence(
   content: string,
   limit = 12_000,
@@ -234,8 +241,12 @@ export function truncateEvidence(
   if (content.length <= limit) {
     return { text: content, truncated: false, originalLength: content.length };
   }
+  const head = Math.ceil(limit * 0.6);
+  const tail = limit - head;
   return {
-    text: `${content.slice(0, limit)}\n… [truncated: showing first ${limit} of ${content.length} characters]`,
+    text:
+      `${content.slice(0, head)}\n… [truncated: showing first ${head} and last ${tail} ` +
+      `of ${content.length} characters] …\n${content.slice(-tail)}`,
     truncated: true,
     originalLength: content.length,
   };
@@ -292,12 +303,55 @@ export function formatFailureEvidence(retained: RetainedImplementation): string 
       "The previous attempt's staged edits exceeded the retained-storage size cap and were not kept; only this evidence survived. Re-derive the edits, using the failure evidence above.",
     );
   }
+  if (retained.stage === "conformance") {
+    lines.push(
+      "The previous attempt's edits already landed on disk and were recorded; " +
+        "the failure above is from the post-commit checks (architecture conformance / " +
+        "reuse / language). Fix the landed code in place — do not re-implement the " +
+        "whole change and do not revert correct parts.",
+    );
+  }
+  // Warnings carry repair-pass failures and tool errors from the previous
+  // attempt (e.g. a shell command that could not spawn); notes carry the
+  // worker's own caveats. Both were retained but never injected, so a
+  // retry could repeat the exact command that already failed.
+  const warnings = retained.warnings.map((warning) => warning.trim()).filter(Boolean);
+  if (warnings.length > 0) {
+    lines.push(
+      `Previous attempt warnings / tool errors (do not repeat what already failed):\n${truncateEvidence(warnings.join("\n"), 4_000).text}`,
+    );
+  }
+  const notes = retained.notes.map((note) => note.trim()).filter(Boolean);
+  if (notes.length > 0) {
+    lines.push(`Previous attempt notes:\n${truncateEvidence(notes.join("\n"), 2_000).text}`);
+  }
   if (retained.summary.trim()) {
     lines.push(
       `Previous attempt summary:\n${truncateEvidence(retained.summary.trim(), 2_000).text}`,
     );
   }
   return lines.join("\n\n");
+}
+
+/**
+ * One auto-repair round's history line for the NEXT round. Each repair
+ * round is a fresh agent; without this it only sees the latest failing
+ * checks and can re-apply the same fix that already failed to clear them.
+ */
+export function formatRepairHistoryEntry(input: {
+  round: number;
+  failingNames: readonly string[];
+  summary: string;
+  editCount: number;
+}): string {
+  const summary = input.summary.trim();
+  return (
+    `Repair round ${input.round}: checks still failing afterwards were ` +
+    `[${input.failingNames.join(", ") || "none named"}]; it staged ${input.editCount} edit(s)` +
+    (summary ? `; its summary was: ${truncateEvidence(summary, 1_000).text}` : "") +
+    ". Do not repeat an approach that already failed to clear these checks; " +
+    "diagnose why it did not work first."
+  );
 }
 
 /**

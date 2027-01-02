@@ -123,7 +123,9 @@ describe("acceptanceEvidenceFiles truncation", () => {
       },
     ]);
     expect(file?.afterTruncated).toBe(true);
-    expect(file?.after).toContain("[truncated: showing first 12000 of 15000 characters]");
+    expect(file?.after).toContain(
+      "[truncated: showing first 7200 and last 4800 of 15000 characters]",
+    );
     expect(file?.beforeTruncated).toBe(false);
     expect(file?.before).toBe("short");
   });
