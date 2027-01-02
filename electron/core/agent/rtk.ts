@@ -122,9 +122,22 @@ export function rewriteWithRtk(
   }
 }
 
-/** PATH for a spawned shell that must also see the RTK binary it was rewritten to call. */
-export function rtkPathEnv(binary: string): string {
-  return [dirname(binary), process.env.PATH].filter(Boolean).join(delimiter);
+/**
+ * PATH for a spawned shell that must also see the RTK binary it was
+ * rewritten to call. The caller's PATH is preserved verbatim after the
+ * RTK directory: shellEnv passes the toolchain-completed (and, in
+ * sandbox mode, sandbox-built) PATH, and rebuilding from the raw
+ * inherited process PATH here dropped ~/.cargo/bin & friends, so a
+ * freshly installed Rust still failed with "cargo not found" whenever
+ * RTK rewrote the command — no restart could fix that.
+ */
+export function rtkPathEnv(
+  binary: string,
+  basePath: string | undefined = process.env.PATH,
+): string {
+  const dir = dirname(binary);
+  const parts = (basePath ?? "").split(delimiter).filter(Boolean);
+  return [dir, ...parts.filter((part) => part !== dir)].join(delimiter);
 }
 
 /**

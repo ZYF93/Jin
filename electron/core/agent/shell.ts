@@ -328,10 +328,15 @@ function shellEnv(rtk: RtkRewrite | null, sandboxRoot: string | null = null): No
     ? buildSandboxEnv(sandboxRoot, process.env, forced)
     : { ...process.env, ...forced, PATH: augmentToolchainPath(process.env.PATH) };
   if (!rtk) return env;
+  // Prepend the RTK directory to the already toolchain-completed PATH
+  // instead of replacing it: rebuilding from the raw inherited PATH
+  // lost ~/.cargo/bin, so cargo stayed "not found" after installing
+  // Rust whenever RTK rewrote the command.
+  const basePath = env.PATH ?? env.Path;
   for (const key of Object.keys(env)) {
     if (key.toLowerCase() === "path") delete env[key];
   }
-  env.PATH = rtkPathEnv(rtk.binary);
+  env.PATH = rtkPathEnv(rtk.binary, basePath);
   return env;
 }
 

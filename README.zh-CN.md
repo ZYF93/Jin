@@ -232,7 +232,7 @@ pnpm check:readme-numbers # 校验下方数字/版本与代码树是否漂移
 
 `pnpm verify:electron` 会启动仓库自带的 Electron 二进制（无显示环境下经 `xvfb-run`），对夹具项目（或用 `--project <root>` 对真实项目）实跑隐藏窗口前端验收：截图、DOM/console/网络采集、登录态注入、pixel baseline 记录与比对。pixel baseline 默认放在 `.jin/frontend-verify-baselines/`，只在显式更新时写入（`JIN_UPDATE_PIXEL_BASELINES=1` 或 `--update-baselines`），验收运行本身绝不自动生成 baseline。
 
-顺带一提：Electron 主进程、React 渲染层与共享 IPC 层合计约 96,000 行 TypeScript，157 个测试文件、1401 个测试，三平台桌面打包（Windows / macOS / Linux）。
+顺带一提：Electron 主进程、React 渲染层与共享 IPC 层合计约 96,000 行 TypeScript，157 个测试文件、1402 个测试，三平台桌面打包（Windows / macOS / Linux）。
 
 ## 发布
 

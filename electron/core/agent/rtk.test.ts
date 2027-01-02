@@ -66,4 +66,14 @@ describe("rtkPathEnv", () => {
     const [first] = env.split(delimiter);
     expect(first).toBe(dirname(binary));
   });
+
+  it("preserves the caller's toolchain-completed PATH", () => {
+    // Regression: rebuilding PATH from the raw inherited process PATH
+    // dropped ~/.cargo/bin, so cargo stayed "not found" after
+    // installing Rust whenever RTK rewrote the command.
+    const binary = join("opt", "rtk", "rtk");
+    const cargoBin = join("home", "user", ".cargo", "bin");
+    const env = rtkPathEnv(binary, ["/usr/bin", cargoBin].join(delimiter));
+    expect(env.split(delimiter)).toEqual([dirname(binary), "/usr/bin", cargoBin]);
+  });
 });
