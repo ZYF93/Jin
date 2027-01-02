@@ -102,6 +102,15 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y xvfb
 
+      - name: Build Windows sandbox helper
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake -S native/windows-sandbox-helper -B native/windows-sandbox-helper/build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build native/windows-sandbox-helper/build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: BGE + signing guards (packaging must not bypass them)
         shell: bash
         run: |
@@ -151,7 +160,10 @@ jobs:
           JIN_RELEASE_STRICT: ${{ vars.JIN_RELEASE_STRICT }}
         run: |
           # electron-builder output dir: release/<version>/ or release/
-          dir="$(find release -maxdepth 2 -name 'latest*.yml' -printf '%h\n' | head -n 1)"
+          # Portable: BSD find (macOS) has no -printf.
+          latest="$(find release -maxdepth 2 -name 'latest*.yml' -print | head -n 1)"
+          dir=""
+          if [[ -n "$latest" ]]; then dir="$(dirname "$latest")"; fi
           if [[ -z "$dir" ]]; then
             echo "no latest*.yml under release/; updater metadata missing" >&2
             exit 1
