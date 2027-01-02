@@ -221,15 +221,40 @@ jobs:
       - name: Install (for release guard)
         run: pnpm install --frozen-lockfile
 
+      - name: Normalize downloaded artifact layout
+        shell: bash
+        run: |
+          # upload-artifact preserves the path below release/, and
+          # electron-builder writes release/<version>/, so the merged
+          # download lands in release-assets/<version>/ while the
+          # release guard expects a flat directory. Flatten one level
+          # (no-op if a future layout is already flat) and fail on a
+          # name collision instead of silently overwriting an artifact.
+          echo "Downloaded artifact layout:"
+          find release-assets -type f | sort
+          shopt -s nullglob
+          for f in release-assets/*/*; do
+            [[ -f "$f" ]] || continue
+            dest="release-assets/$(basename "$f")"
+            if [[ -e "$dest" ]]; then
+              echo "duplicate artifact name after flattening: $dest" >&2
+              exit 1
+            fi
+            mv "$f" "$dest"
+          done
+          find release-assets -mindepth 1 -type d -empty -delete
+          echo "Normalized layout:"
+          find release-assets -type f | sort
+
       - name: Release guard verify (pre-existing checksums, all platforms)
         shell: bash
         env:
           JIN_RELEASE_STRICT: ${{ vars.JIN_RELEASE_STRICT }}
         run: |
-          # Artifacts from three OS jobs merge into release-assets/;
-          # checksums were written per-platform in the build jobs.
-          # Verify each platform dir that carries its own SHA256SUMS,
-          # or the merged dir when checksums merged with artifacts.
+          # Artifacts from three OS jobs merge into release-assets/
+          # (flattened by the step above); checksums were written
+          # per-platform in the build jobs and are verified here
+          # against the downloaded files before combining.
           pnpm release:guard -- --dir release-assets --platforms mac,win,linux --combine-checksums
 
       - name: Create release and upload installers
